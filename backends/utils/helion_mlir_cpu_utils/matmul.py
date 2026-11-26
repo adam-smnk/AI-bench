@@ -547,8 +547,9 @@ def _matmul_prepacked_vnni(
     ``[M, K]`` viewed as K pairs ``[M, K/2, 2]``, and ``b4``, B in contiguous
     column panels of AMX's VNNI layout ``[N/P, K/2, P, 2]``
     (:func:`pack_b_vnni_t`); ``bias2``, ``scale2`` and ``shift2`` are
-    ``[N/P, P]`` or ``None``. Tiles are one panel wide; written into ``out``
-    (``[M, N/P, P]``) if given.
+    ``[N/P, P]`` or ``None``. Tiles are one panel wide (fixed: several panels
+    per tile keep the GEMM off AMX); written into ``out`` (``[M, N/P, P]``) if
+    given.
 
     AMX loads both operands' tiles in place: nothing is packed per call. K
     pairs run in chunks up to ``pairs_chunked``, one chunk of the rest up to
@@ -569,7 +570,7 @@ def _matmul_prepacked_vnni(
         result = output_pool.empty((m, panels, panel), dtype=a3.dtype, device=a3.device)
     else:
         result = out
-    for tile_m, tile_p in hl.tile([m, panels]):
+    for tile_m, tile_p in hl.tile([m, panels], block_size=[None, 1]):
         acc = hl.zeros([tile_m, tile_p, panel], dtype=torch.float32)
         if pairs_chunked > 0:
             for tile_kp in hl.tile(pairs_chunked):
@@ -846,7 +847,7 @@ def _prepacked_bound(
         pairs_even = pairs // BLOCK_K * BLOCK_K
         chunk = _prepacked_k_chunk(pairs_even, panel, tile_m)
         pairs_chunked = pairs_even // chunk * chunk
-        tiles = (tile_m, 1, chunk, max(pairs_even - pairs_chunked, BLOCK_K))
+        tiles = (tile_m, chunk, max(pairs_even - pairs_chunked, BLOCK_K))
         consts = (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even))
         bound = _matmul_prepacked_vnni(tiles).bind(
             (a3, b4, bias2, scale2, shift2, epilogue, *consts, out)
@@ -978,7 +979,8 @@ def _pack_b_vnni_panels_kernel_t(b3_t: Tensor, panel: hl.constexpr) -> Tensor:
     out = output_pool.empty(
         (n // panel, pairs, panel, vnni), dtype=b3_t.dtype, device=b3_t.device
     )
-    for tp, tn in hl.tile([pairs, n]):
+    # One panel per column tile (fixed: the store indexes panels by tile id).
+    for tp, tn in hl.tile([pairs, n], block_size=[None, panel]):
         out[tn.id, tp, :, :] = b3_t[tn, tp, :].permute(1, 0, 2)
     return out
 
@@ -1152,7 +1154,7 @@ def pack_b_vnni_t(b_t: Tensor, panel: int = _VNNI_PANEL) -> Tensor:
     b_t = b_t.contiguous()
     if (n_pad, k_pad) != (n, k):
         b_t = pad_2d(b_t, n_pad, k_pad)
-    return _pack_b_vnni_panels_kernel_t((_PANEL_PAIRS, panel))(
+    return _pack_b_vnni_panels_kernel_t((_PANEL_PAIRS,))(
         b_t.view(n_pad, k_pad // 2, 2), hl.constexpr(panel)
     )
 
