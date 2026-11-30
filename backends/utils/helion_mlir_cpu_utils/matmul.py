@@ -357,6 +357,8 @@ _SINGLE_CHUNK_PANEL_BYTES = 1 << 20
 _SINGLE_CHUNK_K = 4096
 # Half of L2 for a thread's own rows of A; the weight streams through the rest.
 _PRIVATE_A_BYTES = 1 << 20
+# K pairs per copy step of :func:`_matmul_prepacked_vnni_staged` (literal there).
+_STAGE_PAIRS = 256
 # f32 accumulator elements of a prepacked VNNI tile (1 MiB).
 _PREPACKED_ACC_ELEMENTS = 1 << 18
 
@@ -600,6 +602,69 @@ def _matmul_prepacked_vnni(
 
 
 @per_config(backend="mlir", ignore_warnings=_OUT_CHECK_WARNINGS)
+def _matmul_prepacked_vnni_staged(
+    a5: Tensor,
+    b4: Tensor,
+    bias2: Tensor | None,
+    scale2: Tensor | None,
+    shift2: Tensor | None,
+    epilogue: Callable[[Tensor], Tensor],
+    stage: Tensor,
+) -> Tensor:
+    """:func:`_matmul_prepacked_vnni` of whole-row tiles, with each tile's rows
+    of A staged in a workspace. ``a5`` is A ``[M, K/2, 2]`` viewed as
+    ``[programs, blocks, rows, K/2, 2]``; ``stage`` is ``[programs, 1, rows,
+    K/2, 2]``; the result is ``[programs, blocks, rows, N/P, P]``.
+
+    Each program runs its row blocks in turn: it copies the block into its own
+    slice of ``stage``, then runs every panel against that slice. The panels
+    reuse a tile's rows from L2, so where those rows sit in physical memory
+    decides how evenly they fill L2's sets; the workspace's placement is fixed
+    (2 MiB pages, contiguous), the input's isn't. One program per thread
+    keeps each slice in that thread's L2 from one block, and one call, to the
+    next. K runs as one chunk and the copy in chunks of
+    ``_STAGE_PAIRS`` pairs.
+
+    The workspace belongs to the bound kernel (:func:`_prepacked_bound`), so
+    two calls of it must not run at the same time.
+    """
+    programs, blocks, rows, pairs, _ = a5.shape
+    panels, _, panel, _ = b4.shape
+    blocks = hl.specialize(blocks)
+    rows = hl.specialize(rows)
+    pairs = hl.specialize(pairs)
+    panel = hl.specialize(panel)
+    hl.specialize(b4.size(1))
+    hl.specialize(a5.size(4))
+    hl.specialize(b4.size(3))
+    result = output_pool.empty(
+        (programs, blocks, rows, panels, panel), dtype=a5.dtype, device=a5.device
+    )
+    for tile_g in hl.tile(programs):
+        for tile_b in hl.tile(blocks, block_size=1):
+            for tile_c in hl.tile(pairs, block_size=256):  # _STAGE_PAIRS
+                stage[tile_g, :, :, tile_c, :] = a5[tile_g, tile_b, :, tile_c, :]
+            for tile_p in hl.tile(panels, block_size=1):
+                acc = hl.zeros(
+                    [tile_g, tile_b, rows, tile_p, panel], dtype=torch.float32
+                )
+                for tile_kp in hl.tile(pairs):
+                    acc = acc + torch.einsum(
+                        "gbmcv,pcnv->gbmpn",
+                        stage[tile_g, :, :, tile_kp, :],
+                        b4[tile_p, tile_kp, :, :],
+                    )
+                if bias2 is not None:
+                    acc = acc + bias2[tile_p, :]
+                if scale2 is not None:
+                    acc = acc * scale2[tile_p, :]
+                if shift2 is not None:
+                    acc = acc + shift2[tile_p, :]
+                result[tile_g, tile_b, :, tile_p, :] = epilogue(acc).to(a5.dtype)
+    return result
+
+
+@per_config(backend="mlir", ignore_warnings=_OUT_CHECK_WARNINGS)
 def _matmul_prepacked_rows(
     a: Tensor,
     b3: Tensor,
@@ -775,7 +840,7 @@ def _matmul_prepacked_vnni_call(
     bulk = m // tile_m * tile_m
     if bulk == m:
         bound, consts = _prepacked_bound(a3, *operands, tile_m)
-        out = bound(a3, *operands, *consts).view(m, n_pad)
+        out = bound(_staged_operand(a3, b4, tile_m), *operands, *consts).view(m, n_pad)
         return out if n == n_pad else out[:, :n]
 
     rest = _round_up(m - bulk, BLOCK_M)
@@ -806,6 +871,35 @@ def _private_row_tile(m: int, k: int) -> int | None:
     if threads < 1 or rows < BLOCK_M or m % rows or (m // rows) % threads:
         return None
     return rows
+
+
+def _staged_shape(
+    m: int, k: int, panels: int, panel: int, tile_m: int
+) -> tuple[int, int, int, int, int] | None:
+    """``[programs, blocks, rows, K/2, 2]`` of A for
+    :func:`_matmul_prepacked_vnni_staged`, which whole-row tiles of
+    ``tile_m`` rows take when each thread has two or more of them and K is
+    ``_SINGLE_CHUNK_K`` (one chunk, whole copy steps); else ``None``. One
+    program per thread: its workspace slice then serves all of its tiles.
+    Staging was measured to pay off only at that K (128-row tiles); at
+    K = 1024 (512-row tiles) it changed nothing, so it isn't used there."""
+    threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
+    if (
+        panel != BLOCK_N
+        or tile_m != _private_row_tile(m, k)
+        or k != _SINGLE_CHUNK_K
+        or m // tile_m < 2 * threads
+    ):
+        return None
+    return (threads, m // tile_m // threads, tile_m, k // 2, 2)
+
+
+def _staged_operand(a3: Tensor, b4: Tensor, tile_m: int) -> Tensor:
+    """``a3`` as :func:`_prepacked_bound`'s kernel for ``tile_m`` takes it."""
+    m, pairs, _ = map(int, a3.shape)
+    panels, _, panel, _ = map(int, b4.shape)
+    shape = _staged_shape(m, 2 * pairs, panels, panel, tile_m)
+    return a3 if shape is None else a3.view(shape)
 
 
 def _prepacked_span(m: int, k: int, panels: int, panel: int, tile_m: int) -> int:
@@ -878,6 +972,9 @@ def _prepacked_bound(
     m, pairs, _ = map(int, a3.shape)
     panels, _, panel, _ = map(int, b4.shape)
     span = _prepacked_span(m, 2 * pairs, panels, panel, tile_m)
+    staged = (
+        None if out is not None else _staged_shape(m, 2 * pairs, panels, panel, tile_m)
+    )
     key = (
         "prepacked",
         m,
@@ -892,8 +989,21 @@ def _prepacked_bound(
         os.environ.get("OMP_NUM_THREADS"),
         epilogue,
         span,
+        staged,
     )
-    if (cached := _FUSED_PACK_BOUND.get(key)) is None:
+    if (cached := _FUSED_PACK_BOUND.get(key)) is None and staged is not None:
+        # The workspace lives as long as the cache entry holds it.
+        stage = output_pool.empty(
+            (staged[0], 1, *staged[2:]), dtype=a3.dtype, device=a3.device
+        )
+        consts = (stage,)
+        bound = _matmul_prepacked_vnni_staged((1, pairs)).bind(
+            (a3.view(staged), b4, bias2, scale2, shift2, epilogue, *consts)
+        )
+        cached = _FUSED_PACK_BOUND[key] = (bound, consts)
+        if len(_FUSED_PACK_BOUND) > _FUSED_PACK_BOUND_SIZE:
+            _FUSED_PACK_BOUND.popitem(last=False)
+    elif cached is None:
         pairs_even = pairs // BLOCK_K * BLOCK_K
         chunk = _prepacked_k_chunk(pairs_even, panel, tile_m)
         pairs_chunked = pairs_even // chunk * chunk
@@ -1799,6 +1909,7 @@ def prepacked_b_call(
         bound, consts = _prepacked_bound(
             a.view(pairs), b4, bias2, scale2, shift2, epilogue, tile_m
         )
+        pairs = tuple(_staged_operand(a.view(pairs), b4, tile_m).shape)
         bound_args = (a.view(pairs), b4, bias2, scale2, shift2, epilogue, *consts)
 
         def run(x: Tensor) -> Tensor:
