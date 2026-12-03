@@ -88,15 +88,18 @@ def stack_taps(
     run: object,
     taps: tuple[tuple[int, int, int], ...],
     layout: tuple[int, ...],
+    stride: int = 1,
 ) -> Tensor:
     """The tiles of ``x`` ``[N, G, ICg, D, H, W]`` that ``taps`` read for a run of
     output positions, stacked: at batch ``n``, group ``g``, plane ``d``, row ``h``
     (strides multiplied in) and the tile ``run``, each plus the tap's offsets;
-    ``layout`` from :func:`taps_layout`. B of :func:`tap_product`, once padded."""
-    tiles = [
-        hl.load(x, [n, g, slice(None), d + t[0], h + t[1], run.index + t[2]])
-        for t in taps
-    ]
+    ``layout`` from :func:`taps_layout`. B of :func:`tap_product`, once padded.
+    With a ``stride`` along the run, ``x``'s last dim is viewed as ``[W / stride,
+    stride]``."""
+    tiles = []
+    for t in taps:
+        last = [run.index + t[2] // stride] + [t[2] % stride] * (stride > 1)
+        tiles.append(hl.load(x, [n, g, slice(None), d + t[0], h + t[1], *last]))
     if not layout:
         return torch.stack(tiles)
     blocks, pairs, k, pad = layout
@@ -126,14 +129,15 @@ def _correlate_runs(
     taps: hl.constexpr,
     stride_d: hl.constexpr,
     stride_h: hl.constexpr,
+    stride_w: hl.constexpr,
     run_size: hl.constexpr,
     layout: hl.constexpr,
     k_pad: hl.constexpr,
     m_pad: hl.constexpr,
     out: Tensor,
 ) -> Tensor:
-    """:func:`correlation` of stride 1 along the run: ``x`` ``[N, G, ICg, D, H, W]``,
-    ``out`` ``[N, G, OCg, OD, OH, OW]``, ``bias`` ``[G, OCg]``."""
+    """:func:`correlation` by runs: ``x`` ``[N, G, ICg, D, H, W]`` (``[.., W / stride_w,
+    stride_w]`` with a stride along the runs), ``out`` ``[N, G, OCg, OD, OH, OW]``, ``bias`` ``[G, OCg]``."""
     n, g, _, od, oh, ow = out.shape
     for tn, tg, td, th, run in hl.tile(
         [n, g, od, oh, ow], block_size=[1, 1, 1, 1, run_size]
@@ -147,6 +151,7 @@ def _correlate_runs(
             run,
             taps,
             layout,
+            stride_w,
         )
         acc = hl.zeros([w.size(2), run], dtype=torch.float32)
         if x.dtype == torch.float32:
@@ -413,11 +418,9 @@ def correlation(
     split = _split_taps(weight, offsets) if tile_bytes <= _MAX_ROW_BYTES else None
 
     def runs_plan(width: int) -> tuple[object, tuple[object, ...]]:
-        if stride[2] != 1:
-            raise NotImplementedError("a stride along a long last dim")
         layout = taps_layout(weight)
         k_pad = layout[3] or 0 if layout else 0
-        values = (offsets, stride[0], stride[1], run_tile(out3[2]))
+        values = (offsets, *stride, run_tile(out3[2]))
         values += (layout, k_pad, m_pad)
         return _correlate_runs, pack_taps(weight), values
 
@@ -429,10 +432,15 @@ def correlation(
     plans: dict[int, tuple[object, Tensor, tuple[object, ...]]] = {}
 
     def call(x: Tensor) -> Tensor:
-        if last_pad and split is None:
-            x = pad_nd(x, (0,) * (spatial - 1) + (last_pad,), (0,) * spatial)
+        if split is None:
+            # Runs are read in place: the padding, and whole strides, as a copy.
+            high = -(int(x.shape[-1]) + last_pad) % stride[2]
+            zeros = (0,) * (spatial - 1)
+            x = pad_nd(x, (*zeros, last_pad), (*zeros, high))
         n, width = int(x.shape[0]), int(x.shape[-1])
         x6 = x.contiguous().view(n, g, ic, *unit, *x.shape[2:])
+        if split is None and stride[2] > 1:
+            x6 = x6.unflatten(-1, (-1, stride[2]))
         out = output_pool.empty((n, g, oc, *out3), dtype=x.dtype, device=x.device)
         if width not in plans:
             plan = (runs_plan if split is None else rows_plan)(width)
