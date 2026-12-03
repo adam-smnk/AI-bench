@@ -1,7 +1,7 @@
 # Problem Spec YAML Reference
 
 A quick reference for hand-writing problem spec files (for examples, see files in
-`problems/specs/KernelBench/level*/*.yaml`).
+`problems/specs/KernelBench/level*/*.yaml` and `problems/specs/vllm_cpu/*/*.yaml`).
 
 ## Annotated template
 
@@ -205,3 +205,35 @@ This is equivalent to writing three separate variants that share the same
 - `params` must only reference names declared under `inputs`.
 - If any input uses `dtype: inherit`, the variant must set its own `dtype`.
 - Custom variant category names beyond standardized keys e.g., `ci` or `bench-gpu`, are allowed
+
+## Suites
+
+A suite is a directory `problems/specs/<suite>/<group>/<problem>.yaml`, selected
+with `--suite <suite>` of `ai-bench` and `ai-bench-compare` (default:
+`KernelBench`, whose groups are `level1` to `level4`). The runner looks for the
+other files by the same names:
+
+| What | Where |
+|---|---|
+| Spec | `problems/specs/<suite>/<group>/<problem>.yaml` |
+| PyTorch reference | `references/<suite>/<group>/<problem>.py` (KernelBench: `third_party/KernelBench/KernelBench/<group>/<problem>.py`) |
+| Other backends | `backends/<backend>/<device>/<suite>/<group>/<problem>.py` |
+
+The reference is a `Model(torch.nn.Module)` whose constructor takes the
+spec's `inits`; its own `get_inputs` and `get_init_inputs` are not used.
+
+The `vllm_cpu` suite has the groups `motif` (one problem per operation of a
+decoder layer, numbered as in the motif list) and `fused` (chains of them).
+Its references are plain PyTorch, written from the definitions or adapted from
+vLLM's PyTorch-native functions; `references/vllm_cpu/NOTICE` names the sources
+and the license. Its variants:
+
+- `ci`: float32 and tiny, with odd row counts and sizes that are not
+  multiples of 32;
+- `bench-cpu`: bfloat16 with the shapes of Llama-3.1-8B, Qwen3-4B and
+  Gemma-3-4B at 2048 rows (prefill), and 64 and 12 rows (decode). Dims that
+  select a variant of the operation, such as `EPS` and `GEMMA` of the RMSNorm
+  problems, are passed to the constructor through `inits` like sizes.
+
+A reference may return several tensors; `ai-bench-compare` checks every one of
+them, and a different number or structure of outputs fails the check.
