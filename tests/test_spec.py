@@ -512,6 +512,8 @@ class TestStructuredInputs:
         entry = {"shape": ["N"], "dtype": "int64", "range": [3, "HI"], "distinct": True}
         x = self._inputs(entry, {"N": 7, "HI": 10})
         assert sorted(x.tolist()) == list(range(3, 10))
+        rows = self._inputs({**entry, "shape": ["M", "N"]}, {"M": 3, "N": 7, "HI": 10})
+        assert all(sorted(row) == list(range(3, 10)) for row in rows.tolist())
         with pytest.raises(ValueError, match="distinct"):
             self._inputs(entry, {"N": 8, "HI": 10})
 

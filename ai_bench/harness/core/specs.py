@@ -1,7 +1,6 @@
 import copy
 from enum import StrEnum
 from functools import cache
-import math
 from typing import Dict
 
 import torch
@@ -253,14 +252,14 @@ def _random_int(
     dtype: torch.dtype,
     device: torch.device | None,
 ) -> torch.Tensor:
-    """Integers of [low, high), optionally without duplicates."""
+    """Integers of [low, high), optionally without duplicates in the last dim."""
     if not distinct:
         return torch.randint(low, high, shape, dtype=dtype, device=device)
-    count = math.prod(shape)
+    *batch, count = shape
     if count > high - low:
         raise ValueError(f"No {count} distinct values in [{low}, {high})")
-    values = torch.randperm(high - low, device=device)[:count] + low
-    return values.reshape(shape).to(dtype)
+    order = torch.rand([*batch, high - low], device=device).argsort(dim=-1)
+    return (order[..., :count] + low).to(dtype)
 
 
 def get_inplace_inputs(

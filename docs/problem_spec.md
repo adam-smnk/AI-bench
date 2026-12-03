@@ -78,7 +78,7 @@ inputs:
 | `shape` | yes | list of dim names | Names of dims (declared in a variant's `dims`) composing the tensor's shape. An entry may also be a number or a [formula](#formula-fields-flop-mem_bytes) over dims, e.g. `N + 1`. |
 | `dtype` | yes | string | A torch dtype name (`float32`, `float16`, `bfloat16`, `int64`, `bool`, ...), or `inherit` to reuse the variant's own `dtype`. |
 | `range` | no | `[low, high]` | Value range for integer/bool inputs, without `high`. Each bound is a number, a dim name, or a formula over dims. |
-| `distinct` | no | bool | Integer values without duplicates, e.g. for an index mapping. |
+| `distinct` | no | bool | Integer values without duplicates along the last dim, e.g. for an index mapping. |
 | `choices` | no | list of values | Draw every element from this list, whatever the dtype, instead of at random from its usual range. |
 | `inplace` | no | bool | The kernel overwrites this input. Every timed call starts from its original values; restoring them isn't timed. |
 | `inits` | no | list of strings | Initialization transforms applied in order (see [Input init transforms](#input-init-transforms)). |
