@@ -1,4 +1,7 @@
-"""Log-probabilities of selected tokens of every row, in f32."""
+"""Log-probabilities of selected tokens of every row, in f32.
+
+A vocabulary of one token is not supported.
+"""
 
 import math
 

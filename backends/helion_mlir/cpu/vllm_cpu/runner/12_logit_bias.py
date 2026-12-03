@@ -1,14 +1,17 @@
 """Allowed tokens, logit bias and minimum length of every request, in place."""
 
-import helion
+import math
+
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
 from torch import Tensor
 import torch.nn as nn
 
+from helion_mlir_cpu_utils import per_config
 
-# One program per row. The chunk is only that of the fill with -inf.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1024, 16, 16]))
+
+# One program per row.
+@per_config(backend="mlir")
 def apply_logit_bias(
     logits: Tensor,
     idx_mapping: Tensor,
@@ -47,4 +50,6 @@ def apply_logit_bias(
 
 class Model(nn.Module):
     def forward(self, *state):
-        return apply_logit_bias(*state)
+        # Chunks of the fill with -inf divide the row: a partial one is slow.
+        chunk = math.gcd(state[0].shape[1], 1024)
+        return apply_logit_bias((chunk, 16, 16))(*state)

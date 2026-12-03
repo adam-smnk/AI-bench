@@ -8,17 +8,11 @@ from torch import Tensor
 import torch.nn as nn
 
 
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1024]))
+@helion.kernel(backend="mlir", config=helion.Config())
 def token_ranks(logits: Tensor, token_ids: Tensor) -> Tensor:
-    rows, vocab = logits.shape
-    out = torch.empty([rows], dtype=torch.int64, device=logits.device)
-    for r in hl.grid(rows):
-        x = logits[r, token_ids[r]].to(torch.float32)
-        count = hl.zeros([], dtype=torch.int32)
-        for v in hl.tile(vocab):
-            above = logits[r, v].to(torch.float32) >= x
-            count = count + above.sum(dtype=torch.int32)
-        out[r] = count.to(torch.int64)
+    out = torch.empty([logits.size(0)], dtype=torch.int64, device=logits.device)
+    for r in hl.grid(logits.size(0)):
+        out[r] = (logits[r, :] >= logits[r, token_ids[r]]).sum()
     return out
 
 
