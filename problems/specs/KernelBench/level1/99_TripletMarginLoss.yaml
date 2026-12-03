@@ -33,6 +33,6 @@ bench-cpu:
   - params: [anchor, positive, negative]
     dtype: float32
     dims:
-      BATCH_SIZE: 8192
+      BATCH_SIZE: 32768
       INPUT_DIM: 2048
       MARGIN: 1.0
