@@ -27,5 +27,5 @@ bench-cpu:
   - params: [predictions, targets]
     dtype: float32
     dims:
-      BATCH_SIZE: 16384
+      BATCH_SIZE: 32768
       NUM_CLASSES: 2048

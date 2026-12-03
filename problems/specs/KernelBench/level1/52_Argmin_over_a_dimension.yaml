@@ -28,7 +28,7 @@ bench-cpu:
   - params: [x]
     dtype: float32
     dims:
-      BATCH_SIZE: 32
+      BATCH_SIZE: 64
       DIM1: 1024
       DIM2: 1023
       ARGMIN_DIM: 1
