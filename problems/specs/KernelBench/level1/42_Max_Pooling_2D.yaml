@@ -47,3 +47,14 @@ bench-cpu:
       STRIDE: 1
       PADDING: 1
       DILATION: 1
+  - params: [x]
+    dtype: float32
+    dims:
+      BATCH_SIZE: 16
+      CHANNELS: 64
+      HEIGHT: 128
+      WIDTH: 128
+      KERNEL_SIZE: 4
+      STRIDE: 1
+      PADDING: 1
+      DILATION: 1

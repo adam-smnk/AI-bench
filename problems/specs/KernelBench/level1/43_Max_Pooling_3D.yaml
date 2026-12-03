@@ -4,7 +4,10 @@ inputs:
     dtype: inherit
 
 inits:
-  - dim: FEATURES
+  - dim: KERNEL_SIZE
+  - dim: STRIDE
+  - dim: PADDING
+  - dim: DILATION
 
 ci:
   - params: [x]
@@ -15,6 +18,10 @@ ci:
       DIM1: 16
       DIM2: 16
       DIM3: 16
+      KERNEL_SIZE: 4
+      STRIDE: 4
+      PADDING: 0
+      DILATION: 1
 
 simple-cpu:
   - params: [x]
@@ -25,3 +32,21 @@ simple-cpu:
       DIM1: 16
       DIM2: 16
       DIM3: 16
+      KERNEL_SIZE: 4
+      STRIDE: 4
+      PADDING: 0
+      DILATION: 1
+
+bench-cpu:
+  - params: [x]
+    dtype: float32
+    dims:
+      BATCH_SIZE: 4
+      FEATURES: 32
+      DIM1: 64
+      DIM2: 64
+      DIM3: 64
+      KERNEL_SIZE: 3
+      STRIDE: 2
+      PADDING: 1
+      DILATION: 3

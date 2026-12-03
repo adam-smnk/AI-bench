@@ -37,3 +37,12 @@ bench-cpu:
       OUT_CHANNELS: 64
       KERNEL_SIZE: 6
       LENGTH: 256
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      BATCH_SIZE: 32
+      IN_CHANNELS: 128
+      OUT_CHANNELS: 128
+      KERNEL_SIZE: 3
+      LENGTH: 8192
+    flop: "2*BATCH_SIZE*IN_CHANNELS*LENGTH*OUT_CHANNELS*KERNEL_SIZE"

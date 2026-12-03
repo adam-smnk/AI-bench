@@ -22,3 +22,11 @@ simple-cpu:
     dims:
       BATCH_SIZE: 64
       INPUT_DIM: 64
+
+bench-cpu:
+  - params: [predictions, targets]
+    dtype: float32
+    dims:
+      BATCH_SIZE: 4096
+      INPUT_DIM: 8192
+    flop: "3*BATCH_SIZE*INPUT_DIM"

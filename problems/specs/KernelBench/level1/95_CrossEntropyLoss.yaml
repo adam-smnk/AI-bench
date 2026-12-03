@@ -22,3 +22,10 @@ simple-cpu:
     dims:
       BATCH_SIZE: 64
       NUM_CLASSES: 8
+
+bench-cpu:
+  - params: [predictions, targets]
+    dtype: float32
+    dims:
+      BATCH_SIZE: 16384
+      NUM_CLASSES: 2048
