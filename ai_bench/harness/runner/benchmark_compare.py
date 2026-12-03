@@ -9,6 +9,7 @@ from typing import Optional
 import torch
 
 from ai_bench.harness import core as ai_hc
+from ai_bench.harness.runner import DEFAULT_SUITE
 from ai_bench.harness.runner import KernelBenchRunner
 from ai_bench.harness.runner.config import FlopsUnit
 from ai_bench.harness.runner.config import MemBwUnit
@@ -216,6 +217,7 @@ def benchmark_problem(
     dtype: str | None = None,
     flops_unit: FlopsUnit = FlopsUnit.TFLOPS,
     mem_bw_unit: MemBwUnit = MemBwUnit.GBS,
+    suite: str = DEFAULT_SUITE,
 ) -> dict:
     """Benchmark a specific problem across multiple backends.
 
@@ -234,6 +236,7 @@ def benchmark_problem(
         dtype: Run only variants whose problem-spec dtype matches this value.
         flops_unit: FLOPS unit to use for reporting.
         mem_bw_unit: Memory bandwidth unit to use for reporting.
+        suite: Problem suite, the name of its spec directory.
     Returns:
         Dictionary with benchmark results
     """
@@ -282,6 +285,7 @@ def benchmark_problem(
                     dtype=dtype,
                     flops_unit=flops_unit,
                     mem_bw_unit=mem_bw_unit,
+                    suite=suite,
                 )
 
                 spec_path = runner.specs / level / f"{kernel_name}.yaml"

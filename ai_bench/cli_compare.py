@@ -19,13 +19,15 @@ from ai_bench.harness.runner.benchmark_compare import print_comparison_brief
 from ai_bench.utils import finder
 
 
-def get_problem_choices() -> list[str]:
+def get_problem_choices(suite: str = ai_hr.DEFAULT_SUITE) -> list[str]:
     """
-    Generate available choices for KernelBench problems.
+    Generate available choices for the problems of a suite.
+    Args:
+        suite: Problem suite, the name of its spec directory.
     Returns:
         List of CLI problem choices.
     """
-    kb_specs = finder.specs() / "KernelBench"
+    kb_specs = finder.specs() / suite
     choices = []
     for level_dir in sorted(
         Path(entry) for entry in os.scandir(kb_specs) if entry.is_dir()
@@ -36,8 +38,17 @@ def get_problem_choices() -> list[str]:
     return choices
 
 
-def create_parser() -> argparse.ArgumentParser:
-    """Create argument parser for CLI."""
+def create_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
+    """Create argument parser for CLI.
+
+    Args:
+        argv: Command line arguments, read for the suite that sets the
+            problem choices (defaults to sys.argv[1:])
+    """
+    suite_parser = argparse.ArgumentParser(add_help=False)
+    suite_parser.add_argument("--suite", default=ai_hr.DEFAULT_SUITE)
+    suite = suite_parser.parse_known_args(argv)[0].suite
+
     parser = argparse.ArgumentParser(
         description="Compare kernel performance across backends",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -60,13 +71,22 @@ Examples:
         """,
     )
 
-    problem_choices = get_problem_choices()
+    if suite == ai_hr.DEFAULT_SUITE:
+        problem_choices = get_problem_choices()
+    else:
+        problem_choices = get_problem_choices(suite)
     parser.add_argument(
         "--problem",
         metavar="PROBLEM",
         required=True,
-        help="KernelBench problem: level[1-4]/kernel_name",
+        help="Problem: level[1-4]/kernel_name for KernelBench, "
+        "group/kernel_name for other suites",
         choices=problem_choices,
+    )
+    parser.add_argument(
+        "--suite",
+        default=ai_hr.DEFAULT_SUITE,
+        help="Problem suite, e.g. vllm_cpu (default: %(default)s)",
     )
     parser.add_argument(
         "--xpu", action="store_true", help="Run on Intel XPU (default: CPU)"
@@ -147,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         Exit code (0 for success, non-zero for errors)
     """
-    parser = create_parser()
+    parser = create_parser(argv)
     args = parser.parse_args(argv)
 
     if args.backends:
@@ -181,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         results = benchmark_problem(
             problem=args.problem,
+            suite=args.suite,
             device=device,
             spec_type=spec_type,
             rtol=args.rtol,

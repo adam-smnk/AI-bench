@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 # Global path configuration
 _specs_dir: Path | None = None
 _kernels_dir: Path | None = None
+_references_dir: Path | None = None
 _triton_kernels_dir: Path | None = None
 _cutile_kernels_dir: Path | None = None
 _helion_kernels_dir: Path | None = None
@@ -88,6 +89,7 @@ def is_env_loaded() -> bool:
 def configure(
     specs_dir: Path | str | None = None,
     kernels_dir: Path | str | None = None,
+    references_dir: Path | str | None = None,
     triton_kernels_dir: Path | str | None = None,
     cutile_kernels_dir: Path | str | None = None,
     helion_kernels_dir: Path | str | None = None,
@@ -104,6 +106,8 @@ def configure(
     Args:
         specs_dir: Path to YAML spec files directory
         kernels_dir: Path to PyTorch kernel implementations
+        references_dir: Path to PyTorch references of the suites other than
+            KernelBench
         triton_kernels_dir: Path to Triton kernel implementations
         cutile_kernels_dir: Path to CuTile kernel implementations
         helion_kernels_dir: Path to Helion kernel implementations
@@ -123,6 +127,7 @@ def configure(
     global \
         _specs_dir, \
         _kernels_dir, \
+        _references_dir, \
         _triton_kernels_dir, \
         _cutile_kernels_dir, \
         _helion_kernels_dir, \
@@ -136,6 +141,8 @@ def configure(
         _specs_dir = Path(specs_dir)
     if kernels_dir is not None:
         _kernels_dir = Path(kernels_dir)
+    if references_dir is not None:
+        _references_dir = Path(references_dir)
     if triton_kernels_dir is not None:
         _triton_kernels_dir = Path(triton_kernels_dir)
     if cutile_kernels_dir is not None:
@@ -162,6 +169,7 @@ def reset_configuration() -> None:
     global \
         _specs_dir, \
         _kernels_dir, \
+        _references_dir, \
         _triton_kernels_dir, \
         _cutile_kernels_dir, \
         _helion_kernels_dir, \
@@ -173,6 +181,7 @@ def reset_configuration() -> None:
         _env_loaded
     _specs_dir = None
     _kernels_dir = None
+    _references_dir = None
     _triton_kernels_dir = None
     _cutile_kernels_dir = None
     _helion_kernels_dir = None
@@ -290,6 +299,37 @@ def kernel_bench_dir() -> Path:
         return path
 
     return _get_path(_kernels_dir, "AIBENCH_KERNELS_DIR", default, "Kernels directory")
+
+
+def references_dir() -> Path:
+    """Path to the PyTorch references of the suites other than KernelBench.
+
+    Each suite has its own subdirectory, e.g. ``vllm_cpu``.
+
+    Can be configured via:
+    - ai_bench.configure(references_dir=...)
+    - AIBENCH_REFERENCES_DIR environment variable
+    - Auto-detected from project structure
+
+    Returns:
+        Path to PyTorch references directory
+
+    Raises:
+        ConfigurationError: If path cannot be determined
+    """
+
+    def default() -> Path:
+        path = project_root() / "references"
+        if not path.exists():
+            raise FileNotFoundError(f"Default references path not found: {path}")
+        return path
+
+    return _get_path(
+        _references_dir,
+        "AIBENCH_REFERENCES_DIR",
+        default,
+        "References directory",
+    )
 
 
 def triton_kernels_dir() -> Path:
