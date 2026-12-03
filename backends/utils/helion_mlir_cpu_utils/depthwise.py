@@ -211,6 +211,37 @@ def _depthwise_kernel(
     return out
 
 
+def supports_depthwise(
+    x: Tensor,
+    weight: Tensor,
+    stride: int | Sequence[int] = 1,
+    padding: int | Sequence[int] | str = 0,
+    dilation: int | Sequence[int] = 1,
+) -> bool:
+    """Whether :func:`depthwise_nd` can convolve ``x``: ``[N, C, *S]`` with 1 or 2
+    spatial dims, f32 or bf16, on the CPU and not empty, one filter per channel and
+    numeric padding."""
+    axes = x.dim() - 2
+    if (
+        axes not in (1, 2)
+        or weight.dim() != x.dim()
+        or weight.shape[:2] != (x.shape[1], 1)
+        or x.dtype not in (torch.float32, torch.bfloat16)
+        or weight.dtype != x.dtype
+        or x.device.type != "cpu"
+        or not x.numel()
+        or isinstance(padding, str)
+    ):
+        return False
+    kernel = tuple(weight.shape[2:])
+    stride, padding, dilation = (per_axis(v, axes) for v in (stride, padding, dilation))
+    return (
+        min(kernel + stride + dilation) > 0
+        and min(padding) >= 0
+        and min(output_sizes(x.shape[2:], kernel, stride, padding, dilation)) > 0
+    )
+
+
 def depthwise_nd(
     x: Tensor,
     weight: Tensor,
@@ -222,24 +253,17 @@ def depthwise_nd(
     """``F.conv{1,2}d(x, weight, bias, stride, padding, dilation, groups=C)`` of
     ``x`` ``[N, C, *S]`` and ``weight`` ``[C, 1, *K]`` in f32 or bf16: one filter
     per channel, no channel multiplier."""
-    axes = x.dim() - 2
-    if (
-        axes not in (1, 2)
-        or weight.dim() != x.dim()
-        or weight.shape[:2] != (x.shape[1], 1)
-        or x.dtype not in (torch.float32, torch.bfloat16)
-    ):
+    if not supports_depthwise(x, weight, stride, padding, dilation):
         raise ValueError(
-            f"depthwise_nd() expects [N, C, *S] (1 or 2 spatial dims) in float32 or "
-            f"bfloat16 and a weight [C, 1, *K], got {tuple(x.shape)}, {x.dtype} and "
-            f"{tuple(weight.shape)}"
+            f"depthwise_nd() does not support {tuple(x.shape)}, {x.dtype}, weight "
+            f"{tuple(weight.shape)}, {weight.dtype}, stride {stride}, padding "
+            f"{padding}, dilation {dilation}; see supports_depthwise()"
         )
+    axes = x.dim() - 2
     n, c, *sizes = map(int, x.shape)
     kernel = tuple(map(int, weight.shape[2:]))
     stride, padding, dilation = (per_axis(v, axes) for v in (stride, padding, dilation))
     out = output_sizes(sizes, kernel, stride, padding, dilation)
-    if min(out) < 1 or not x.numel():
-        raise ValueError(f"no window of {kernel} in {tuple(x.shape)}")
     unit, none = (1,) * (2 - axes), (0,) * (2 - axes)
     reach = (kernel[-1] - 1) * dilation[-1]
     numbers = (

@@ -220,6 +220,33 @@ def _pool_kernel(
     return out
 
 
+def supports_pooling(
+    x: Tensor,
+    axes: int,
+    kernel: int | Sequence[int],
+    stride: int | Sequence[int] | None = None,
+    padding: int | Sequence[int] = 0,
+    dilation: int | Sequence[int] = 1,
+) -> bool:
+    """Whether :func:`max_pool_nd` and :func:`avg_pool_nd` can pool ``x``: f32 or
+    bf16 on the CPU, not empty, and a window torch accepts."""
+    if (
+        x.dim() not in (axes + 1, axes + 2)
+        or x.dtype not in (torch.float32, torch.bfloat16)
+        or x.device.type != "cpu"
+        or not x.numel()
+    ):
+        return False
+    kernel = per_axis(kernel, axes)
+    stride = per_axis(stride, axes) if stride else kernel
+    padding, dilation = per_axis(padding, axes), per_axis(dilation, axes)
+    return (
+        min(kernel + stride + dilation) > 0
+        and all(0 <= 2 * p <= k for p, k in zip(padding, kernel, strict=True))
+        and min(output_sizes(x.shape[-axes:], kernel, stride, padding, dilation)) > 0
+    )
+
+
 def _pool(
     x: Tensor,
     axes: int,
@@ -231,24 +258,18 @@ def _pool(
     combine: Callable[[Tensor, Tensor], Tensor],
     finish: Callable[..., Tensor],
 ) -> Tensor:
-    kernel = per_axis(kernel, axes)
-    stride = kernel if stride is None or stride == () else per_axis(stride, axes)
-    padding, dilation = per_axis(padding, axes), per_axis(dilation, axes)
-    if x.dim() not in (axes + 1, axes + 2) or x.dtype not in (
-        torch.float32,
-        torch.bfloat16,
-    ):
+    if not supports_pooling(x, axes, kernel, stride, padding, dilation):
         raise ValueError(
-            f"{axes}-D pooling expects ([N,] C, *S) in float32 or bfloat16, got "
-            f"{tuple(x.shape)}, {x.dtype}"
+            f"{axes}-D pooling does not support {tuple(x.shape)}, {x.dtype}, window "
+            f"{kernel}, stride {stride}, padding {padding}, dilation {dilation}; see "
+            "supports_pooling()"
         )
-    if any(2 * p > k for p, k in zip(padding, kernel, strict=True)):
-        raise ValueError(f"padding {padding} over half of the window {kernel}")
+    kernel = per_axis(kernel, axes)
+    stride = per_axis(stride, axes) if stride else kernel
+    padding, dilation = per_axis(padding, axes), per_axis(dilation, axes)
     x = x.contiguous()
     lead, sizes = x.shape[:-axes], tuple(map(int, x.shape[-axes:]))
     out = output_sizes(sizes, kernel, stride, padding, dilation)
-    if min(out) < 1 or not x.numel():
-        raise ValueError(f"no window of {kernel} in {tuple(x.shape)}")
     unit = (1,) * (3 - axes)
     runs = long_row(
         sizes[-1], kernel[-1], stride[-1], padding[-1], dilation[-1], out[-1]
@@ -285,7 +306,8 @@ def max_pool_nd(
     dilation: int | Sequence[int] = 1,
 ) -> Tensor:
     """``F.max_pool{axes}d`` over the last ``axes`` dims (1 to 3) of f32 or bf16,
-    NaN propagated as torch does; no ``ceil_mode``, no indices."""
+    NaN propagated as torch does; no ``ceil_mode``, no indices. Raises
+    ``ValueError`` where :func:`supports_pooling` is false."""
     return _pool(
         x,
         axes,
@@ -307,5 +329,6 @@ def avg_pool_nd(
     padding: int | Sequence[int] = 0,
 ) -> Tensor:
     """``F.avg_pool{axes}d`` over the last ``axes`` dims (1 to 3) of f32 or bf16,
-    with the padding counted (torch's default); no ``ceil_mode``."""
+    with the padding counted (torch's default); no ``ceil_mode``. Raises
+    ``ValueError`` where :func:`supports_pooling` is false."""
     return _pool(x, axes, kernel, stride, padding, 1, 0.0, torch.add, _mean_row)

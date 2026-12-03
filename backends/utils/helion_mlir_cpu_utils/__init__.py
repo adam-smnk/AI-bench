@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .depthwise import depthwise_nd
+from .depthwise import supports_depthwise
 from .elementwise import leaky_relu
 from .elementwise import relu
 from .elementwise import scalar_mul
@@ -28,6 +30,9 @@ from .matmul import supports
 from .matmul import tall_output_tiles
 from .normalization import group_norm
 from .normalization import softmax
+from .pooling import avg_pool_nd
+from .pooling import max_pool_nd
+from .pooling import supports_pooling
 from .reduction import column_sum
 from .reduction import matvec
 from .reduction import row_dot
@@ -39,9 +44,11 @@ __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
     "AffineLinearCache",
     "LinearCache",
+    "avg_pool_nd",
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
+    "depthwise_nd",
     "group_norm",
     "identity_epilogue",
     "leaky_relu",
@@ -51,6 +58,7 @@ __all__ = [
     "matmul_prepacked_b",
     "matmul_prepacked_b_affine",
     "matvec",
+    "max_pool_nd",
     "pack_a_blocked",
     "pack_a_blocked_t",
     "pack_b_blocked",
@@ -66,6 +74,8 @@ __all__ = [
     "scalar_mul",
     "softmax",
     "supports",
+    "supports_depthwise",
     "supports_matvec",
+    "supports_pooling",
     "tall_output_tiles",
 ]
