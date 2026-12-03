@@ -58,6 +58,7 @@ from .linear import _storage_refs
 from .linear import cache_prepacked_weights
 from .window import bound_kernel
 from .window import pad_nd
+from .window import per_axis
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -409,9 +410,8 @@ def _row_values(
     if bf16:
         # A block is a shift if that is whole AMX steps: nothing to merge or pad.
         block_k = even if even % _STEP == 0 else _STEP
-        # TODO: one step once the compiler keeps its accumulator on AMX. Two for now:
-        # fused with the epilogue, the zeros of a single step are read outside its
-        # loop, and a part of the contraction isn't rewritten.
+        # At least two steps: a part of a single one, of one block of output channels,
+        # isn't rewritten to AMX.
         blocks = max(-(-k // block_k), 2 if block_k == _STEP else 1)
         k_pad = blocks * block_k - k
         flat = F.pad(flat.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
@@ -478,7 +478,9 @@ def correlation(
     bias2 = None if bias is None else bias.reshape(g, oc + m_pad).float().contiguous()
     n_out = -(-out3[2] // _BLOCK_N) * _BLOCK_N
     tile_bytes = max((oc + m_pad) * n_out * 4, t * ic * n_out * 2)
-    split = _split_taps(weight, offsets) if tile_bytes <= _MAX_ROW_BYTES else None
+    # A run can't be shorter than a register block.
+    by_rows = tile_bytes <= _MAX_ROW_BYTES or out3[2] <= _BLOCK_N
+    split = _split_taps(weight, offsets) if by_rows else None
 
     def runs_plan(width: int) -> tuple[object, tuple[object, ...]]:
         layout = taps_layout(weight)
@@ -524,10 +526,6 @@ class ConvCache(NamedTuple):
     """The convolution of inputs of the key's shape, weights packed."""
     sources: tuple[object, ...] = ()
     """``_storage_refs`` of the parameters, for the key."""
-
-
-def _per_dim(value: int | Sequence[int], dims: int) -> tuple[int, ...]:
-    return (int(value),) * dims if isinstance(value, int) else tuple(map(int, value))
 
 
 def _convolution(
@@ -623,9 +621,9 @@ def conv_nd(
             tuple(map(int, x.shape)),
             weight.detach().to(dtype=x.dtype, device=x.device),
             None if bias is None else bias.detach().to(dtype=x.dtype, device=x.device),
-            _per_dim(stride, spatial),
-            _per_dim(padding, spatial),
-            _per_dim(dilation, spatial),
+            per_axis(stride, spatial),
+            per_axis(padding, spatial),
+            per_axis(dilation, spatial),
             groups,
         )
         cache = ConvCache(key, call, _storage_refs(weight, bias))
@@ -650,16 +648,16 @@ def conv_layer(
         or layer.padding_mode != "zeros"
     ):
         return layer(x), cache
-    config = (layer.stride, layer.padding, layer.dilation, layer.groups)
-    reach = [
-        d * (k - 1) for d, k in zip(layer.dilation, layer.kernel_size, strict=True)
-    ]
-    if any(
-        n + 2 * p <= r
-        for n, p, r in zip(x.shape[2:], layer.padding, reach, strict=True)
-    ):
+    axes = x.dim() - 2
+    stride, padding, dilation = (
+        per_axis(v, axes) for v in (layer.stride, layer.padding, layer.dilation)
+    )
+    sizes = zip(x.shape[2:], padding, dilation, layer.kernel_size, strict=True)
+    if any(n + 2 * p <= d * (k - 1) for n, p, d, k in sizes):
         return layer(x), cache  # raises
-    out, cache = conv_nd(x, layer.weight, layer.bias, *config, cache)
+    out, cache = conv_nd(
+        x, layer.weight, layer.bias, stride, padding, dilation, layer.groups, cache
+    )
     if x.dim() > 3 and not x.is_contiguous():
         # As torch: a channels-last input gives a channels-last output.
         last = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
