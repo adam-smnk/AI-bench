@@ -171,33 +171,21 @@ def _correlate_runs(
     return out
 
 
-def _vnni_phases(tile: Tensor, pairs: int, cols: int, phases: int) -> Tensor:
-    """``[2 * pairs, cols * phases]`` in AMX's VNNI layout, ``[pairs, cols, 2]``, or
-    with several ``phases`` ``[phases, pairs, cols, 2]``: every ``phases``-th
-    column, from each of the first ones on."""
-    if phases == 1:
-        return tile.reshape(pairs, 2, cols).permute(0, 2, 1)
-    return tile.reshape(pairs, 2, cols, phases).permute(3, 0, 2, 1)
-
-
 @helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _correlate_rows(
     x: Tensor,
     w: Tensor,
     bias: Tensor | None,
     rows: hl.constexpr,
-    n_rows: hl.constexpr,
     shifts: hl.constexpr,
     n_shifts: hl.constexpr,
     stride_d: hl.constexpr,
     stride_h: hl.constexpr,
     phases: hl.constexpr,
     row_pad: hl.constexpr,
-    flat_pad: hl.constexpr,
     cols: hl.constexpr,
     by_row: hl.constexpr,
     channels: hl.constexpr,
-    even: hl.constexpr,
     k: hl.constexpr,
     k_pad: hl.constexpr,
     blocks: hl.constexpr,
@@ -220,34 +208,34 @@ def _correlate_rows(
             # Pairs of channels: each row is packed straight from the input.
             packed = torch.stack(
                 [
-                    _vnni_phases(
+                    _vnni(
                         F.pad(x[tn.begin, tg.begin, :, d + r[0], h + r[1], :], row_pad),
                         channels // 2,
-                        cols,
-                        phases,
                     )
                     for r in rows
                 ]
             )
+        elif phases == 1:
+            packed = torch.stack(
+                [
+                    F.pad(x[tn.begin, tg.begin, :, d + r[0], h + r[1], :], row_pad)
+                    for r in rows
+                ]
+            )
         else:
-            # An odd number of channels: pairs over the rows and channels.
-            stacked = torch.stack(
-                [x[tn.begin, tg.begin, :, d + r[0], h + r[1], :] for r in rows]
+            # Every column of a stride apart: all columns a shift reads, adjacent.
+            packed = torch.stack(
+                [
+                    F.pad(x[tn.begin, tg.begin, :, d + r[0], h + r[1], :], row_pad)
+                    .reshape(channels, cols, phases)
+                    .permute(2, 0, 1)
+                    for r in rows
+                ]
             )
-            flat = F.pad(
-                stacked.reshape(n_rows * channels, stacked.size(2)),
-                flat_pad,
-            )
-            if bf16:
-                packed = _vnni_phases(flat, even // 2, cols, phases)
-            elif phases > 1:
-                packed = flat.reshape(even, cols, phases).permute(2, 0, 1)
-            else:
-                packed = flat
-        # Views of one dim at a time: the stack is read in place.
         b = torch.stack([F.pad(packed, shifts[q]) for q in hl.static_range(n_shifts)])
         acc = hl.zeros([w.size(2), n_out], dtype=torch.float32)
-        if bf16:
+        # Reshapes that only merge or only split dims read the stack in place.
+        if by_row:
             pairs = b.reshape(k // 2, n_out, 2)
             if k_pad > 0:
                 padded = F.pad(pairs, (0, 0, 0, 0, 0, k_pad // 2))
@@ -255,8 +243,13 @@ def _correlate_rows(
             else:
                 b4 = pairs.reshape(blocks, block_k // 2, n_out, 2)
             acc = acc + torch.einsum("tmcv,tcnv->mn", w[tg.begin, :, :, :, :], b4)
+        elif bf16:
+            # An odd number of channels: pairs over all of K.
+            flat = F.pad(b.reshape(k, n_out), (0, 0, 0, k_pad))
+            b4 = flat.reshape(blocks, block_k // 2, 2, n_out).permute(0, 1, 3, 2)
+            acc = acc + torch.einsum("tmcv,tcnv->mn", w[tg.begin, :, :, :, :], b4)
         else:
-            b3 = b.reshape(blocks, block_k, n_out)
+            b3 = b.reshape(k, n_out).reshape(blocks, block_k, n_out)
             acc = acc + torch.einsum("tmc,tcn->mn", w[tg.begin, :, :, :], b3)
         if bias is not None:
             acc = acc + bias[tg.begin, :, None]
@@ -340,42 +333,38 @@ def _row_values(
     # Whole vectors per packed row.
     cols = max(s // phases for s in shifts) + n_out
     cols = max(cols, -(-(width + last_pad) // phases))
-    by_row = bf16 and ic % 2 == 0
-    if not by_row or (width + last_pad) % _BLOCK_N or phases > 1:
+    by_row = bf16 and ic % 2 == 0 and phases == 1
+    if not by_row or (width + last_pad) % _BLOCK_N:
         cols = -(-cols // _BLOCK_N) * _BLOCK_N
     row_pad = (last_pad, cols * phases - width - last_pad)
 
     def crop(shift: int) -> tuple[int, ...]:
         first, phase = divmod(shift, phases)
         sides = (-first, first + n_out - cols)
-        sides = (0, 0, *sides) if bf16 else sides
+        if by_row:
+            return (0, 0, *sides)
         return sides if phases == 1 else (*sides, 0, 0, -phase, phase + 1 - phases)
 
-    even = r * ic + (r * ic) % 2 if bf16 else r * ic
-    k = q * even
-    flat = F.pad(weight.reshape(g, q, oc, r * ic), (0, even - r * ic))
+    k = q * r * ic
     if bf16:
         block_k = ic if ic % _STEP == 0 else _STEP
         blocks = -(-k // block_k)
         k_pad = blocks * block_k - k
-        flat = F.pad(flat.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
+        flat = F.pad(weight.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
         w = flat.reshape(g, oc, blocks, block_k // 2, 2).transpose(1, 2).contiguous()
     else:
-        blocks, block_k, k_pad, w = q, even, 0, flat.contiguous()
+        blocks, block_k, k_pad, w = q, r * ic, 0, weight.flatten(-2).contiguous()
     values = {
         "rows": rows,
-        "n_rows": r,
         "shifts": tuple(map(crop, shifts)),
         "n_shifts": q,
         "stride_d": stride[0],
         "stride_h": stride[1],
         "phases": phases,
         "row_pad": row_pad,
-        "flat_pad": (*row_pad, 0, even - r * ic),
         "cols": cols,
         "by_row": by_row,
         "channels": ic,
-        "even": even,
         "k": k,
         "k_pad": k_pad,
         "blocks": blocks,
