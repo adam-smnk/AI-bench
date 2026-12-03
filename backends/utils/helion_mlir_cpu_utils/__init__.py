@@ -6,7 +6,8 @@ from .conv import ConvCache
 from .conv import conv_nd
 from .conv import correlation
 from .conv import pack_taps
-from .conv import tap_gemm
+from .conv import stack_taps
+from .conv import tap_product
 from .conv import taps_layout
 from .elementwise import leaky_relu
 from .elementwise import relu
@@ -78,6 +79,7 @@ __all__ = [
     "supports",
     "supports_matvec",
     "tall_output_tiles",
-    "tap_gemm",
+    "stack_taps",
+    "tap_product",
     "taps_layout",
 ]
