@@ -177,7 +177,7 @@ ai-bench-compare --problem level1/1_Square_matrix_multiplication_ --dtype bfloat
 Next to KernelBench, `problems/specs/vllm_cpu/` holds the first LLM motifs
 that vLLM executes on CPU: linear layers, the LM head, RMSNorm (also fused
 with the residual add), gated activations, and a gated MLP. Specs are in
-`problems/specs/vllm_cpu/{motif,fused}/`, and their PyTorch references, written
+`problems/specs/vllm_cpu/{motif,fused,runner}/`, and their PyTorch references, written
 from the definitions or adapted from vLLM's PyTorch-native functions
 (Apache-2.0, see `references/vllm_cpu/NOTICE`), in `references/vllm_cpu/`.
 The problems in `runner/` are the sampling and batch preparation kernels around
