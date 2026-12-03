@@ -10,6 +10,7 @@ from .specs import expand_variants
 from .specs import get_atol
 from .specs import get_flop
 from .specs import get_inits
+from .specs import get_inplace_inputs
 from .specs import get_inputs
 from .specs import get_mem_bytes
 from .specs import get_rtol
@@ -37,6 +38,7 @@ __all__ = [
     "get_atol",
     "get_flop",
     "get_inits",
+    "get_inplace_inputs",
     "get_inputs",
     "get_mem_bytes",
     "get_rtol",

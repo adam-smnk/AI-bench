@@ -1,6 +1,7 @@
 import copy
 from enum import StrEnum
 from functools import cache
+import math
 from typing import Dict
 
 import torch
@@ -24,6 +25,9 @@ class InKey(StrEnum):
     SHAPE = "shape"
     TYPE = "dtype"
     RANGE = "range"
+    DISTINCT = "distinct"
+    CHOICES = "choices"
+    INPLACE = "inplace"
     INITS = "inits"
 
 
@@ -46,6 +50,7 @@ class InInitKey(StrEnum):
     TRANSPOSE = "transpose"
     UNIFORM = "uniform"
     RADEMACHER = "rademacher"
+    OFFSETS = "offsets"
 
 
 class InitKey(StrEnum):
@@ -86,6 +91,11 @@ _DEFAULT_RTOL = 1e-2
 _DEFAULT_ATOL = 1e-5
 
 
+def _eval_dim(dim: str, dims: Dict[str, int]) -> int | float:
+    """Value of a dim's name or of a formula over dims."""
+    return dims[dim] if dim in dims else utils.eval_eq(dim, dims)
+
+
 def input_shape(input_entry: dict, dims: Dict[str, int]) -> list[int]:
     """Return shape of an input.
     Args:
@@ -94,7 +104,7 @@ def input_shape(input_entry: dict, dims: Dict[str, int]) -> list[int]:
     Returns:
         List of integers defining input's shape
     """
-    return [dims[dim] for dim in input_entry[InKey.SHAPE]]
+    return [_eval_dim(dim, dims) for dim in input_entry[InKey.SHAPE]]
 
 
 def get_torch_dtype(dtype: str) -> torch.dtype:
@@ -176,7 +186,7 @@ def input_range(variant: dict, input_entry: dict) -> list[float, float]:
     def get_range_value(val: str | float) -> float:
         if isinstance(val, (int, float)):
             return val
-        return dims[val]
+        return _eval_dim(val, dims)
 
     return [get_range_value(val) for val in entry_range]
 
@@ -230,7 +240,48 @@ def apply_input_inits(tensor: torch.Tensor, inits: list[str]) -> torch.Tensor:
                     torch.randint(0, 2, size=tensor.shape, device=tensor.device) * 2 - 1
                 )
                 tensor = dist.to(tensor.dtype)
+            case InInitKey.OFFSETS:
+                # Row i holds entries [offsets[i], offsets[i + 1]).
+                offsets = torch.zeros_like(tensor)
+                offsets[1:] = tensor[:-1].cumsum(0)
+                tensor = offsets
     return tensor
+
+
+def _random_int(
+    shape: list[int],
+    low: int,
+    high: int,
+    distinct: bool,
+    dtype: torch.dtype,
+    device: torch.device | None,
+) -> torch.Tensor:
+    """Integers of [low, high), optionally without duplicates."""
+    if not distinct:
+        return torch.randint(low, high, shape, dtype=dtype, device=device)
+    count = math.prod(shape)
+    if count > high - low:
+        raise ValueError(f"No {count} distinct values in [{low}, {high})")
+    values = torch.randperm(high - low, device=device)[:count] + low
+    return values.reshape(shape).to(dtype)
+
+
+def get_inplace_inputs(
+    variant: dict, inputs: dict, args: list[torch.Tensor]
+) -> list[torch.Tensor]:
+    """Get the tensors that the kernel overwrites.
+    Args:
+        variant: Specs' variant entry
+        inputs: Specs' inputs entry
+        args: Tensors of the variant's params, in order
+    Returns:
+        list of the tensors whose input entry sets 'inplace'
+    """
+    return [
+        arg
+        for param, arg in zip(variant[VKey.PARAMS], args)
+        if inputs[param].get(InKey.INPLACE, False)
+    ]
 
 
 @cache
@@ -268,12 +319,18 @@ def get_inputs(
             )
 
         dtype_str = str(dtype)
-        if "float" in dtype_str:
+        if InKey.CHOICES in input_entry:
+            choices = torch.tensor(
+                input_entry[InKey.CHOICES], dtype=dtype, device=device
+            )
+            tensor = choices[torch.randint(0, len(choices), shape, device=device)]
+        elif "float" in dtype_str:
             tensor = torch.randn(shape, dtype=dtype, device=device)
         elif "int" in dtype_str:
             value_range = input_range(variant, input_entry)
             value_range = list(map(int, value_range))
-            tensor = torch.randint(*value_range, shape, dtype=dtype, device=device)
+            distinct = input_entry.get(InKey.DISTINCT, False)
+            tensor = _random_int(shape, *value_range, distinct, dtype, device)
         elif "bool" in dtype_str:
             tensor = torch.randint(0, 2, shape, dtype=torch.int64, device=device).bool()
         else:

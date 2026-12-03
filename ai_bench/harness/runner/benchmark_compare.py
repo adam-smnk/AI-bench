@@ -175,6 +175,18 @@ def check_correctness(original_output, optimized_output, rtol, atol) -> bool:
         logger.warning("Optimized output contains Inf values not present in original")
         return False
 
+    # Integer and boolean outputs have to be equal.
+    outputs = (original_output, optimized_output)
+    if not any(out.is_floating_point() or out.is_complex() for out in outputs):
+        mismatched = (original_output != optimized_output).sum().item()
+        if mismatched or original_output.dtype != optimized_output.dtype:
+            logger.warning(
+                f"Output mismatch: {mismatched}/{original_output.numel()} elements, "
+                f"dtypes {original_output.dtype} and {optimized_output.dtype}"
+            )
+            return False
+        return True
+
     # Compare values
     is_close = torch.allclose(original_output, optimized_output, rtol=rtol, atol=atol)
 
@@ -432,7 +444,12 @@ def benchmark_problem(
 
                 # benchmark
                 kernel_stats = runner.benchmark_model(
-                    variants[variant_idx], model, inputs
+                    variants[variant_idx],
+                    model,
+                    inputs,
+                    inplace=ai_hc.get_inplace_inputs(
+                        variants[variant_idx], spec_inputs, inputs
+                    ),
                 )
 
                 # Continue if desired configuration is not available or
