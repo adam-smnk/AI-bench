@@ -60,8 +60,9 @@ def _scan_kernel(
 
 @helion.kernel(backend="mlir", config=helion.Config(block_sizes=[_LANES, 1]))
 def _exclusive_sum_kernel(x: Tensor, width: hl.constexpr, head: hl.constexpr) -> Tensor:
-    """Exclusive sums of the rows of ``[B, N]``. Steps of ``width`` results read the
-    elements one column before them; the first ``head`` results are made one by one."""
+    """Exclusive sums of the rows of ``[B, N]``. Steps of ``width`` elements store their
+    results one column later; the first ``head`` results are made one by one, so that
+    the stores are the aligned side."""
     b, n = x.shape
     hl.specialize(n)
     lanes = hl.register_block_size(width)
@@ -73,10 +74,11 @@ def _exclusive_sum_kernel(x: Tensor, width: hl.constexpr, head: hl.constexpr) ->
             carry = carry + x[tile_b, i - 1].to(torch.float64)
             out[tile_b, i] = carry.to(x.dtype)
         if head < n:
-            for tile in hl.tile(head, n, block_size=lanes):
-                v = x[tile_b, tile.index - 1].to(torch.float64)
+            for tile in hl.tile(head - 1, n - 1, block_size=lanes):
+                v = x[tile_b, tile].to(torch.float64)
                 inner = torch.cumsum(v, dim=1)
-                out[tile_b, tile] = (carry[:, None] + inner).to(x.dtype)
+                result = (carry[:, None] + inner).to(x.dtype)
+                out[tile_b, tile.index + 1] = result
                 carry = carry + v.sum(1)
     return out
 
