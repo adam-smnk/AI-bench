@@ -570,6 +570,9 @@ def _planes_call(
     pad_ic = -ic % _STEP
     block = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
     taps = tap_weights(weight, 1, [part.kernel[i] for i in order])[0]
+    if len(shifts) == 1 and oc % block:
+        # Helion can't type a cut of one contraction's runs. The other kernels can.
+        return None
     taps = F.pad(taps, (0, pad_ic, 0, -oc % block))
     pairs = taps.shape[2] // 2
     w = taps.reshape(len(shifts), depth, taps.shape[1], pairs, 2).contiguous()
