@@ -119,6 +119,7 @@ def _correlate(
     run_size: hl.constexpr,
     layout: hl.constexpr,
     k_pad: hl.constexpr,
+    m_pad: hl.constexpr,
     out: Tensor,
 ) -> Tensor:
     """:func:`correlation` of stride 1 along the run: ``x`` ``[N, G, ICg, D, H, W]``,
@@ -147,7 +148,11 @@ def _correlate(
             acc = acc + tap_product(w[tg.begin, :, :, :, :], b, layout)
         if bias is not None:
             acc = acc + bias[tg.begin, :, None]
-        out[tn.begin, tg.begin, :, td.begin, th.begin, run] = acc.to(x.dtype)
+        if m_pad > 0:
+            rows = F.pad(acc, (0, 0, 0, -m_pad))
+            out[tn.begin, tg.begin, :, td.begin, th.begin, run] = rows.to(x.dtype)
+        else:
+            out[tn.begin, tg.begin, :, td.begin, th.begin, run] = acc.to(x.dtype)
     return out
 
 
@@ -204,22 +209,21 @@ def correlation(
     offsets = tuple((0,) * (3 - spatial) + tuple(map(int, t)) for t in taps)
     g, t, oc, ic = map(int, weight.shape)
     assert t == len(offsets), "one offset per tap"
-    channels = oc
+    m_pad = 0
     rows = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
     if weight.dtype == torch.bfloat16 and oc % rows:
-        # Rows of zero weights, not copied to the result.
-        pad = -oc % rows
-        weight = F.pad(weight, (0, 0, 0, pad))
+        # Rows of zero weights, not stored.
+        m_pad = -oc % rows
+        weight = F.pad(weight, (0, 0, 0, m_pad))
         if bias is not None:
-            bias = F.pad(bias.reshape(g, oc), (0, pad))
-        oc += pad
+            bias = F.pad(bias.reshape(g, oc), (0, m_pad))
     if stride[2] != 1:
         raise NotImplementedError("a stride along the last spatial dim")
     w = pack_taps(weight)
-    bias2 = None if bias is None else bias.reshape(g, oc).float().contiguous()
+    bias2 = None if bias is None else bias.reshape(g, oc + m_pad).float().contiguous()
     layout = taps_layout(weight)
     k_pad = layout[3] or 0 if layout else 0
-    values = (offsets, stride[0], stride[1], run_tile(out3[2]), layout, k_pad)
+    values = (offsets, stride[0], stride[1], run_tile(out3[2]), layout, k_pad, m_pad)
     consts = tuple(map(hl.constexpr, values))
 
     def call(x: Tensor) -> Tensor:
@@ -232,9 +236,7 @@ def correlation(
             key, lambda: _correlate.bind((x6, w, bias2, *consts, out))
         )
         kernel(x6, w, bias2, *consts, out)
-        if channels != oc:
-            out = out[:, :, :channels].contiguous()
-        return out.view(n, g * channels, *out3[3 - spatial :])
+        return out.view(n, g * oc, *out3[3 - spatial :])
 
     return call
 
