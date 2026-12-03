@@ -4,7 +4,6 @@ import math
 
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
-import torch
 from torch import Tensor
 import torch.nn as nn
 
@@ -17,9 +16,9 @@ def apply_temperature(
 ) -> Tensor:
     rows, vocab = logits.shape
     for r, v in hl.tile([rows, vocab]):
-        temp = temperature[idx_mapping[r]]
-        temp = torch.where(temp == 0.0, 1.0, temp)
-        logits[r, v] = logits[r, v] / temp[:, None]
+        temp = temperature[idx_mapping[r.begin]]
+        if (temp != 0.0) & (temp != 1.0):
+            logits[r, v] = logits[r, v] / temp
     return logits
 
 
