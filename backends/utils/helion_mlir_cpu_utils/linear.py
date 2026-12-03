@@ -6,8 +6,10 @@ import os
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import NamedTuple
+import warnings
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from .matmul import identity_epilogue
 from .matmul import matmul
@@ -32,6 +34,38 @@ def cache_prepacked_weights() -> bool:
     return value is None or value.strip().lower() not in ("0", "false", "no")
 
 
+class _StorageRef(StorageWeakRef):
+    """A weak reference to a storage: it doesn't keep the data, only the address that
+    identifies the storage from being given to another one."""
+
+    __slots__ = ()
+
+    def __deepcopy__(self, memo: dict) -> _StorageRef:
+        return self
+
+    def __reduce__(self) -> tuple:
+        return type(None), ()
+
+
+def _storage_refs(*parameters: Tensor | None) -> tuple[_StorageRef, ...]:
+    """What a cache holds next to the :func:`_parameter_key` of ``parameters``: it
+    tells them from later ones while these live. Warns, once per layer, if their key
+    can't be reused."""
+    unseen = [p for p in parameters if p is not None and p.is_inference()]
+    if unseen and not any(getattr(p, "_warned_repacking", False) for p in unseen):
+        for p in unseen:
+            p._warned_repacking = True
+        if cache_prepacked_weights():
+            warnings.warn(
+                "The weights of a layer are packed on every call: its parameters were "
+                "created or converted under torch.inference_mode(), where changes of "
+                "them can't be tracked. Create and convert the model outside of it; "
+                "calls inside keep the packed weights.",
+                stacklevel=3,
+            )
+    return tuple(_StorageRef(p.untyped_storage()) for p in parameters if p is not None)
+
+
 class LinearCache(NamedTuple):
     key: tuple
     packed_weight: Tensor
@@ -39,6 +73,7 @@ class LinearCache(NamedTuple):
     out_features: int
     call: tuple | None = None
     """``(epilogue, OMP_NUM_THREADS, prepacked_b_call(...))`` of the last call."""
+    sources: tuple[_StorageRef, ...] = ()
 
 
 class AffineLinearCache(NamedTuple):
@@ -50,17 +85,30 @@ class AffineLinearCache(NamedTuple):
     out_features: int
     call: tuple | None = None
     """``(epilogue, OMP_NUM_THREADS, prepacked_b_call(...))`` of the last call."""
+    sources: tuple[_StorageRef, ...] = ()
 
 
-def _parameter_key(parameter: Tensor | None) -> tuple | None:
+# Not equal to its copy, nor to one unpickled elsewhere: addresses mean nothing there.
+_HERE = object()
+
+
+def _parameter_key(parameter: Tensor | None) -> object:
+    """Changes with the parameter's storage, also when a replacement gets the freed
+    data's address, with its view of it (a square weight may be transposed) and with
+    in-place ops. The cache holds :func:`_storage_refs`. The key of an inference tensor
+    equals no other: its in-place ops can't be seen."""
     if parameter is None:
         return None
+    if parameter.is_inference():
+        return object()
     return (
+        _HERE,
+        parameter.untyped_storage()._cdata,
         parameter.data_ptr(),
         parameter._version,
-        tuple(parameter.shape),
+        parameter.shape,
+        parameter.stride(),
         parameter.dtype,
-        parameter.device,
     )
 
 
@@ -109,10 +157,12 @@ def linear(
     ``panel`` overrides the columns of a bf16 weight's VNNI panels, which set
     the output tile's width (a multiple of 32; default :func:`vnni_panel`).
 
-    The cache, and the prepared call in it, is keyed by the parameters' data
-    pointers and ``_version``: in-place ops and ``load_state_dict`` are
+    The cache, and the prepared call in it, is keyed by the parameters' storages
+    and ``_version``: new parameters, in-place ops and ``load_state_dict`` are
     seen, but a change through ``.data`` (``p.data.mul_(2)``) changes
     neither, so the packed weight goes stale; pass ``cache=None`` after one.
+    Parameters created or converted under ``torch.inference_mode()`` are packed on
+    every call, with a warning; calls under it don't matter.
 
     ``whole_rows``: each thread computes whole rows of the output where
     :func:`~.matmul.whole_row_tiles` allows it (bf16, cached weights), so each
@@ -157,6 +207,7 @@ def linear(
             _pack_weight(weight, int(x.shape[0]), tiles[1] if tiles else panel),
             bias,
             int(layer.out_features),
+            sources=_storage_refs(layer.weight, *source_biases),
         )
     # The call's host work (views, tile choice, kernel lookup) is done once:
     # per call it costs about as much as a small layer's kernel.
@@ -229,6 +280,7 @@ def linear_affine(
             if post_bias is None
             else post_bias.detach().to(dtype=x.dtype, device=x.device),
             int(layer.out_features),
+            sources=_storage_refs(layer.weight, layer.bias, post_scale, post_bias),
         )
 
     if not use_cache:

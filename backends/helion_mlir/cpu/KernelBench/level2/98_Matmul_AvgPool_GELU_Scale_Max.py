@@ -8,6 +8,8 @@ import torch.nn as nn
 
 from helion_mlir_cpu_utils import cache_prepacked_weights
 from helion_mlir_cpu_utils import linear
+from helion_mlir_cpu_utils.linear import _parameter_key
+from helion_mlir_cpu_utils.linear import _storage_refs
 from helion_mlir_cpu_utils.matmul import _omp_threads
 
 
@@ -55,10 +57,6 @@ def _row_max(y: torch.Tensor, scale: float) -> torch.Tensor:
     return bound(y, hl.constexpr(scale))
 
 
-def _parameter_key(p):
-    return None if p is None else (p.data_ptr(), p._version, tuple(p.shape), p.dtype)
-
-
 class Model(nn.Module):
     """``max(scale * GELU(AvgPool_k(x Wᵀ + b)))`` per row.
 
@@ -77,7 +75,7 @@ class Model(nn.Module):
     weights of both signs in one pooling window gives +-inf where the
     reference pools +inf and -inf into NaN. There is no guard pass.
 
-    The pooled weights are cached by the parameters' data pointers and
+    The pooled weights are cached by the parameters' storages and
     ``_version`` (in-place ops and ``load_state_dict`` are seen); a change
     through ``.data`` (``p.data.mul_(2)``) changes neither and leaves them
     stale, as for :func:`linear`'s packed weights.
@@ -117,7 +115,7 @@ class Model(nn.Module):
                 pooled_b = b.view(windows, k).mean(1).to(x.dtype)
         layer = SimpleNamespace(weight=pooled_w, bias=pooled_b, out_features=windows)
         if cache_prepacked_weights():
-            self._pooled = (key, layer)
+            self._pooled = (key, layer, _storage_refs(weight, bias))
         return layer
 
     def forward(self, x):

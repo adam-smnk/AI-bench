@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 
 from helion_mlir_cpu_utils import linear
+from helion_mlir_cpu_utils.linear import _parameter_key
+from helion_mlir_cpu_utils.linear import _storage_refs
 
 # K pairs per AMX step.
 _PAIRS_STEP = 32
@@ -186,7 +188,7 @@ class Model(nn.Module):
             self.group_norm.bias,
         )
         key = (
-            tuple((p.data_ptr(), p._version) for p in sources),
+            tuple(map(_parameter_key, sources)),
             x.dtype,
             x.device,
             fused,
@@ -212,7 +214,8 @@ class Model(nn.Module):
                     for p in sources[1:]
                 ]
             ).view(4, groups, group_size)
-            self._cache = (key, packed, params.contiguous())
+            refs = _storage_refs(*sources)
+            self._cache = (key, packed, params.contiguous(), refs)
         return self._cache[1], self._cache[2]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

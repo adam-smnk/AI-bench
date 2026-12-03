@@ -295,6 +295,39 @@ def test_matmul_avgpool_pooled_weights_follow_updates():
         assert _error(model(x), ref(x)) < 1e-5
 
 
+@pytest.mark.parametrize(
+    "key,inits",
+    [
+        ("level2/37_Matmul_Swish_Sum_GroupNorm", (64, 64, 4, (64,))),
+        ("level2/98_Matmul_AvgPool_GELU_Scale_Max", (64, 64, 8, 2.0)),
+    ],
+)
+@kernel_test
+def test_weights_packed_by_models_follow_replacements(key, inits):
+    """A second new parameter often gets the address and the version of the one
+    that was packed."""
+    ref, model = _pair(key, inits, torch.float32)
+    x = torch.rand(8, 64)
+    with torch.no_grad():
+        for _ in range(5):
+            assert _error(model(x), ref(x)) < 1e-5
+            address = model.matmul.weight.data_ptr()
+            model.matmul.weight = torch.nn.Parameter(torch.randn(64, 64))
+            others = []
+            for _ in range(200):
+                others.append(torch.randn(64, 64))
+                if others[-1].data_ptr() == address:
+                    break
+            model.matmul.weight = torch.nn.Parameter(others[-1])
+            ref.matmul.weight.copy_(others.pop())
+        # A transposed square weight has the storage, shape and version of the old one.
+        weight = model.matmul.weight.detach()
+        assert _error(model(x), ref(x)) < 1e-5
+        model.matmul.weight = torch.nn.Parameter(weight.T)
+        ref.matmul.weight.copy_(weight.T)
+        assert _error(model(x), ref(x)) < 1e-5
+
+
 def _sdpa_module():
     _, mlir = _runners()
     path = mlir.kernels / "level1" / "97_ScaledDotProductAttention.py"
