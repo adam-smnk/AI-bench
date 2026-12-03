@@ -4,6 +4,8 @@ import pytest
 import torch
 
 from ai_bench.harness import core as ai_hc
+from ai_bench.harness import runner as ai_hr
+from ai_bench.harness.runner.benchmark_compare import check_correctness
 
 
 class TestInputDataTypes:
@@ -489,3 +491,77 @@ class TestExpandVariants:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestStructuredInputs:
+    """Inputs with more structure than independent random values."""
+
+    def _inputs(self, entry, dims):
+        variant = {ai_hc.VKey.PARAMS: ["X"], ai_hc.VKey.DIMS: dims}
+        return ai_hc.get_inputs(variant, {"X": entry})[0]
+
+    def test_shape_and_range_formulas(self):
+        """Test dims in shapes and ranges may be formulas."""
+        entry = {"shape": ["N + 1", "2*M"], "dtype": "int32", "range": [0, "N + 1"]}
+        x = self._inputs(entry, {"N": 4, "M": 100})
+        assert x.shape == (5, 200)
+        assert x.min() == 0 and x.max() == 4
+
+    def test_distinct(self):
+        """Test distinct integers: all of the range if it is as large."""
+        entry = {"shape": ["N"], "dtype": "int64", "range": [3, "HI"], "distinct": True}
+        x = self._inputs(entry, {"N": 7, "HI": 10})
+        assert sorted(x.tolist()) == list(range(3, 10))
+        with pytest.raises(ValueError, match="distinct"):
+            self._inputs(entry, {"N": 8, "HI": 10})
+
+    def test_choices(self):
+        """Test values come from the list, in the input's dtype."""
+        entry = {"shape": ["N"], "dtype": "float32", "choices": [0.0, 0.5]}
+        x = self._inputs(entry, {"N": 100})
+        assert x.dtype == torch.float32
+        assert set(x.tolist()) == {0.0, 0.5}
+
+    def test_offsets(self):
+        """Test counts become offsets that start at 0."""
+        entry = {"shape": ["N"], "dtype": "int32", "range": [2, 3]}
+        x = self._inputs({**entry, "inits": ["offsets"]}, {"N": 4})
+        assert x.dtype == torch.int32
+        assert x.tolist() == [0, 2, 4, 6]
+
+    def test_inplace_inputs(self):
+        """Test only inputs marked as overwritten are returned."""
+        variant = {ai_hc.VKey.PARAMS: ["A", "B"]}
+        a, b = torch.ones(1), torch.ones(2)
+        entries = {"A": {}, "B": {"inplace": True}}
+        assert ai_hc.get_inplace_inputs(variant, entries, [a, b])[0] is b
+
+
+def test_inplace_input_is_restored():
+    """Test every timed call of an in-place kernel sees the original input."""
+    seen = []
+
+    class Doubling(torch.nn.Module):
+        def forward(self, x):
+            seen.append(x.clone())
+            return x.mul_(2)
+
+    runner = ai_hr.KernelRunner(device=torch.device("cpu"))
+    runner.warmup, runner.rep = 2, 3
+    x = torch.arange(4.0)
+    runner.benchmark_model(
+        {"dims": {}, "flop": 1, "mem_bytes": 1}, Doubling(), [x], [x]
+    )
+    assert len(seen) == 5
+    assert all(torch.equal(s, torch.arange(4.0)) for s in seen)
+    assert torch.equal(x, torch.arange(4.0))
+
+
+def test_integer_outputs_compare_exactly():
+    """Test one wrong element or a wrong dtype fails whatever the tolerance."""
+    a = torch.arange(1000, 1010)
+    b = a.clone()
+    assert check_correctness(a, b, 1e-2, 1e-5)
+    b[3] += 1
+    assert not check_correctness(a, b, 1e-2, 1e-5)
+    assert not check_correctness(a, a.to(torch.int32), 1e-2, 1e-5)

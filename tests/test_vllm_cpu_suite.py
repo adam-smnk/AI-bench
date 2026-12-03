@@ -34,6 +34,8 @@ def _problems() -> list[str]:
 
 
 PROBLEMS = _problems()
+RUNNER_PROBLEMS = [p for p in PROBLEMS if p.startswith("runner/")]
+MODEL_PROBLEMS = [p for p in PROBLEMS if p not in RUNNER_PROBLEMS]
 RUNNER = ai_hr.KernelRunner(spec_type=ai_hc.SpecKey.V_CI)
 
 
@@ -80,6 +82,14 @@ class TestSuiteHarness:
             "motif/06_gelu_and_mul",
             "motif/06_silu_and_mul",
             "motif/11_lm_head",
+            "runner/01_greedy_sample",
+            "runner/02_sampled_and_rejected",
+            "runner/03_temperature",
+            "runner/04_min_p",
+            "runner/05_token_logprobs",
+            "runner/06_token_ranks",
+            "runner/07_logprob_token_ids",
+            "runner/08_gather_block_table",
         ]
 
     def test_runner_directories(self, tmp_path):
@@ -87,7 +97,7 @@ class TestSuiteHarness:
         runner = ai_hr.KernelBenchRunner(suite=SUITE)
         assert runner.specs == finder.specs() / SUITE
         assert runner.kernels == finder.references_dir() / SUITE
-        assert [p.name for p in runner.get_spec_dirs()] == ["fused", "motif"]
+        assert [p.name for p in runner.get_spec_dirs()] == ["fused", "motif", "runner"]
 
         (tmp_path / "KernelBench").mkdir()
         finder.configure(kernels_dir=tmp_path)
@@ -194,7 +204,9 @@ class TestSpecsAndReferences:
             with torch.no_grad():
                 out = model(*inputs)
             outs = out if isinstance(out, tuple) else (out,)
-            assert all(torch.isfinite(o).all() for o in outs)
+            assert not any(torch.isnan(o).any() for o in outs)
+            if problem != "runner/04_min_p":  # filters with -inf
+                assert all(torch.isfinite(o).all() for o in outs)
 
     @pytest.mark.parametrize("problem", PROBLEMS)
     def test_bench_variants_consistent(self, problem):
@@ -203,13 +215,14 @@ class TestSpecsAndReferences:
         variants = ai_hc.expand_variants(spec["bench-cpu"])
         assert 1 <= len(variants) <= 6
         for variant in variants:
-            assert variant[ai_hc.VKey.TYPE] == "bfloat16"
             dims = variant[ai_hc.VKey.DIMS]
             for param in variant[ai_hc.VKey.PARAMS]:
                 ai_hc.input_shape(spec["inputs"][param], dims)
             ai_hc.get_inits(variant, spec.get("inits", []))
             assert ai_hc.get_mem_bytes(variant) > 0
-            assert ai_hc.get_atol(variant) >= 5e-3
+            if problem in MODEL_PROBLEMS:
+                assert variant[ai_hc.VKey.TYPE] == "bfloat16"
+                assert ai_hc.get_atol(variant) >= 5e-3
 
     def test_ci_shapes_are_ragged(self):
         """Test ci variants have row counts and sizes off the vector widths."""
@@ -282,9 +295,9 @@ class TestAgainstF64:
 
     def test_every_problem_has_a_formulation(self):
         """Test no problem is left without a second formulation."""
-        assert sorted(SECOND_FORMULATIONS) == PROBLEMS
+        assert sorted(SECOND_FORMULATIONS) == MODEL_PROBLEMS
 
-    @pytest.mark.parametrize("problem", PROBLEMS)
+    @pytest.mark.parametrize("problem", MODEL_PROBLEMS)
     def test_f32(self, problem):
         """Test the f32 reference agrees with f64 on all ci variants."""
         _, spec = _load(problem)
@@ -300,7 +313,7 @@ class TestAgainstF64:
                 assert got.dtype == torch.float32
                 torch.testing.assert_close(got.double(), exp, rtol=1e-4, atol=1e-5)
 
-    @pytest.mark.parametrize("problem", PROBLEMS)
+    @pytest.mark.parametrize("problem", MODEL_PROBLEMS)
     def test_bf16_within_spec_tolerance(self, problem):
         """Test the bf16 reference meets the bench-cpu tolerances against f64."""
         _, spec = _load(problem)
