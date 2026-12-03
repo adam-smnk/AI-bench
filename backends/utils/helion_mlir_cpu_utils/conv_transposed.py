@@ -641,7 +641,10 @@ def _build(
     low, high = [a.low for a in axes], [a.high for a in axes]
     out_sizes = [a.size for a in axes]
     run = row_run(axes[-1].phases[0].count)
-    if all(a.stride == 1 for a in axes) and not run:
+    # (In f32, correlation's long padded rows may abort LLVM: "too many operands to fit
+    # into SDNode".)
+    plain = all(a.stride == 1 for a in axes) and weight.dtype == torch.bfloat16
+    if plain and not run:
         (part,) = phase_parts(axes)
         taps = tap_weights(weight, groups, part.kernel)
         correlate = correlation(taps, part.offsets, part.counts, bias, last_pad=low[-1])
