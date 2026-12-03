@@ -6,7 +6,10 @@ from helion_mlir_cpu_utils import matmul
 
 # Tiles (rows, columns, K chunk) of the bf16 kernel tuned per (M, N, K) on a
 # 64-thread Xeon 8592+; other shapes use matmul()'s heuristic.
-_BLOCK_SIZES = {(2048, 4096, 8192): (512, 256, 512)}
+_BLOCK_SIZES = {
+    (1024, 2048, 4096): (256, 128, 512),
+    (2048, 4096, 8192): (512, 256, 512),
+}
 
 
 class Model(nn.Module):

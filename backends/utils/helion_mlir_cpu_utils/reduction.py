@@ -1,13 +1,14 @@
-"""Matrix-vector product (gemv) on Helion's MLIR backend.
+"""Matrix-vector product (gemv) and sums on Helion's MLIR backend.
 
-A memory-bound row reduction: each tile of rows multiplies its K-wide slices
-by the vector's and sums them, in f32. No matrix unit: a gemv reads every
-element of A once, so its speed is A's bandwidth.
+A gemv reads every element of A once. For bf16 that costs less than converting
+it to f32, so whole AMX blocks go to AMX: the vector is broadcast over the columns
+of one tile. Other shapes, and f32, multiply K-wide slices in f32.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
+import functools
 import os
 from typing import Callable
 
@@ -18,6 +19,7 @@ import torch
 from torch import Tensor
 
 from .kernels import per_config
+from .matmul import _prepared_call
 from .matmul import identity_epilogue
 
 
@@ -35,6 +37,67 @@ def _matvec_kernel(a: Tensor, x: Tensor) -> Tensor:
             acc = acc + a[tile_m, tile_k].float() * x[tile_k].float()[None, :]
         out[tile_m] = acc.sum(-1).to(a.dtype)
     return out
+
+
+@per_config(backend="mlir")
+def _matvec_amx_kernel(a: Tensor, x: Tensor) -> Tensor:
+    """``a @ x`` of bf16 ``[M, K]`` and ``[K]`` on AMX tiles: a GEMM with ``x``
+    repeated in all 16 columns of its second operand, so all columns of the
+    accumulator are equal. Their average is one of them: scaling by a power of two
+    first keeps it exact and in range."""
+    m, k = a.shape
+    k = hl.specialize(k)
+    out = output_pool.empty([m], dtype=a.dtype, device=a.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, 16], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a_tile, x_tile = a[tile_m, tile_k], x[tile_k]
+            a3 = a_tile.reshape(a_tile.size(0), a_tile.size(1) // 2, 2)
+            x3 = x_tile.reshape(x_tile.size(0) // 2, 1, 2).expand(-1, 16, -1)
+            acc = acc + torch.einsum("mcv,cnv->mn", a3, x3)
+        out[tile_m] = (acc * 0.0625).sum(-1).to(a.dtype)
+    return out
+
+
+# K elements per chunk of _matvec_amx_kernel: the repeated vector is 16 times as
+# large as the K elements it holds, 16 KiB here, and stays in L1 with its A tiles.
+_MATVEC_K_CHUNK = 512
+# Least recently used prepared calls, evicted past _MATVEC_CALLS_SIZE.
+_MATVEC_CALLS: OrderedDict[tuple, Callable[[Tensor, Tensor], Tensor]] = OrderedDict()
+_MATVEC_CALLS_SIZE = 64
+
+
+@functools.cache
+def _has_amx() -> bool:
+    return bool(torch.cpu.get_capabilities().get("amx_bf16"))
+
+
+def _matvec_kernel_of(m: int, k: int, dtype: torch.dtype) -> helion.Kernel:
+    """The AMX kernel for a bf16 problem of whole AMX blocks (32 rows, 64 K) on a
+    host with AMX, else the f32 one."""
+    if dtype != torch.bfloat16 or m % 32 or k % 64 or not _has_amx():
+        return _matvec_kernel
+    chunk = next(c for c in (_MATVEC_K_CHUNK, 256, 128, 64) if k % c == 0)
+    return _matvec_amx_kernel((32, chunk))
+
+
+def _matvec_call(a: Tensor, b: Tensor) -> Callable[[Tensor, Tensor], Tensor]:
+    """``matvec`` of operands like ``a`` ``[M, K]`` and ``b`` ``[K, 1]``, its host
+    work done once where the backend has native calls."""
+    m, k = a.shape
+    kernel = _matvec_kernel_of(m, k, a.dtype)
+
+    def general(a: Tensor, b: Tensor) -> Tensor:
+        return kernel(a, b.reshape(k)).reshape(m, 1)
+
+    if _prepared_call is None or not (a.is_contiguous() and b.is_contiguous()):
+        return general
+    args = (a, b.reshape(k))
+    bound = kernel.bind(args)
+    call = _prepared_call(
+        bound, args, [0, 1], general, views=[None, (k, 1)], result_shape=(m, 1)
+    )
+    return general if call is None else call
 
 
 def supports_matvec(a: Tensor, b: Tensor) -> bool:
@@ -63,8 +126,14 @@ def matvec(a: Tensor, b: Tensor) -> Tensor:
             "float32 or bfloat16, both on cpu. Check supports_matvec() before "
             "calling, or use torch.matmul directly for unsupported cases."
         )
-    m, k = a.shape
-    return _matvec_kernel(a, b.reshape(k)).reshape(m, 1)
+    key = (a.shape, a.dtype, a.is_contiguous(), b.is_contiguous())
+    if (call := _MATVEC_CALLS.get(key)) is None:
+        call = _MATVEC_CALLS[key] = _matvec_call(a, b)
+        if len(_MATVEC_CALLS) > _MATVEC_CALLS_SIZE:
+            _MATVEC_CALLS.popitem(last=False)
+    else:
+        _MATVEC_CALLS.move_to_end(key)
+    return call(a, b)
 
 
 def _row_tile(m: int, threads: int) -> int:
