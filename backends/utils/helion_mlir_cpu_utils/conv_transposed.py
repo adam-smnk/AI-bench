@@ -22,6 +22,7 @@ import torch.nn.functional as F
 
 from .conv import _BLOCK_M
 from .conv import _BLOCK_N
+from .conv import _STEP
 from .conv import _vnni
 from .conv import correlation
 from .conv import pack_taps
@@ -407,6 +408,216 @@ def _strided_calls(
     return calls
 
 
+@per_config(backend="mlir", static_shapes=True)
+def _pack_planes_kernel(
+    x: Tensor,
+    z: Tensor,
+    low_d: hl.constexpr,
+    low_h: hl.constexpr,
+    low_w: hl.constexpr,
+    channels: hl.constexpr,
+) -> Tensor:
+    """``x`` ``[N, C, D, H, W]`` in AMX's VNNI layout ``z`` ``[N, planes, pairs, rows,
+    W + low_w, 2]``: every row starts with ``low_w`` zeros, and whole rows and planes
+    of zeros come before the input's. ``channels`` zero channels are added."""
+    n, ic, d, h, w = x.shape
+    _, planes, pairs, rows, width, _ = z.shape
+    hl.specialize(ic)
+    hl.specialize(w)
+    hl.specialize(pairs)
+    hl.specialize(width)
+    for tn, td, th in hl.tile([n, planes, rows]):
+        inside = min(
+            td.begin - low_d,
+            d + low_d - 1 - td.begin,
+            th.begin - low_h,
+            h + low_h - 1 - th.begin,
+        )
+        if inside >= 0:
+            row = x[tn.begin, :, td.begin - low_d, th.begin - low_h, :]
+            padded = F.pad(row, (low_w, 0, 0, channels))
+            z[tn.begin, td.begin, :, th.begin, :, :] = _vnni(padded, pairs)
+        else:
+            z[tn.begin, td.begin, :, th.begin, :, :] = hl.zeros(
+                [pairs, width, 2], dtype=x.dtype
+            )
+    return z
+
+
+def _rounded(acc: Tensor, bias: Tensor, dtype: torch.dtype) -> Tensor:
+    """The channels that ``bias`` has of ``acc``, plus ``bias``."""
+    if acc.size(0) != bias.size(0):
+        acc = _part(acc, 0, bias.size(0))
+    return (acc + bias).to(dtype)
+
+
+@per_config(backend="mlir", static_shapes=True)
+def _plane_runs_kernel(
+    z: Tensor,
+    w: Tensor,
+    bias: Tensor,
+    out: Tensor,
+    shifts: hl.constexpr,
+    first: hl.constexpr,
+    last: hl.constexpr,
+    depth: hl.constexpr,
+    groups: hl.constexpr,
+    run: hl.constexpr,
+    end: hl.constexpr,
+) -> Tensor:
+    """Outputs up to ``end`` of every ``depth``-th plane of ``out`` ``[N, OC, OD, L]``
+    from ``first`` on. ``z`` ``[N * groups, depth, pairs, L + .., 2]`` holds packed
+    planes as groups, the ``depth`` planes under each of those outputs: they and the
+    channels are K. One contraction per tap along rows and columns, at its shift, all
+    read in place."""
+    n, _, _, _ = out.shape
+    for tn, td, to in hl.tile(
+        [0, first, 0], [n, last, end], block_size=[1, depth, run]
+    ):
+        acc = hl.zeros([w.size(2), to], dtype=torch.float32)
+        for t in hl.static_range(len(shifts)):
+            acc = acc + torch.einsum(
+                "dmcv,dcnv->mn",
+                w[t, :, :, :, :],
+                z[
+                    tn.begin * groups + td.begin // depth,
+                    :,
+                    :,
+                    to.index + shifts[t],
+                    :,
+                ],
+            )
+        out[tn.begin, :, td.begin, to] = _rounded(acc, bias[:, :], out.dtype)
+    return out
+
+
+def _taps_at(
+    z: Tensor, group: int, shifts: tuple[int, ...], start: int, run: int
+) -> list[Tensor]:
+    """The packed planes under the outputs ``[start, start + run)``, per tap."""
+    every = slice(None)
+    return [
+        hl.load(z, [group, every, every, slice(start + s, start + s + run), every])
+        for s in shifts
+    ]
+
+
+@per_config(backend="mlir", static_shapes=True)
+def _plane_ends_kernel(
+    z: Tensor,
+    w: Tensor,
+    bias: Tensor,
+    out: Tensor,
+    shifts: hl.constexpr,
+    first: hl.constexpr,
+    last: hl.constexpr,
+    depth: hl.constexpr,
+    groups: hl.constexpr,
+    run: hl.constexpr,
+    start: hl.constexpr,
+) -> Tensor:
+    """The last ``run`` outputs of the planes of :func:`_plane_runs_kernel`, whole
+    register blocks that start with outputs of the last run."""
+    n, _, _, size = out.shape
+    _, _, _, width, _ = z.shape
+    hl.specialize(size)
+    hl.specialize(width)
+    for tn, td in hl.tile([0, first], [n, last], block_size=[1, depth]):
+        tiles = _taps_at(z, tn.begin * groups + td.begin // depth, shifts, start, run)
+        acc = hl.zeros([w.size(2), run], dtype=torch.float32)
+        for t in hl.static_range(len(shifts)):
+            acc = acc + torch.einsum("dmcv,dcnv->mn", w[t, :, :, :, :], tiles[t])
+        out[tn.begin, :, td.begin, start:size] = _rounded(acc, bias[:, :], out.dtype)
+    return out
+
+
+def _planes_call(
+    sizes: Sequence[int],
+    weight: Tensor,
+    bias: Tensor,
+    axes: Sequence[AxisPlan],
+) -> Callable[[Tensor], Tensor] | None:
+    """The bf16 convolution of ``[N, C, *3 sizes]`` without groups, strides and
+    padding, with the input packed once. ``None`` for what it doesn't cover.
+
+    The zeros after a row are those before the next one, and the same holds for the
+    rows of a plane. So an output plane is one run, at the pitch of the output's
+    rows, and a tap along rows and columns is a shift of it."""
+    depth = len(axes[0].phases[0].taps)
+    size = axes[1].size * axes[2].size
+    ic, oc = map(int, weight.shape[:2])
+    if (
+        weight.dtype != torch.bfloat16
+        or depth < 2
+        or size < 2 * _BLOCK_N
+        or any(
+            a.stride != 1 or not a.low == a.high == a.size - s
+            for a, s in zip(axes, sizes, strict=True)
+        )
+        or axes[0].low != depth - 1
+    ):
+        return None
+    (part,) = phase_parts(axes)
+    row = axes[2].size
+    order = sorted(
+        range(len(part.offsets)),
+        key=lambda i: part.offsets[i][1:] + part.offsets[i][:1],
+    )
+    shifts = tuple(
+        part.offsets[i][1] * row + part.offsets[i][2] for i in order[::depth]
+    )
+    # Whole AMX tiles of K pairs and rows, with zero weights.
+    pad_ic = -ic % _STEP
+    block = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
+    taps = tap_weights(weight, 1, [part.kernel[i] for i in order])[0]
+    taps = F.pad(taps, (0, pad_ic, 0, -oc % block))
+    pairs = taps.shape[2] // 2
+    w = taps.reshape(len(shifts), depth, taps.shape[1], pairs, 2).contiguous()
+    # An accumulator of a few KB; runs of 2 blocks at least for half-height tiles.
+    run = _BLOCK_N if w.shape[2] > _BLOCK_M else 2 * _BLOCK_N
+    end = size // run * run
+    tail = -(-(size - end) // _BLOCK_N) * _BLOCK_N
+    if tail and w.shape[2] < _BLOCK_M:
+        tail = run
+    groups = -(-(axes[0].size + depth - 1) // depth)
+    planes = groups * depth
+    rows = -(-(size + max(shifts)) // row)
+    low = tuple(a.low for a in axes)
+    bias = bias.reshape(oc, 1)
+    out_sizes = [a.size for a in axes]
+    pack = _pack_planes_kernel((1, 1, 1))
+    # Every plane has the groups that start with it: one call per residue.
+    residues = [
+        (first, first + -(-(out_sizes[0] - first) // depth) * depth)
+        for first in range(min(depth, out_sizes[0]))
+    ]
+
+    def call(x: Tensor) -> Tensor:
+        n = int(x.shape[0])
+        x = x.contiguous()
+        z = output_pool.empty(
+            (n * planes + depth, pairs, rows * row, 2), dtype=x.dtype, device=x.device
+        )
+        packed = z[: n * planes].view(n, planes, pairs, rows, row, 2)
+        call_bound(pack, (x, packed), (*low, pad_ic))
+        out = output_pool.empty(
+            (n, oc, out_sizes[0], size), dtype=x.dtype, device=x.device
+        )
+        for first, last in residues:
+            under = z[first : first + n * planes]
+            under = under.view(n * groups, depth, pairs, rows * row, 2)
+            tensors = (under, w, bias, out)
+            numbers = (shifts, first, last, depth, groups)
+            if end:
+                call_bound(_plane_runs_kernel(()), tensors, (*numbers, run, end))
+            if tail:
+                start = size - tail
+                call_bound(_plane_ends_kernel(()), tensors, (*numbers, tail, start))
+        return out.view(n, oc, *out_sizes)
+
+    return call
+
+
 class ConvTransposedCache(NamedTuple):
     key: tuple
     call: Callable[[Tensor], Tensor]
@@ -422,6 +633,11 @@ def _build(
 ) -> Callable[[Tensor], Tensor]:
     """The call for inputs ``[N, C, *sizes]``."""
     oc = weight.shape[1] * groups
+    if groups == 1 and len(axes) == 3:
+        zeros = weight.new_zeros(oc, dtype=torch.float32)
+        plane_bias = zeros if bias is None else bias.float()
+        if (planes := _planes_call(sizes, weight, plane_bias, axes)) is not None:
+            return planes
     low, high = [a.low for a in axes], [a.high for a in axes]
     out_sizes = [a.size for a in axes]
     run = row_run(axes[-1].phases[0].count)
