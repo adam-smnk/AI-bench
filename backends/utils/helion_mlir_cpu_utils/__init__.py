@@ -45,6 +45,7 @@ from .reduction import matvec
 from .reduction import row_dot
 from .reduction import row_sum
 from .reduction import supports_matvec
+from .window import in_format_of
 from .window import pad_nd
 
 __all__ = [
@@ -61,6 +62,7 @@ __all__ = [
     "depthwise_nd",
     "group_norm",
     "identity_epilogue",
+    "in_format_of",
     "leaky_relu",
     "linear",
     "linear_affine",

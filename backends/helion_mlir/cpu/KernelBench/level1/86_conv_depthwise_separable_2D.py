@@ -3,6 +3,7 @@ import torch.nn as nn
 
 from helion_mlir_cpu_utils import conv_nd
 from helion_mlir_cpu_utils import depthwise_nd
+from helion_mlir_cpu_utils import in_format_of
 from helion_mlir_cpu_utils import supports_depthwise
 
 
@@ -40,7 +41,4 @@ class Model(nn.Module):
         out, self._pointwise_cache = conv_nd(
             y, pointwise.weight, pointwise.bias, cache=self._pointwise_cache
         )
-        # As torch: a channels-last input gives a channels-last output.
-        if x.is_contiguous(memory_format=torch.channels_last) and not x.is_contiguous():
-            out = out.contiguous(memory_format=torch.channels_last)
-        return out
+        return in_format_of(x, out)

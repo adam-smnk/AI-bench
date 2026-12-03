@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 
 from helion_mlir_cpu_utils import depthwise_nd
+from helion_mlir_cpu_utils import in_format_of
 from helion_mlir_cpu_utils import supports_depthwise
 
 
@@ -31,4 +32,4 @@ class Model(nn.Module):
         window = (conv.stride, conv.padding, conv.dilation)
         if not supports_depthwise(x, conv.weight, *window):
             return conv(x)
-        return depthwise_nd(x, conv.weight, conv.bias, *window)
+        return in_format_of(x, depthwise_nd(x, conv.weight, conv.bias, *window))

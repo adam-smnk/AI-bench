@@ -179,3 +179,16 @@ def long_row(
     reach = (kernel - 1) * dilation + 1
     missing = (ow - last - 1) * stride + reach - (w - start)
     return run, ow - last, (run - 1) * stride + reach, last, start, missing
+
+
+def in_format_of(x: Tensor, out: Tensor) -> Tensor:
+    """``out`` in the memory format of ``x``, as torch's pooling and convolutions
+    give it: channels-last for a channels-last input, with a copy."""
+    formats = {4: torch.channels_last, 5: torch.channels_last_3d}
+    if (last := formats.get(x.dim())) is None or x.is_contiguous():
+        return out
+    return (
+        out.contiguous(memory_format=last)
+        if x.is_contiguous(memory_format=last)
+        else out
+    )
