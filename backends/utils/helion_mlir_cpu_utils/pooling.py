@@ -48,7 +48,8 @@ def _max_row(
 ) -> Tensor:
     """Max pooling of the ``size`` elements of the row ``v``, ``count`` outputs.
     Windows double in width, and the last step may overlap: a maximum counts no
-    element twice."""
+    element twice. Of equal elements (zeros of both signs) the second operand stays,
+    the first in the row, as in eager."""
     if low or high:
         v = F.pad(v, (low, high), value=float("-inf"))
         size += low + high
@@ -56,7 +57,7 @@ def _max_row(
     while width < kernel:
         step = min(width, kernel - width)
         rest = size - step * dilation
-        v = torch.maximum(part(v, size, 0, rest), part(v, size, step * dilation, rest))
+        v = torch.maximum(part(v, size, step * dilation, rest), part(v, size, 0, rest))
         size = rest
         width += step
     return every(v, size, stride, count)
@@ -158,7 +159,7 @@ def _pool_kernel(
                             th.begin * SH + ah * DH - PH,
                             0 : span - PW,
                         ]
-                        a = combine(a, arow.to(torch.float32))
+                        a = combine(arow.to(torch.float32), a)
                 out[tp.begin, td.begin, th.begin, 0:RUN] = finish(
                     a, span - PW, KW, SW, PW, 0, DW, RUN, KD * KH * KW
                 ).to(x.dtype)
@@ -174,7 +175,7 @@ def _pool_kernel(
                                     th.begin * SH + vh * DH - PH,
                                     tx,
                                 ]
-                                v = combine(v, vrow.to(torch.float32))
+                                v = combine(vrow.to(torch.float32), v)
                         out[tp.begin, td.begin, th.begin, to] = finish(
                             v, span, KW, SW, 0, 0, DW, RUN, KD * KH * KW
                         ).to(x.dtype)
@@ -187,7 +188,7 @@ def _pool_kernel(
                             th.begin * SH + zh * DH - PH,
                             start:w,
                         ]
-                        z = combine(z, zrow.to(torch.float32))
+                        z = combine(zrow.to(torch.float32), z)
                 out[tp.begin, td.begin, th.begin, last:ow] = finish(
                     z, w - start, KW, SW, 0, missing, DW, LAST, KD * KH * KW
                 ).to(x.dtype)
@@ -201,7 +202,7 @@ def _pool_kernel(
                             th.begin * SH + rh * DH - PH,
                             :,
                         ]
-                        r = combine(r, rrow.to(torch.float32))
+                        r = combine(rrow.to(torch.float32), r)
                 out[tp.begin, td.begin, th.begin, :] = finish(
                     r, w, KW, SW, PW, PW, DW, ow, KD * KH * KW
                 ).to(x.dtype)
@@ -216,7 +217,7 @@ def _pool_kernel(
                             if zh >= 0:
                                 if zh < h:
                                     edge = x[tp.begin, zd, zh, :]
-                                    e = combine(e, edge.to(torch.float32))
+                                    e = combine(edge.to(torch.float32), e)
             out[tp.begin, td.begin, th.begin, :] = finish(
                 e, w, KW, SW, PW, PW, DW, ow, KD * KH * KW
             ).to(x.dtype)
