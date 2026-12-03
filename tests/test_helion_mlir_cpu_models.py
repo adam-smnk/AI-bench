@@ -893,3 +893,60 @@ def test_gemm_sum_integer_inputs_raise_as_the_reference(dtype, gemm_sum_rewrite)
         ref(x)
     with torch.no_grad(), pytest.raises(RuntimeError):
         model(x)
+
+
+def _loss_case(key, shape, dtype):
+    torch.manual_seed(0)
+    x, y, z = (torch.rand(shape, dtype=torch.float32) for _ in range(3))
+    if key.endswith("95_CrossEntropyLoss"):
+        target = torch.randint(0, shape[1], shape[:1])
+        target[1] = -100  # ignored, as by the reference
+        return (), [(4 * x).to(dtype), target]
+    if key.endswith("98_KLDivLoss"):
+        p, t = x.softmax(-1), y.softmax(-1)
+        t[0, 1] = 0.0  # contributes 0, not 0 * log(0)
+        return (), [p.to(dtype), t.to(dtype)]
+    if key.endswith("99_TripletMarginLoss"):
+        return (1.0,), [x.to(dtype), y.to(dtype), z.to(dtype)]
+    if key.endswith("100_HingeLoss"):
+        target = torch.randint(0, 2, shape[1:]).to(dtype) * 2 - 1
+        return (), [(3 * x - 1).to(dtype), target]
+    return (), [(3 * x).to(dtype), y.to(dtype)]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "level1/94_MSELoss",
+        "level1/95_CrossEntropyLoss",
+        "level1/96_HuberLoss",
+        "level1/98_KLDivLoss",
+        "level1/99_TripletMarginLoss",
+        "level1/100_HingeLoss",
+    ],
+)
+@kernel_test
+def test_losses_over_partial_tiles(key, dtype):
+    """33x301: a partial last tile of every running sum, whose padding must not
+    count, against the reference in fp64."""
+    inits, args = _loss_case(key, (33, 301), dtype)
+    ref, model = _pair(key, inits, dtype)
+    with torch.no_grad():
+        out = model(*args)
+        expected = ref(*args)
+        exact = ref.double()(
+            *(a.double() if a.is_floating_point() else a for a in args)
+        )
+    assert out.shape == expected.shape
+    assert out.dtype == expected.dtype
+    assert _error(out, exact) <= max(
+        _error(expected, exact), 5e-6 if dtype is torch.float32 else 4e-3
+    )
+
+
+@kernel_test
+def test_cross_entropy_refuses_targets_out_of_range():
+    _, model = _pair("level1/95_CrossEntropyLoss", (), torch.float32)
+    with pytest.raises(IndexError, match="out of bounds"):
+        model(torch.rand(4, 8), torch.tensor([0, 8, 1, 2]))
