@@ -1,7 +1,8 @@
 import helion.language as hl
-from helion_mlir_cpu_utils import per_config
 import torch
 import torch.nn as nn
+
+from helion_mlir_cpu_utils import per_config
 
 # nn.TripletMarginLoss's defaults: added to the differences of the Euclidean distance.
 _EPS = 1e-6

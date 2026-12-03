@@ -1,7 +1,8 @@
 import helion.language as hl
-from helion_mlir_cpu_utils import per_config
 import torch
 import torch.nn as nn
+
+from helion_mlir_cpu_utils import per_config
 
 _IGNORE = -100
 
@@ -17,6 +18,8 @@ def _cross_entropy(
     hl.specialize(c)
     lanes = hl.register_block_size(c)
     loss = torch.empty([b], dtype=torch.float32, device=x.device)
+    counts = torch.empty([b], dtype=torch.float32, device=x.device)
+    outside = torch.empty([b], dtype=torch.int64, device=x.device)
     out = torch.empty([1], dtype=x.dtype, device=x.device)
     invalid = torch.empty([1], dtype=torch.int64, device=x.device)
     for i in hl.grid(b):
@@ -28,16 +31,17 @@ def _cross_entropy(
         for tile in hl.tile(c, block_size=lanes):
             acc = acc + torch.exp(x[i, tile].to(torch.float32) - peak)
         # A target out of range reads row[0]; its loss isn't used.
-        index = target[i].clamp(0, c - 1)
-        loss[i] = torch.log(acc.sum(0)) + (peak - x[i, index].to(torch.float32))
+        t = target[i]
+        index = t.clamp(0, c - 1)
+        term = torch.log(acc.sum(0)) + (peak - x[i, index].to(torch.float32))
+        loss[i] = torch.where(t == _IGNORE, 0.0, term)
+        counts[i] = torch.where(t == _IGNORE, 0.0, 1.0)
+        outside[i] = torch.where((t != _IGNORE) & ((t < 0) | (t >= c)), 1, 0)
     hl.barrier()
     for i in hl.grid(1):
-        t = target[:]
-        total = torch.where(t == _IGNORE, 0.0, loss[:]).to(torch.float64).sum()
-        counted = torch.where(t == _IGNORE, 0, 1).sum()
-        out[i] = (total / counted).to(x.dtype)
-        outside = (t != _IGNORE) & ((t < 0) | (t >= c))
-        invalid[i] = torch.where(outside, 1, 0).sum()
+        total = loss[:].to(torch.float64).sum()
+        out[i] = (total / counts[:].to(torch.float64).sum()).to(x.dtype)
+        invalid[i] = outside[:].sum()
     return out, invalid
 
 

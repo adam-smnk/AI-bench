@@ -1,6 +1,8 @@
-from helion_mlir_cpu_utils import pair_sum, supports_pair_sum
 import torch
 import torch.nn as nn
+
+from helion_mlir_cpu_utils import pair_sum
+from helion_mlir_cpu_utils import supports_pair_sum
 
 
 def _term(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:

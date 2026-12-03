@@ -215,6 +215,8 @@ def row_dot(
 
 # Columns per tile: the running values of a tile stay in L1.
 _REDUCE_COLUMNS = 4096
+# Rows per inner running sum: two short chains of adds round less than a long one.
+_REDUCE_GROUP = 32
 
 
 def _sum_rows(x: Tensor) -> Tensor:
@@ -234,13 +236,15 @@ def _reduce_middle_kernel(
     x: Tensor,
     parts: hl.constexpr,
     rows: hl.constexpr,
+    chain: hl.constexpr,
     reduce_rows: Callable[[Tensor], Tensor],
     combine: Callable[[Tensor, Tensor], Tensor],
     unit: hl.constexpr,
     scale: hl.constexpr,
 ) -> Tensor:
     """``[B, M, N]`` reduced over M, in f32, times ``scale``, as ``[B, N]``. Each
-    batch entry is split into ``parts`` of ``rows`` rows for the threads."""
+    batch entry is split into ``parts`` of ``rows`` rows for the threads, and a part into
+    groups of ``chain`` rows."""
     b, m, n = x.shape
     hl.specialize(m)
     hl.specialize(n)
@@ -249,8 +253,13 @@ def _reduce_middle_kernel(
     for tile_b, tile_p, tile_n in hl.tile([b, parts, n]):
         acc = hl.full([tile_b, tile_n], unit, dtype=torch.float32)
         begin = tile_p.begin * rows
-        for i in hl.grid(min(rows, m - begin)):
-            acc = combine(acc, x[tile_b, begin + i, tile_n].to(torch.float32))
+        end = min(begin + rows, m)
+        for group in hl.grid((rows + chain - 1) // chain):
+            start = begin + group * chain
+            inner = hl.full([tile_b, tile_n], unit, dtype=torch.float32)
+            for i in hl.grid(start, min(start + chain, end)):
+                inner = combine(inner, x[tile_b, i, tile_n].to(torch.float32))
+            acc = combine(acc, inner)
         partial[tile_b, tile_p, tile_n] = acc[:, None, :]
     hl.barrier()
     for tile_b, tile_n in hl.tile([b, n]):
@@ -366,7 +375,13 @@ def reduce_dim(x: Tensor, dim: int, kind: str, *, keepdim: bool = False) -> Tens
         scale = 1.0 / m if kind == "mean" else 1.0
         kernel = _reduce_middle_kernel(block_sizes)
         out = kernel(
-            x3, *split, over_parts, combine, hl.constexpr(unit), hl.constexpr(scale)
+            x3,
+            *split,
+            hl.constexpr(_REDUCE_GROUP),
+            over_parts,
+            combine,
+            hl.constexpr(unit),
+            hl.constexpr(scale),
         )
     return out.view(*outer, *((1,) if keepdim else ()), *inner)
 

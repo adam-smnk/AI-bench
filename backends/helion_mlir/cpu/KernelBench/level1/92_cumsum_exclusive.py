@@ -1,6 +1,8 @@
-from helion_mlir_cpu_utils import cumsum, supports_scan
 import torch
 import torch.nn as nn
+
+from helion_mlir_cpu_utils import cumsum
+from helion_mlir_cpu_utils import supports_scan
 
 
 class Model(nn.Module):

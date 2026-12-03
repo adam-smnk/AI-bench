@@ -1,7 +1,8 @@
 import helion.language as hl
-from helion_mlir_cpu_utils import per_config
 import torch
 import torch.nn as nn
+
+from helion_mlir_cpu_utils import per_config
 
 
 @per_config(backend="mlir")

@@ -1,6 +1,8 @@
-from helion_mlir_cpu_utils import reduce_dim, supports_reduce_dim
 import torch
 import torch.nn as nn
+
+from helion_mlir_cpu_utils import reduce_dim
+from helion_mlir_cpu_utils import supports_reduce_dim
 
 
 class Model(nn.Module):
