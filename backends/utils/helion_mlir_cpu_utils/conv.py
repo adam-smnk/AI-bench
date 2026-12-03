@@ -23,9 +23,10 @@ Interface of :func:`correlation` and its parts, in index order:
   makes them the kernels' A;
 - output: a contiguous ``[N, G * OCg, *O]``; ``bias`` is ``[G * OCg]``.
 
-:func:`tap_gemm` is the device code of one output tile's accumulator, for other
-kernels that read their taps this way: ``[OCg, run]`` in f32 from the input view
-``[N, G, ICg, D, H, W]``, the packed weights and the static taps.
+Other kernels that read their taps this way use the same device code for a tile's
+accumulator ``[OCg, run]``: :func:`stack_taps`, then ``F.pad`` by the layout's
+zeros as a statement of the kernel's own (inside a helper, it fixes the run's
+symbolic size), then :func:`tap_product` (see :func:`_correlate`).
 """
 
 from __future__ import annotations
@@ -56,6 +57,9 @@ if TYPE_CHECKING:
 _DTYPES = (torch.bfloat16, torch.float32)
 # K elements of an AMX step: a tile of 16 pairs.
 _STEP = 32
+# Rows of an AMX register block: output channels of a group are padded to whole
+# blocks (one tile if they fit it), as a partial one is compiled to much code.
+_BLOCK_M = 32
 # Columns of an AMX register block (two tiles): a run is whole blocks.
 _BLOCK_N = 32
 
@@ -65,9 +69,8 @@ def _vnni(tile: Tensor, pairs: int) -> Tensor:
     return tile.reshape(pairs, 2, tile.size(1)).permute(0, 2, 1)
 
 
-def tap_gemm(
+def stack_taps(
     x: Tensor,
-    w: Tensor,
     n: int,
     g: int,
     d: int,
@@ -76,32 +79,33 @@ def tap_gemm(
     taps: tuple[tuple[int, int, int], ...],
     layout: tuple[int, ...],
 ) -> Tensor:
-    """The f32 sum over ``taps`` of weights times input for a run of output positions,
-    ``[OCg, run]``: ``x`` ``[N, G, ICg, D, H, W]`` read at batch ``n``, group
-    ``g``, plane ``d``, row ``h`` (strides multiplied in) and the tile ``run``,
-    each plus the tap's offsets; ``w`` from :func:`pack_taps`, ``layout`` from
-    :func:`taps_layout`.
-    """
+    """The tiles of ``x`` ``[N, G, ICg, D, H, W]`` that ``taps`` read for a run of
+    output positions, stacked: at batch ``n``, group ``g``, plane ``d``, row ``h``
+    (strides multiplied in) and the tile ``run``, each plus the tap's offsets;
+    ``layout`` from :func:`taps_layout`. B of :func:`tap_product`, once padded."""
     tiles = [
         hl.load(x, [n, g, slice(None), d + t[0], h + t[1], run.index + t[2]])
         for t in taps
     ]
     if not layout:
-        return torch.einsum(
-            "tmc,tcn->mn", hl.load(w, [g, *[slice(None)] * 3]), torch.stack(tiles)
-        )
-    blocks, pairs, k = layout
-    if blocks == len(taps):
+        return torch.stack(tiles)
+    blocks, pairs, k, pad = layout
+    if pad is None:
         # Each tap's channels are whole AMX steps: a tap is a block of pairs.
-        b = torch.stack([_vnni(tile, pairs) for tile in tiles])
-    else:
-        # Taps by channels as one K, with zeros up to whole AMX steps.
-        b = torch.stack(tiles)
-        b = F.pad(b.reshape(k, b.size(2)), (0, 0, 0, blocks * pairs * 2 - k))
-        # (-1: the padded tile's columns have lost the run's symbolic size.)
-        b = b.reshape(blocks, pairs, 2, -1).permute(0, 1, 3, 2)
-    acc = hl.zeros([w.size(2), run], dtype=torch.float32)
-    return acc + torch.einsum("tmcv,tcnv->mn", hl.load(w, [g, *[slice(None)] * 4]), b)
+        return torch.stack([_vnni(tile, pairs) for tile in tiles])
+    b = torch.stack(tiles)
+    return b.reshape(k, b.size(2))
+
+
+def tap_product(w: Tensor, b: Tensor, layout: tuple[int, ...]) -> Tensor:
+    """The contraction of one group's packed weights (``w`` of :func:`pack_taps`)
+    with the stacked taps, ``[OCg, run]``; add it to an f32 accumulator."""
+    if not layout:
+        return torch.einsum("tmc,tcn->mn", w, b)
+    blocks, pairs, _, pad = layout
+    if pad is not None:
+        b = b.reshape(blocks, pairs, 2, b.size(1)).permute(0, 1, 3, 2)
+    return torch.einsum("tmcv,tcnv->mn", w, b)
 
 
 @helion.kernel(backend="mlir", config=helion.Config(block_sizes=[]))
@@ -114,6 +118,7 @@ def _correlate(
     stride_h: hl.constexpr,
     run_size: hl.constexpr,
     layout: hl.constexpr,
+    k_pad: hl.constexpr,
     out: Tensor,
 ) -> Tensor:
     """:func:`correlation` of stride 1 along the run: ``x`` ``[N, G, ICg, D, H, W]``,
@@ -122,9 +127,8 @@ def _correlate(
     for tn, tg, td, th, run in hl.tile(
         [n, g, od, oh, ow], block_size=[1, 1, 1, 1, run_size]
     ):
-        acc = tap_gemm(
+        b = stack_taps(
             x,
-            w,
             tn.begin,
             tg.begin,
             td.begin * stride_d,
@@ -133,16 +137,24 @@ def _correlate(
             taps,
             layout,
         )
+        acc = hl.zeros([w.size(2), run], dtype=torch.float32)
+        if x.dtype == torch.float32:
+            acc = acc + tap_product(w[tg.begin, :, :, :], b, layout)
+        elif k_pad > 0:
+            padded = F.pad(b, (0, 0, 0, k_pad))
+            acc = acc + tap_product(w[tg.begin, :, :, :, :], padded, layout)
+        else:
+            acc = acc + tap_product(w[tg.begin, :, :, :, :], b, layout)
         if bias is not None:
             acc = acc + bias[tg.begin, :, None]
         out[tn.begin, tg.begin, :, td.begin, th.begin, run] = acc.to(x.dtype)
     return out
 
 
-def taps_layout(weight: Tensor) -> tuple[int, ...]:
+def taps_layout(weight: Tensor) -> tuple[int | None, ...]:
     """How :func:`pack_taps` lays out tap weights ``[G, T, OCg, ICg]``: blocks of K,
-    AMX K pairs of a block and the elements of K before padding; ``()`` for f32.
-    Static in the kernels.
+    AMX K pairs of a block, elements of K, and the zeros padding it, ``None`` if a
+    block is a tap; ``()`` for f32. Static in the kernels.
 
     K runs over the taps and their channels. A block is a tap if its channels are
     whole AMX steps, else one step, with zeros past the last tap.
@@ -151,8 +163,9 @@ def taps_layout(weight: Tensor) -> tuple[int, ...]:
         return ()
     _, t, _, ic = map(int, weight.shape)
     if ic % _STEP == 0:
-        return t, ic // 2, t * ic
-    return -(-t * ic // _STEP), _STEP // 2, t * ic
+        return t, ic // 2, t * ic, None
+    blocks = -(-t * ic // _STEP)
+    return blocks, _STEP // 2, t * ic, blocks * _STEP - t * ic
 
 
 def pack_taps(weight: Tensor) -> Tensor:
@@ -163,9 +176,9 @@ def pack_taps(weight: Tensor) -> Tensor:
     if not layout:
         return weight.contiguous()
     g, _, oc, _ = weight.shape
-    blocks, pairs, k = layout
+    blocks, pairs, k, pad = layout
     flat = weight.transpose(1, 2).reshape(g, oc, k)
-    flat = F.pad(flat, (0, blocks * pairs * 2 - k))
+    flat = F.pad(flat, (0, pad or 0))
     return flat.reshape(g, oc, blocks, pairs, 2).transpose(1, 2).contiguous()
 
 
@@ -191,11 +204,22 @@ def correlation(
     offsets = tuple((0,) * (3 - spatial) + tuple(map(int, t)) for t in taps)
     g, t, oc, ic = map(int, weight.shape)
     assert t == len(offsets), "one offset per tap"
+    channels = oc
+    rows = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
+    if weight.dtype == torch.bfloat16 and oc % rows:
+        # Rows of zero weights, not copied to the result.
+        pad = -oc % rows
+        weight = F.pad(weight, (0, 0, 0, pad))
+        if bias is not None:
+            bias = F.pad(bias.reshape(g, oc), (0, pad))
+        oc += pad
     if stride[2] != 1:
         raise NotImplementedError("a stride along the last spatial dim")
     w = pack_taps(weight)
     bias2 = None if bias is None else bias.reshape(g, oc).float().contiguous()
-    values = (offsets, stride[0], stride[1], run_tile(out3[2]), taps_layout(weight))
+    layout = taps_layout(weight)
+    k_pad = layout[3] or 0 if layout else 0
+    values = (offsets, stride[0], stride[1], run_tile(out3[2]), layout, k_pad)
     consts = tuple(map(hl.constexpr, values))
 
     def call(x: Tensor) -> Tensor:
@@ -208,7 +232,9 @@ def correlation(
             key, lambda: _correlate.bind((x6, w, bias2, *consts, out))
         )
         kernel(x6, w, bias2, *consts, out)
-        return out.view(n, g * oc, *out3[3 - spatial :])
+        if channels != oc:
+            out = out[:, :, :channels].contiguous()
+        return out.view(n, g * channels, *out3[3 - spatial :])
 
     return call
 
