@@ -1,0 +1,52 @@
+# Numbers of sampled and rejected tokens of every request.
+inputs:
+  num_sampled: # every request samples one token
+    shape: [ROWS]
+    dtype: int32
+    choices: [1]
+    inplace: true
+  seq_lens:
+    shape: [ROWS]
+    dtype: int32
+    range: [1, 4096]
+  cu_num_logits: # one row of logits per request
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_LOGITS + 1]
+    inits: [offsets]
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  prefill_len:
+    shape: [SLOTS]
+    dtype: int32
+    range: [1, 2048]
+
+ci:
+  - params: [num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len]
+    dims:
+      - ROWS: 5
+        SLOTS: 32
+        MAX_LOGITS: 3
+      - ROWS: 1
+        SLOTS: 32
+        MAX_LOGITS: 3
+      - ROWS: 17
+        SLOTS: 32
+        MAX_LOGITS: 3
+
+bench-cpu:
+  - params: [num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len]
+    dims:
+      - ROWS: 12
+        SLOTS: 256
+        MAX_LOGITS: 1
+      - ROWS: 64
+        SLOTS: 256
+        MAX_LOGITS: 1
+      - ROWS: 200
+        SLOTS: 256
+        MAX_LOGITS: 1
+    mem_bytes: "(5*ROWS + 2*ROWS) * 4"

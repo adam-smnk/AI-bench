@@ -1,0 +1,73 @@
+# Token ids of the returned log-probabilities of every row: the sampled token,
+# then the request's own list or the top-k tokens. vLLM reserves 256 ids
+# (OWN) per request.
+inputs:
+  sampled:
+    shape: [ROWS]
+    dtype: int64
+    range: [0, VOCAB]
+  topk_ids:
+    shape: [ROWS, TOPK]
+    dtype: int32
+    range: [0, VOCAB]
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  num_token_ids: # 0: the request has no list
+    shape: [SLOTS]
+    dtype: int32
+    choices: [0, 0, 1, 3, 8]
+  token_ids:
+    shape: [SLOTS, OWN]
+    dtype: int32
+    range: [0, VOCAB]
+
+inits:
+  - dim: COLS
+
+ci:
+  - params: [sampled, topk_ids, idx_mapping, num_token_ids, token_ids]
+    dims:
+      - ROWS: 5
+        TOPK: 3
+        COLS: 8
+        SLOTS: 32
+        OWN: 16
+        VOCAB: 1000
+      - ROWS: 1
+        TOPK: 5
+        COLS: 9
+        SLOTS: 32
+        OWN: 16
+        VOCAB: 1000
+      - ROWS: 17
+        TOPK: 13
+        COLS: 13
+        SLOTS: 32
+        OWN: 16
+        VOCAB: 1000
+
+bench-cpu:
+  - params: [sampled, topk_ids, idx_mapping, num_token_ids, token_ids]
+    dims:
+      - ROWS: 12
+        SLOTS: 256
+        TOPK: 5
+        COLS: 8
+        OWN: 256
+        VOCAB: 128256
+      - ROWS: 64
+        SLOTS: 256
+        TOPK: 5
+        COLS: 8
+        OWN: 256
+        VOCAB: 128256
+      - ROWS: 200
+        SLOTS: 256
+        TOPK: 5
+        COLS: 8
+        OWN: 256
+        VOCAB: 128256
+    mem_bytes: "ROWS * (COLS + 1) * 9"

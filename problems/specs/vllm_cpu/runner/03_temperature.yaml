@@ -1,0 +1,54 @@
+# Logits divided by the temperature of their request, in place. vLLM copies the
+# logits to f32 first, and runs this if a temperature differs from 0 and 1.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+    inplace: true
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  temperature:
+    shape: [SLOTS]
+    dtype: float32
+    choices: [0.0, 1.0, 0.6, 0.7, 0.8, 1.2]
+
+ci:
+  - params: [logits, idx_mapping, temperature]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        VOCAB: 1000
+        SLOTS: 32
+      - ROWS: 1
+        VOCAB: 1500
+        SLOTS: 32
+      - ROWS: 17
+        VOCAB: 2048
+        SLOTS: 32
+
+bench-cpu:
+  - params: [logits, idx_mapping, temperature]
+    dtype: float32
+    dims:
+      - ROWS: 12
+        VOCAB: 128256
+        SLOTS: 256
+      - ROWS: 64
+        VOCAB: 128256
+        SLOTS: 256
+      - ROWS: 64
+        VOCAB: 151936
+        SLOTS: 256
+      - ROWS: 200
+        VOCAB: 151936
+        SLOTS: 256
+      - ROWS: 12
+        VOCAB: 262208
+        SLOTS: 256
+      - ROWS: 200
+        VOCAB: 262208
+        SLOTS: 256
+    mem_bytes: "2*ROWS*VOCAB * 4"
