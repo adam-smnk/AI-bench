@@ -33,6 +33,7 @@ from .reduction import matvec
 from .reduction import row_dot
 from .reduction import row_sum
 from .reduction import supports_matvec
+from .window import pad_nd
 
 __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
@@ -57,6 +58,7 @@ __all__ = [
     "pack_b_blocked_vnni",
     "pack_b_blocked_vnni_t",
     "pack_b_vnni_t",
+    "pad_nd",
     "per_config",
     "relu",
     "row_dot",
