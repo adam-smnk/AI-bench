@@ -30,7 +30,7 @@ bench-cpu:
   - params: [x]
     dtype: float32
     dims:
-      BATCH_SIZE: 8
+      BATCH_SIZE: 32
       CHANNELS: 64
       HEIGHT: 256
       WIDTH: 256

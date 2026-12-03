@@ -27,6 +27,6 @@ bench-cpu:
   - params: [predictions, targets]
     dtype: float32
     dims:
-      BATCH_SIZE: 4096
+      BATCH_SIZE: 8192
       INPUT_DIM: 8192
     flop: "3*BATCH_SIZE*INPUT_DIM"
