@@ -45,7 +45,8 @@ def _taps(
         size += low + high
     length = size - (kernel - 1) * dilation
     for k in range(kernel):
-        tap = part(row, size, k * dilation, length) * part(weights, kernel, k, 1)
+        values = part(row, size, k * dilation, length).to(torch.float32)
+        tap = values * part(weights, kernel, k, 1)
         total = tap if total is None else total + tap
     return total
 
@@ -87,7 +88,7 @@ def _depthwise_kernel(
             if RUN:
                 a = _taps(
                     None,
-                    x[tn.begin, tc.begin, top, 0 : span - PW].to(torch.float32),
+                    x[tn.begin, tc.begin, top, 0 : span - PW],
                     span - PW,
                     weight[tc.begin, 0, :],
                     KW,
@@ -99,9 +100,7 @@ def _depthwise_kernel(
                     for ah in hl.static_range(1, KH):
                         a = _taps(
                             a,
-                            x[tn.begin, tc.begin, top + ah * DH, 0 : span - PW].to(
-                                torch.float32
-                            ),
+                            x[tn.begin, tc.begin, top + ah * DH, 0 : span - PW],
                             span - PW,
                             weight[tc.begin, ah, :],
                             KW,
@@ -117,7 +116,7 @@ def _depthwise_kernel(
                     for tx in hl.tile(i, i + span, block_size=span):
                         v = _taps(
                             None,
-                            x[tn.begin, tc.begin, top, tx].to(torch.float32),
+                            x[tn.begin, tc.begin, top, tx],
                             span,
                             weight[tc.begin, 0, :],
                             KW,
@@ -129,9 +128,7 @@ def _depthwise_kernel(
                             for vh in hl.static_range(1, KH):
                                 v = _taps(
                                     v,
-                                    x[tn.begin, tc.begin, top + vh * DH, tx].to(
-                                        torch.float32
-                                    ),
+                                    x[tn.begin, tc.begin, top + vh * DH, tx],
                                     span,
                                     weight[tc.begin, vh, :],
                                     KW,
@@ -144,7 +141,7 @@ def _depthwise_kernel(
                         ).to(x.dtype)
                 z = _taps(
                     None,
-                    x[tn.begin, tc.begin, top, start:w].to(torch.float32),
+                    x[tn.begin, tc.begin, top, start:w],
                     w - start,
                     weight[tc.begin, 0, :],
                     KW,
@@ -156,9 +153,7 @@ def _depthwise_kernel(
                     for zh in hl.static_range(1, KH):
                         z = _taps(
                             z,
-                            x[tn.begin, tc.begin, top + zh * DH, start:w].to(
-                                torch.float32
-                            ),
+                            x[tn.begin, tc.begin, top + zh * DH, start:w],
                             w - start,
                             weight[tc.begin, zh, :],
                             KW,
@@ -172,7 +167,7 @@ def _depthwise_kernel(
             else:
                 r = _taps(
                     None,
-                    x[tn.begin, tc.begin, top, :].to(torch.float32),
+                    x[tn.begin, tc.begin, top, :],
                     w,
                     weight[tc.begin, 0, :],
                     KW,
@@ -184,7 +179,7 @@ def _depthwise_kernel(
                     for rh in hl.static_range(1, KH):
                         r = _taps(
                             r,
-                            x[tn.begin, tc.begin, top + rh * DH, :].to(torch.float32),
+                            x[tn.begin, tc.begin, top + rh * DH, :],
                             w,
                             weight[tc.begin, rh, :],
                             KW,
@@ -203,7 +198,7 @@ def _depthwise_kernel(
                     if zh_ < h:
                         e = _taps(
                             e,
-                            x[tn.begin, tc.begin, zh_, :].to(torch.float32),
+                            x[tn.begin, tc.begin, zh_, :],
                             w,
                             weight[tc.begin, jh.begin, :],
                             KW,
