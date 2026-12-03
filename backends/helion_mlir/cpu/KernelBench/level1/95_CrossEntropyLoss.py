@@ -52,7 +52,8 @@ class Model(nn.Module):
             and t.shape == x.shape[:1]
             and t.dtype == torch.int64
             and x.dtype in (torch.float32, torch.bfloat16)
-            and x.numel() > 0
+            and x.shape[0] > 0
+            and x.shape[1] > 1
         ):
             # 256 lanes: 16 registers of running sums hide the latency of an add.
             kernel = _cross_entropy((min(x.shape[1], 256),))

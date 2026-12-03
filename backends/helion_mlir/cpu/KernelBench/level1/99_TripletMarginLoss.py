@@ -53,7 +53,8 @@ class Model(nn.Module):
             or not a.shape == p.shape == n.shape
             or not a.dtype == p.dtype == n.dtype
             or a.dtype not in (torch.float32, torch.bfloat16)
-            or a.numel() == 0
+            or a.shape[0] == 0
+            or a.shape[1] < 2
         ):
             return torch.nn.functional.triplet_margin_loss(a, p, n, margin=self.margin)
         # 256 lanes: 16 registers of running sums hide the latency of an add.

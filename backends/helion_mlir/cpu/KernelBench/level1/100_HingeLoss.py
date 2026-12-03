@@ -37,7 +37,8 @@ class Model(nn.Module):
             or t.shape != x.shape[1:]
             or x.dtype != t.dtype
             or x.dtype not in (torch.float32, torch.bfloat16)
-            or x.numel() == 0
+            or x.shape[0] == 0
+            or x.shape[1] < 2
         ):
             return torch.mean(torch.clamp(1 - x * t, min=0))
         # 256 lanes: 16 registers of running sums hide the latency of an add.

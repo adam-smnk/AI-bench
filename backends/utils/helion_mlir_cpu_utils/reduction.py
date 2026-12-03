@@ -382,15 +382,15 @@ def _pair_sum_kernel(
     term: Callable[[Tensor, Tensor], Tensor],
     chunks: hl.constexpr,
     size: hl.constexpr,
+    whole: hl.constexpr,
     divisor: hl.constexpr,
 ) -> Tensor:
     """The f32 sum of ``term(a, b)`` over two ``[N]``, over ``divisor``, as ``[1]``:
     a running sum per lane of a chunk of ``size`` elements, then the chunks in f64.
-    Elements past the last whole tile are added one by one: padding would enter
-    the sum, as ``term`` of two zeros need not be 0."""
+    The partial tile from ``whole`` on is masked: its padding would enter the sum,
+    as ``term`` of two zeros need not be 0."""
     (n,) = a.shape
     hl.specialize(n)
-    whole = n // _MEAN_LANES * _MEAN_LANES
     lanes = hl.register_block_size(size)
     partial = torch.empty([chunks], dtype=torch.float32, device=a.device)
     out = torch.empty([1], dtype=a.dtype, device=a.device)
@@ -403,9 +403,10 @@ def _pair_sum_kernel(
     hl.barrier()
     for i in hl.grid(1):
         total = partial[:].to(torch.float64).sum()
-        for j in hl.grid(whole, n):
-            rest = term(a[j].to(torch.float32), b[j].to(torch.float32))
-            total = total + rest.to(torch.float64)
+        for tile in hl.tile(whole, n, block_size=lanes):
+            rest = term(a[tile].to(torch.float32), b[tile].to(torch.float32))
+            rest = torch.where(tile.index < n, rest, 0.0)
+            total = total + rest.to(torch.float64).sum()
         out[i] = (total / divisor).to(a.dtype)
     return out
 
@@ -448,5 +449,6 @@ def pair_sum(
         term,
         hl.constexpr(-(-n // size)),
         hl.constexpr(size),
+        hl.constexpr(n // _MEAN_LANES * _MEAN_LANES),
         hl.constexpr(float(divisor)),
     ).view(())
