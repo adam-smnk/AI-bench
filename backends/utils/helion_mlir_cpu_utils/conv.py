@@ -54,6 +54,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from .linear import _parameter_key
+from .linear import _storage_refs
 from .linear import cache_prepacked_weights
 from .window import bound_kernel
 from .window import pad_nd
@@ -521,6 +522,8 @@ class ConvCache(NamedTuple):
     key: tuple
     call: Callable[[Tensor], Tensor]
     """The convolution of inputs of the key's shape, weights packed."""
+    sources: tuple[object, ...] = ()
+    """``_storage_refs`` of the parameters, for the key."""
 
 
 def _per_dim(value: int | Sequence[int], dims: int) -> tuple[int, ...]:
@@ -625,7 +628,7 @@ def conv_nd(
             _per_dim(dilation, spatial),
             groups,
         )
-        cache = ConvCache(key, call)
+        cache = ConvCache(key, call, _storage_refs(weight, bias))
     out = cache.call(x)
     return out, cache if cache_prepacked_weights() else None
 

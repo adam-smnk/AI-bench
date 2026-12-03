@@ -28,6 +28,7 @@ from .conv import correlation
 from .conv import pack_taps
 from .kernels import per_config
 from .linear import _parameter_key
+from .linear import _storage_refs
 from .linear import cache_prepacked_weights
 from .window import call_bound
 from .window import pad_nd
@@ -569,6 +570,9 @@ def _planes_call(
     # Whole AMX tiles of K pairs and rows, with zero weights.
     pad_ic = -ic % _STEP
     block = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
+    if len(shifts) == 1 and oc % block:
+        # Helion can't type a cut of one contraction's runs. The other kernels can.
+        return None
     taps = tap_weights(weight, 1, [part.kernel[i] for i in order])[0]
     taps = F.pad(taps, (0, pad_ic, 0, -oc % block))
     pairs = taps.shape[2] // 2
@@ -622,6 +626,8 @@ class ConvTransposedCache(NamedTuple):
     key: tuple
     call: Callable[[Tensor], Tensor]
     """The transposed convolution of inputs of the key's shape, weights packed."""
+    sources: tuple[object, ...] = ()
+    """``_storage_refs`` of the parameters, for the key."""
 
 
 def _build(
@@ -754,7 +760,7 @@ def conv_transpose_nd(
             axes,
             groups,
         )
-        cache = ConvTransposedCache(key, call)
+        cache = ConvTransposedCache(key, call, _storage_refs(weight, bias))
     out = cache.call(x)
     return out, cache if cache_prepacked_weights() else None
 
