@@ -15,8 +15,9 @@ _LOG_SCALE = math.log(_SCALE)
 def _log(p: torch.Tensor) -> torch.Tensor:
     """``log`` of an f32 tile that may hold denormals, as a softmax's output does:
     MLIR's vector approximation takes them all for the smallest normal number."""
-    scaled = torch.log(p * _SCALE) - _LOG_SCALE
-    return torch.where(p < _MIN_NORMAL, scaled, torch.log(p))
+    small = p < _MIN_NORMAL
+    scaled = torch.where(small, p * _SCALE, p)
+    return torch.log(scaled) - torch.where(small, _LOG_SCALE, 0.0)
 
 
 def _term(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
