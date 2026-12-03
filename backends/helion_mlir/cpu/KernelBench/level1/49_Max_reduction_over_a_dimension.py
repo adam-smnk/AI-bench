@@ -1,0 +1,14 @@
+from helion_mlir_cpu_utils import reduce_dim, supports_reduce_dim
+import torch
+import torch.nn as nn
+
+
+class Model(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not supports_reduce_dim(x, self.dim):
+            return torch.max(x, dim=self.dim)[0]
+        return reduce_dim(x, self.dim, "amax")
