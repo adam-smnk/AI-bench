@@ -171,6 +171,21 @@ def _correlate_runs(
     return out
 
 
+def _columns(row: Tensor, channels: int, cols: int, phases: int) -> Tensor:
+    """A row ``[C, cols * phases]`` as it is, or with several ``phases`` ``[phases,
+    C, cols]``: every ``phases``-th column, from each of the first ones on."""
+    if phases == 1:
+        return row
+    return row.reshape(channels, cols, phases).permute(2, 0, 1)
+
+
+def _vnni_phases(flat: Tensor, pairs: int, cols: int, phases: int) -> Tensor:
+    """``[(phases,) 2 * pairs, cols]`` in AMX's VNNI layout."""
+    if phases == 1:
+        return flat.reshape(pairs, 2, cols).permute(0, 2, 1)
+    return flat.reshape(phases, pairs, 2, cols).permute(0, 1, 3, 2)
+
+
 @helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _correlate_rows(
     x: Tensor,
@@ -186,6 +201,10 @@ def _correlate_rows(
     cols: hl.constexpr,
     by_row: hl.constexpr,
     channels: hl.constexpr,
+    flat_shape: hl.constexpr,
+    odd_pad: hl.constexpr,
+    pairs: hl.constexpr,
+    rows_dim: hl.constexpr,
     k: hl.constexpr,
     k_pad: hl.constexpr,
     blocks: hl.constexpr,
@@ -215,38 +234,37 @@ def _correlate_rows(
                     for r in rows
                 ]
             )
-        elif phases == 1:
-            packed = torch.stack(
-                [
-                    F.pad(x[tn.begin, tg.begin, :, d + r[0], h + r[1], :], row_pad)
-                    for r in rows
-                ]
-            )
         else:
-            # Every column of a stride apart: all columns a shift reads, adjacent.
-            packed = torch.stack(
+            # Columns of a stride apart are adjacent: ``phases`` rows of each input
+            # row, one per first column.
+            split = torch.stack(
                 [
-                    F.pad(x[tn.begin, tg.begin, :, d + r[0], h + r[1], :], row_pad)
-                    .reshape(channels, cols, phases)
-                    .permute(2, 0, 1)
+                    _columns(
+                        F.pad(x[tn.begin, tg.begin, :, d + r[0], h + r[1], :], row_pad),
+                        channels,
+                        cols,
+                        phases,
+                    )
                     for r in rows
-                ]
+                ],
+                dim=rows_dim,
             )
+            if bf16:
+                # Pairs over the rows and channels.
+                flat = F.pad(split.reshape(flat_shape), odd_pad)
+                packed = _vnni_phases(flat, pairs, cols, phases)
+            else:
+                packed = split.reshape(flat_shape)
         b = torch.stack([F.pad(packed, shifts[q]) for q in hl.static_range(n_shifts)])
         acc = hl.zeros([w.size(2), n_out], dtype=torch.float32)
         # Reshapes that only merge or only split dims read the stack in place.
-        if by_row:
-            pairs = b.reshape(k // 2, n_out, 2)
+        if bf16:
+            flat_b = b.reshape(k // 2, n_out, 2)
             if k_pad > 0:
-                padded = F.pad(pairs, (0, 0, 0, 0, 0, k_pad // 2))
+                padded = F.pad(flat_b, (0, 0, 0, 0, 0, k_pad // 2))
                 b4 = padded.reshape(blocks, block_k // 2, n_out, 2)
             else:
-                b4 = pairs.reshape(blocks, block_k // 2, n_out, 2)
-            acc = acc + torch.einsum("tmcv,tcnv->mn", w[tg.begin, :, :, :, :], b4)
-        elif bf16:
-            # An odd number of channels: pairs over all of K.
-            flat = F.pad(b.reshape(k, n_out), (0, 0, 0, k_pad))
-            b4 = flat.reshape(blocks, block_k // 2, 2, n_out).permute(0, 1, 3, 2)
+                b4 = flat_b.reshape(blocks, block_k // 2, n_out, 2)
             acc = acc + torch.einsum("tmcv,tcnv->mn", w[tg.begin, :, :, :, :], b4)
         else:
             b3 = b.reshape(k, n_out).reshape(blocks, block_k, n_out)
@@ -338,22 +356,26 @@ def _row_values(
         cols = -(-cols // _BLOCK_N) * _BLOCK_N
     row_pad = (last_pad, cols * phases - width - last_pad)
 
+    # The channels of all rows, in whole pairs.
+    even = r * ic + (r * ic) % 2 if bf16 else r * ic
+
     def crop(shift: int) -> tuple[int, ...]:
         first, phase = divmod(shift, phases)
         sides = (-first, first + n_out - cols)
-        if by_row:
-            return (0, 0, *sides)
+        sides = (0, 0, *sides) if bf16 else sides
         return sides if phases == 1 else (*sides, 0, 0, -phase, phase + 1 - phases)
 
-    k = q * r * ic
+    k = q * even
+    flat = F.pad(weight.reshape(g, q, oc, r * ic), (0, even - r * ic))
     if bf16:
         block_k = ic if ic % _STEP == 0 else _STEP
         blocks = -(-k // block_k)
         k_pad = blocks * block_k - k
-        flat = F.pad(weight.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
+        flat = F.pad(flat.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
         w = flat.reshape(g, oc, blocks, block_k // 2, 2).transpose(1, 2).contiguous()
     else:
-        blocks, block_k, k_pad, w = q, r * ic, 0, weight.flatten(-2).contiguous()
+        blocks, block_k, k_pad, w = q, even, 0, flat.contiguous()
+    flat_shape = (r * ic, cols) if phases == 1 else (phases, r * ic, cols)
     values = {
         "rows": rows,
         "shifts": tuple(map(crop, shifts)),
@@ -365,6 +387,10 @@ def _row_values(
         "cols": cols,
         "by_row": by_row,
         "channels": ic,
+        "flat_shape": flat_shape,
+        "odd_pad": (0, 0, 0, even - r * ic),
+        "pairs": even // 2,
+        "rows_dim": 0 if phases == 1 else 1,
         "k": k,
         "k_pad": k_pad,
         "blocks": blocks,
