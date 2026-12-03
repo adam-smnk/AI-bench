@@ -9,6 +9,7 @@ every ``s / gcd(s, d)``-th tap of the kernel, and the output interleaves the pha
 from __future__ import annotations
 
 import itertools
+import math
 import os
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -349,11 +350,22 @@ def _bias_kernel(
     return out
 
 
-def row_run(count: int) -> int:
+def row_run(count: int, weight: Tensor, groups: int) -> int:
     """Outputs per phase that a whole row of ``count`` takes in one tile, in whole
     AMX register blocks; 0 for a row that is made in runs."""
-    run = -(-count // _BLOCK_N) * _BLOCK_N
+    block = _min_run(weight, groups)
+    run = -(-count // block) * block
     return run if run <= _MAX_ROW else 0
+
+
+def _min_run(weight: Tensor, groups: int) -> int:
+    """One AMX register block of outputs, or two in bf16 where one would hold a whole
+    contraction, or the rest of one, without a loop: much and slow code."""
+    ic, oc = weight.shape[0] // groups, weight.shape[1]
+    small = oc <= _BLOCK_M or 0 < oc % _BLOCK_M <= _BLOCK_M // 2
+    if weight.dtype == torch.bfloat16 and ic < _STEP and small:
+        return 2 * _BLOCK_N
+    return _BLOCK_N
 
 
 def _strided_calls(
@@ -364,12 +376,13 @@ def _strided_calls(
     rows, run_axis = axes[:2], axes[2]
     stride = run_axis.stride
     longest = run_axis.phases[0].count
-    whole = row_run(longest)
-    # Whole AMX columns of every phase; fewer where a tile holds more phases.
-    run = whole or (64 if stride < 3 else 32)
+    whole = row_run(longest, weight, groups)
+    # Whole AMX columns of every phase; fewer where a tile holds more phases, unless
+    # it is a single AMX tile of each: those are compiled to much code.
+    oc = weight.shape[1]
+    run = whole or (64 if stride < 3 or oc < 2 * _BLOCK_M else 32)
     # Rows of zero weights up to whole AMX tiles: a partial one is compiled to much
     # code. They are cut from the accumulator.
-    oc = weight.shape[1]
     tile = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
     pad_oc = -oc % tile if weight.dtype == torch.bfloat16 else 0
     calls = []
@@ -464,16 +477,17 @@ def _plane_runs_kernel(
     depth: hl.constexpr,
     groups: hl.constexpr,
     run: hl.constexpr,
+    start: hl.constexpr,
     end: hl.constexpr,
 ) -> Tensor:
-    """Outputs up to ``end`` of every ``depth``-th plane of ``out`` ``[N, OC, OD, L]``
+    """Outputs ``[start, end)`` of every ``depth``-th plane of ``out`` ``[N, OC, OD, L]``
     from ``first`` on. ``z`` ``[N * groups, depth, pairs, L + .., 2]`` holds packed
     planes as groups, the ``depth`` planes under each of those outputs: they and the
     channels are K. One contraction per tap along rows and columns, at its shift, all
     read in place."""
     n, _, _, _ = out.shape
     for tn, td, to in hl.tile(
-        [0, first, 0], [n, last, end], block_size=[1, depth, run]
+        [0, first, start], [n, last, end], block_size=[1, depth, run]
     ):
         acc = hl.zeros([w.size(2), to], dtype=torch.float32)
         for t in hl.static_range(len(shifts)):
@@ -492,44 +506,24 @@ def _plane_runs_kernel(
     return out
 
 
-def _taps_at(
-    z: Tensor, group: int, shifts: tuple[int, ...], start: int, run: int
-) -> list[Tensor]:
-    """The packed planes under the outputs ``[start, start + run)``, per tap."""
-    every = slice(None)
-    return [
-        hl.load(z, [group, every, every, slice(start + s, start + s + run), every])
-        for s in shifts
-    ]
-
-
-@per_config(backend="mlir", static_shapes=True)
-def _plane_ends_kernel(
-    z: Tensor,
-    w: Tensor,
-    bias: Tensor,
-    out: Tensor,
-    shifts: hl.constexpr,
-    first: hl.constexpr,
-    last: hl.constexpr,
-    depth: hl.constexpr,
-    groups: hl.constexpr,
-    run: hl.constexpr,
-    start: hl.constexpr,
-) -> Tensor:
-    """The last ``run`` outputs of the planes of :func:`_plane_runs_kernel`, whole
-    register blocks that start with outputs of the last run."""
-    n, _, _, size = out.shape
-    _, _, _, width, _ = z.shape
-    hl.specialize(size)
-    hl.specialize(width)
-    for tn, td in hl.tile([0, first], [n, last], block_size=[1, depth]):
-        tiles = _taps_at(z, tn.begin * groups + td.begin // depth, shifts, start, run)
-        acc = hl.zeros([w.size(2), run], dtype=torch.float32)
-        for t in hl.static_range(len(shifts)):
-            acc = acc + torch.einsum("dmcv,dcnv->mn", w[t, :, :, :, :], tiles[t])
-        out[tn.begin, :, td.begin, start:size] = _rounded(acc, bias[:, :], out.dtype)
-    return out
+def _is_planes(sizes: Sequence[int], weight: Tensor, axes: Sequence[AxisPlan]) -> bool:
+    """Whether :func:`_planes_call` covers a convolution without groups."""
+    if len(axes) != 3 or weight.dtype != torch.bfloat16:
+        return False
+    depth, rows, columns = (len(a.phases[0].taps) for a in axes)
+    oc = weight.shape[1]
+    block = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
+    return (
+        depth > 1
+        and axes[1].size * axes[2].size >= 2 * _BLOCK_N
+        and all(
+            a.stride == 1 and a.low == a.high == a.size - s
+            for a, s in zip(axes, sizes, strict=True)
+        )
+        and axes[0].low == depth - 1
+        # (Helion can't type a cut of one contraction's runs.)
+        and (rows * columns > 1 or oc % block == 0)
+    )
 
 
 def _planes_call(
@@ -544,20 +538,11 @@ def _planes_call(
     The zeros after a row are those before the next one, and the same holds for the
     rows of a plane. So an output plane is one run, at the pitch of the output's
     rows, and a tap along rows and columns is a shift of it."""
+    if not _is_planes(sizes, weight, axes):
+        return None
     depth = len(axes[0].phases[0].taps)
     size = axes[1].size * axes[2].size
     ic, oc = map(int, weight.shape[:2])
-    if (
-        weight.dtype != torch.bfloat16
-        or depth < 2
-        or size < 2 * _BLOCK_N
-        or any(
-            a.stride != 1 or not a.low == a.high == a.size - s
-            for a, s in zip(axes, sizes, strict=True)
-        )
-        or axes[0].low != depth - 1
-    ):
-        return None
     (part,) = phase_parts(axes)
     row = axes[2].size
     order = sorted(
@@ -570,9 +555,6 @@ def _planes_call(
     # Whole AMX tiles of K pairs and rows, with zero weights.
     pad_ic = -ic % _STEP
     block = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
-    if len(shifts) == 1 and oc % block:
-        # Helion can't type a cut of one contraction's runs. The other kernels can.
-        return None
     taps = tap_weights(weight, 1, [part.kernel[i] for i in order])[0]
     taps = F.pad(taps, (0, pad_ic, 0, -oc % block))
     pairs = taps.shape[2] // 2
@@ -613,10 +595,10 @@ def _planes_call(
             tensors = (under, w, bias, out)
             numbers = (shifts, first, last, depth, groups)
             if end:
-                call_bound(_plane_runs_kernel(()), tensors, (*numbers, run, end))
+                call_bound(_plane_runs_kernel(()), tensors, (*numbers, run, 0, end))
             if tail:
-                start = size - tail
-                call_bound(_plane_ends_kernel(()), tensors, (*numbers, tail, start))
+                last_run = (*numbers, tail, size - tail, size)
+                call_bound(_plane_runs_kernel(()), tensors, last_run)
         return out.view(n, oc, *out_sizes)
 
     return call
@@ -628,6 +610,14 @@ class ConvTransposedCache(NamedTuple):
     """The transposed convolution of inputs of the key's shape, weights packed."""
     sources: tuple[object, ...] = ()
     """``_storage_refs`` of the parameters, for the key."""
+
+
+def _is_correlation(weight: Tensor, axes: Sequence[AxisPlan], groups: int) -> bool:
+    """Whether :func:`~.conv.correlation` makes the long rows of one phase."""
+    # (In f32, its long padded rows may abort LLVM: "too many operands to fit into
+    # SDNode".)
+    plain = all(a.stride == 1 for a in axes) and weight.dtype == torch.bfloat16
+    return plain and not row_run(axes[-1].phases[0].count, weight, groups)
 
 
 def _build(
@@ -646,11 +636,8 @@ def _build(
             return planes
     low, high = [a.low for a in axes], [a.high for a in axes]
     out_sizes = [a.size for a in axes]
-    run = row_run(axes[-1].phases[0].count)
-    # (In f32, correlation's long padded rows may abort LLVM: "too many operands to fit
-    # into SDNode".)
-    plain = all(a.stride == 1 for a in axes) and weight.dtype == torch.bfloat16
-    if plain and not run:
+    run = row_run(axes[-1].phases[0].count, weight, groups)
+    if _is_correlation(weight, axes, groups):
         (part,) = phase_parts(axes)
         taps = tap_weights(weight, groups, part.kernel)
         correlate = correlation(taps, part.offsets, part.counts, bias, last_pad=low[-1])
@@ -683,6 +670,42 @@ def _build(
     return call
 
 
+# The kernels a call may need, in units of a small one. Beyond it, the first call
+# would compile for much longer than any later one saves.
+_MAX_KERNELS = 10
+
+
+def _kernel_units(
+    sizes: Sequence[int], weight: Tensor, axes: Sequence[AxisPlan], groups: int
+) -> float:
+    """What a first call has to compile: a kernel for every phase of the rows and
+    columns before the last axis, with an input per tap. (The weights are of what
+    the compiler needs for them.)"""
+    if groups == 1 and _is_planes(sizes, weight, axes):
+        depth, rows, columns = (len(a.phases[0].taps) for a in axes)
+        # Runs and ends, for every plane modulo the depth of the kernel.
+        return 2 * min(depth, axes[0].size) * (0.6 + rows * columns / 40)
+    if _is_correlation(weight, axes, groups):
+        return 1 + math.prod(len(a.phases[0].taps) for a in axes) / 10
+    *rows, last = axes
+    run = row_run(last.phases[0].count, weight, groups)
+    taps = sum(len(phase.taps) for phase in last.phases)
+    each_tap = 1 / 25 if run else 1 / 4
+    # Interleaved phases of some rows only, with channels that aren't whole vectors,
+    # are moved by element.
+    oc = weight.shape[1]
+    moved = 0
+    if last.stride > 2 and oc > 8 and oc % 16 and any(a.stride > 1 for a in rows):
+        moved = oc * (run or 2 * _BLOCK_N) * last.stride
+    units = 0.0
+    for part in phase_parts(rows):
+        if contracted := len(part.kernel) * taps:
+            units += 1 + contracted * each_tap + moved / 1000
+        else:
+            units += 0.5
+    return units
+
+
 def supports_conv_transposed(
     x: Tensor,
     weight: Tensor,
@@ -694,7 +717,7 @@ def supports_conv_transposed(
 ) -> bool:
     """Whether :func:`conv_transpose_nd` can convolve ``x``: ``[N, C, *S]`` with 1 to
     3 spatial dims, f32 or bf16, on the CPU and not empty, and a config torch
-    takes."""
+    takes, of no more kernels than ``_MAX_KERNELS``."""
     spatial = x.dim() - 2
     if (
         spatial not in (1, 2, 3)
@@ -715,7 +738,9 @@ def supports_conv_transposed(
     if any(e >= max(s, d) for e, s, d in zip(extra, stride, dilation, strict=True)):
         return False
     axes = plan_axes(x.shape[2:], weight.shape[2:], stride, padding, extra, dilation)
-    return min(a.size for a in axes) > 0
+    if min(a.size for a in axes) < 1:
+        return False
+    return _kernel_units(x.shape[2:], weight, axes, groups) <= _MAX_KERNELS
 
 
 def conv_transpose_nd(
@@ -778,4 +803,10 @@ def conv_transposed(
         known or supports_conv_transposed(x, weight, *options)
     ):
         return layer(x), cache
-    return conv_transpose_nd(x, weight, layer.bias, *options, cache=cache)
+    out, cache = conv_transpose_nd(x, weight, layer.bias, *options, cache=cache)
+    if x.dim() > 3 and not x.is_contiguous():
+        # As torch: a channels-last input gives a channels-last output.
+        last = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
+        if x.is_contiguous(memory_format=last):
+            out = out.contiguous(memory_format=last)
+    return out, cache
