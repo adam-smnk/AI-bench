@@ -1,0 +1,63 @@
+# Rows of the logits to sample from, and the last sampled token as the input of
+# every request past its prompt. One row of logits per request, no draft tokens.
+inputs:
+  input_ids:
+    shape: ["ROWS * MAX_QUERY"]
+    dtype: int32
+    range: [0, VOCAB]
+    inplace: true
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  last_sampled:
+    shape: [SLOTS, 1]
+    dtype: int64
+    range: [0, VOCAB]
+  query_start_loc: # first token of every request in the step
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_QUERY + 1]
+    inits: [offsets]
+  seq_lens:
+    shape: [ROWS]
+    dtype: int32
+    range: [1, 4096]
+  prefill_len:
+    shape: [SLOTS]
+    dtype: int32
+    range: [1, 2048]
+
+ci:
+  - params: [input_ids, idx_mapping, last_sampled, query_start_loc, seq_lens, prefill_len]
+    dims:
+      - ROWS: 5
+        SLOTS: 32
+        MAX_QUERY: 4
+        VOCAB: 1000
+      - ROWS: 1
+        SLOTS: 32
+        MAX_QUERY: 4
+        VOCAB: 1000
+      - ROWS: 17
+        SLOTS: 32
+        MAX_QUERY: 4
+        VOCAB: 1000
+
+bench-cpu:
+  - params: [input_ids, idx_mapping, last_sampled, query_start_loc, seq_lens, prefill_len]
+    dims:
+      - ROWS: 12
+        SLOTS: 256
+        MAX_QUERY: 1
+        VOCAB: 128256
+      - ROWS: 64
+        SLOTS: 256
+        MAX_QUERY: 1
+        VOCAB: 128256
+      - ROWS: 200
+        SLOTS: 256
+        MAX_QUERY: 1
+        VOCAB: 128256
+    mem_bytes: "ROWS * 44"

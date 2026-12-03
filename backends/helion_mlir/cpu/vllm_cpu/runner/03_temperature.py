@@ -1,16 +1,17 @@
 """Logits divided by the temperature of their request, in place."""
 
-import helion
+import math
+
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
 import torch
 from torch import Tensor
 import torch.nn as nn
 
+from helion_mlir_cpu_utils import per_config
 
-# Chunks of a row go to different threads: a step may have fewer rows than
-# there are threads. 8192 logits are enough work for one.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 8192]))
+
+@per_config(backend="mlir")
 def apply_temperature(
     logits: Tensor, idx_mapping: Tensor, temperature: Tensor
 ) -> Tensor:
@@ -24,4 +25,8 @@ def apply_temperature(
 
 class Model(nn.Module):
     def forward(self, logits, idx_mapping, temperature):
-        return apply_temperature(logits, idx_mapping, temperature)
+        # Equal chunks of a row go to different threads: a step may have fewer rows
+        # than there are threads.
+        vocab = logits.shape[1]
+        chunk = vocab // math.gcd(vocab, 16)
+        return apply_temperature((1, chunk))(logits, idx_mapping, temperature)

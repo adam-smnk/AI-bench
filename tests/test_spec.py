@@ -502,9 +502,9 @@ class TestStructuredInputs:
 
     def test_shape_and_range_formulas(self):
         """Test dims in shapes and ranges may be formulas."""
-        entry = {"shape": ["N + 1", "2*M"], "dtype": "int32", "range": [0, "N + 1"]}
+        entry = {"shape": ["N + 1", "2*M", 1], "dtype": "int32", "range": [0, "N + 1"]}
         x = self._inputs(entry, {"N": 4, "M": 100})
-        assert x.shape == (5, 200)
+        assert x.shape == (5, 200, 1)
         assert x.min() == 0 and x.max() == 4
 
     def test_distinct(self):

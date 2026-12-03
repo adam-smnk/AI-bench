@@ -91,8 +91,10 @@ _DEFAULT_RTOL = 1e-2
 _DEFAULT_ATOL = 1e-5
 
 
-def _eval_dim(dim: str, dims: Dict[str, int]) -> int | float:
-    """Value of a dim's name or of a formula over dims."""
+def _eval_dim(dim: str | int | float, dims: Dict[str, int]) -> int | float:
+    """Value of a number, a dim's name or a formula over dims."""
+    if isinstance(dim, (int, float)):
+        return dim
     return dims[dim] if dim in dims else utils.eval_eq(dim, dims)
 
 
@@ -183,12 +185,7 @@ def input_range(variant: dict, input_entry: dict) -> list[float, float]:
     assert len(entry_range) == 2, "Expected range with two values [low, high]"
     dims = variant[VKey.DIMS]
 
-    def get_range_value(val: str | float) -> float:
-        if isinstance(val, (int, float)):
-            return val
-        return _eval_dim(val, dims)
-
-    return [get_range_value(val) for val in entry_range]
+    return [_eval_dim(val, dims) for val in entry_range]
 
 
 def apply_input_inits(tensor: torch.Tensor, inits: list[str]) -> torch.Tensor:
