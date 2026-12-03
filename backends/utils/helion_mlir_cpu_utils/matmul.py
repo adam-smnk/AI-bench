@@ -1687,7 +1687,7 @@ def prepacked_b_call(
     contiguous; others, and cases with partial row tiles, take
     :func:`matmul_prepacked_b`. ``bias``, ``scale`` and ``shift`` are
     constants of the prepared call: the caller rebuilds it when they change
-    (:func:`~.linear.linear_affine` keys them by data pointer and
+    (:func:`~.linear.linear_affine` keys them by storage and
     ``_version``, so ``load_state_dict`` and in-place ops are seen; an
     in-place change through ``.data``, which leaves ``_version`` unchanged,
     is not seen in every layout). Valid while ``OMP_NUM_THREADS`` stays the
