@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from .conv import ConvCache
+from .conv import conv_nd
+from .conv import correlation
+from .conv import pack_taps
+from .conv import stack_taps
+from .conv import tap_product
+from .conv import taps_layout
 from .depthwise import depthwise_nd
 from .depthwise import supports_depthwise
 from .elementwise import leaky_relu
@@ -43,11 +50,14 @@ from .window import pad_nd
 __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
     "AffineLinearCache",
+    "ConvCache",
     "LinearCache",
     "avg_pool_nd",
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
+    "conv_nd",
+    "correlation",
     "depthwise_nd",
     "group_norm",
     "identity_epilogue",
@@ -66,6 +76,7 @@ __all__ = [
     "pack_b_blocked_vnni",
     "pack_b_blocked_vnni_t",
     "pack_b_vnni_t",
+    "pack_taps",
     "pad_nd",
     "per_config",
     "relu",
@@ -73,9 +84,12 @@ __all__ = [
     "row_sum",
     "scalar_mul",
     "softmax",
+    "stack_taps",
     "supports",
     "supports_depthwise",
     "supports_matvec",
     "supports_pooling",
     "tall_output_tiles",
+    "tap_product",
+    "taps_layout",
 ]
