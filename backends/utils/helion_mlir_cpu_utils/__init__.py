@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .conv import ConvCache
+from .conv import conv_layer
 from .conv import conv_nd
 from .conv import correlation
 from .conv import pack_taps
@@ -53,6 +54,7 @@ __all__ = [
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
+    "conv_layer",
     "conv_nd",
     "conv_transpose_nd",
     "conv_transposed",

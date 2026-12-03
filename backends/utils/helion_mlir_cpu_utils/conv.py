@@ -50,6 +50,7 @@ import helion_mlir_backend  # noqa: F401
 from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
+from torch import nn
 import torch.nn.functional as F
 
 from .linear import _parameter_key
@@ -407,8 +408,9 @@ def _row_values(
     if bf16:
         # A block is a shift if that is whole AMX steps: nothing to merge or pad.
         block_k = even if even % _STEP == 0 else _STEP
-        # At least two steps: with a single one, the rows' epilogue keeps a part of the
-        # accumulator off AMX.
+        # TODO: one step once the compiler keeps its accumulator on AMX. Two for now:
+        # fused with the epilogue, the zeros of a single step are read outside its
+        # loop, and a part of the contraction isn't rewritten.
         blocks = max(-(-k // block_k), 2 if block_k == _STEP else 1)
         k_pad = blocks * block_k - k
         flat = F.pad(flat.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
@@ -587,10 +589,14 @@ def conv_nd(
     groups: int = 1,
     cache: ConvCache | None = None,
 ) -> tuple[Tensor, ConvCache | None]:
-    """``F.conv1d/2d/3d`` of a bf16 or f32 ``x`` ``[N, C, *S]``, and the cache to
-    pass to the next call: the weights are packed once and reused until the
+    """``F.conv1d/2d/3d`` of a bf16, f32 or (computed in f32) f16 ``x`` ``[N, C, *S]``,
+    and the cache to pass to the next call: the weights are packed once and reused until the
     parameters, the input's shape or the config change, as :func:`~.linear.linear`
     does; ``HELION_MLIR_CACHE_PREPACKED_WEIGHTS=0`` packs them on every call."""
+    if x.dtype == torch.float16:
+        config = (stride, padding, dilation, groups)
+        out, cache = conv_nd(x.float(), weight, bias, *config, cache)
+        return out.to(x.dtype), cache
     spatial = weight.dim() - 2
     key = (
         _parameter_key(weight),
@@ -607,7 +613,7 @@ def conv_nd(
     if cache is None or cache.key != key:
         if x.dtype not in _DTYPES or spatial not in (1, 2, 3):
             raise ValueError(
-                f"conv_nd() expects float32 or bfloat16 and 1 to 3 spatial dims, "
+                f"conv_nd() expects a floating-point type of 16 or 32 bits and 1 to 3 spatial dims, "
                 f"got {x.dtype} and a weight {tuple(weight.shape)}"
             )
         call = _convolution(
@@ -622,3 +628,38 @@ def conv_nd(
         cache = ConvCache(key, call)
     out = cache.call(x)
     return out, cache if cache_prepacked_weights() else None
+
+
+def conv_layer(
+    x: Tensor, layer: nn.Conv1d | nn.Conv2d | nn.Conv3d, cache: ConvCache | None = None
+) -> tuple[Tensor, ConvCache | None]:
+    """``layer(x)`` by :func:`conv_nd`, and the cache to pass to the next call. Calls
+    the layer itself for what it doesn't cover: other dtypes and devices, inputs
+    without a batch dim or elements, padding other than a number of zeros."""
+    if (
+        x.dtype not in (*_DTYPES, torch.float16)
+        or x.dtype != layer.weight.dtype
+        or x.device.type != "cpu"
+        or x.dim() != layer.weight.dim()
+        or x.shape[1] != layer.in_channels
+        or x.numel() == 0
+        or isinstance(layer.padding, str)
+        or layer.padding_mode != "zeros"
+    ):
+        return layer(x), cache
+    config = (layer.stride, layer.padding, layer.dilation, layer.groups)
+    reach = [
+        d * (k - 1) for d, k in zip(layer.dilation, layer.kernel_size, strict=True)
+    ]
+    if any(
+        n + 2 * p <= r
+        for n, p, r in zip(x.shape[2:], layer.padding, reach, strict=True)
+    ):
+        return layer(x), cache  # raises
+    out, cache = conv_nd(x, layer.weight, layer.bias, *config, cache)
+    if x.dim() > 3 and not x.is_contiguous():
+        # As torch: a channels-last input gives a channels-last output.
+        last = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
+        if x.is_contiguous(memory_format=last):
+            out = out.contiguous(memory_format=last)
+    return out, cache
