@@ -186,14 +186,36 @@ def _vnni_phases(flat: Tensor, pairs: int, cols: int, phases: int) -> Tensor:
     return flat.reshape(phases, pairs, 2, cols).permute(0, 1, 3, 2)
 
 
+def _shifted_product(
+    packed: Tensor, w: Tensor, span: tuple, product: tuple[int, ...]
+) -> Tensor:
+    """The accumulator of one ``span`` of a row (its outputs and, per shift, the crop
+    of the packed rows): the shifted ``packed`` input rows stacked to all of K, times
+    the weights."""
+    n, shifts = span
+    k, k_pad, blocks, block_k = product
+    b = torch.stack([F.pad(packed, shift) for shift in shifts])
+    acc = hl.zeros([w.size(1), n], dtype=torch.float32)
+    if packed.dtype == torch.bfloat16:
+        if k_pad or blocks != len(shifts):
+            # Reshapes that only merge or only split dims read the stack in place.
+            b = b.reshape(k // 2, n, 2)
+            if k_pad:
+                b = F.pad(b, (0, 0, 0, 0, 0, k_pad // 2))
+        b = b.reshape(blocks, block_k // 2, n, 2)
+        acc = acc + torch.einsum("tmcv,tcnv->mn", w, b)
+    else:
+        b = b.reshape(blocks, block_k, n)
+        acc = acc + torch.einsum("tmc,tcn->mn", w, b)
+    return acc
+
+
 @helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _correlate_rows(
     x: Tensor,
     w: Tensor,
     bias: Tensor | None,
     rows: hl.constexpr,
-    shifts: hl.constexpr,
-    n_shifts: hl.constexpr,
     stride_d: hl.constexpr,
     stride_h: hl.constexpr,
     phases: hl.constexpr,
@@ -205,22 +227,25 @@ def _correlate_rows(
     odd_pad: hl.constexpr,
     pairs: hl.constexpr,
     rows_dim: hl.constexpr,
-    k: hl.constexpr,
-    k_pad: hl.constexpr,
-    blocks: hl.constexpr,
-    block_k: hl.constexpr,
-    n_out: hl.constexpr,
-    crop: hl.constexpr,
+    product: hl.constexpr,
+    main: hl.constexpr,
+    main_end: hl.constexpr,
+    main_crop: hl.constexpr,
+    last: hl.constexpr,
+    last_start: hl.constexpr,
+    last_crop: hl.constexpr,
+    ow: hl.constexpr,
     out: Tensor,
 ) -> Tensor:
     """:func:`correlation` with a whole output row per tile, for taps that are all
-    pairs of one of ``rows`` (offsets into planes and rows) and one of ``shifts``
-    (along the last dim, as ``F.pad`` crops of a packed row).
+    pairs of one of ``rows`` (offsets into planes and rows) and a shift along the
+    last dim.
 
     ``x`` ``[N, G, ICg, D, H, W]``, ``out`` ``[N, G, OCg, OD, OH, OW]``, ``bias``
-    ``[G, OCg]``. K runs over the shifts, the rows and the channels."""
+    ``[G, OCg]``. K runs over the shifts, the rows and the channels. The first
+    ``main_end`` outputs are the span ``main``, those from ``last_start`` on, if any,
+    ``last``: a whole register block too, so it starts with outputs of ``main``."""
     n, g, _, od, oh, _ = out.shape
-    bf16 = x.dtype == torch.bfloat16
     for tn, tg, td, th in hl.tile([n, g, od, oh], block_size=[1, 1, 1, 1]):
         d, h = td.begin * stride_d, th.begin * stride_h
         if by_row:
@@ -233,7 +258,7 @@ def _correlate_rows(
                     )
                     for r in rows
                 ]
-            )
+            ).reshape(pairs, cols, 2)
         else:
             # Columns of a stride apart are adjacent: ``phases`` rows of each input
             # row, one per first column.
@@ -249,30 +274,29 @@ def _correlate_rows(
                 ],
                 dim=rows_dim,
             )
-            if bf16:
+            if x.dtype == torch.bfloat16:
                 # Pairs over the rows and channels.
                 flat = F.pad(split.reshape(flat_shape), odd_pad)
                 packed = _vnni_phases(flat, pairs, cols, phases)
             else:
                 packed = split.reshape(flat_shape)
-        b = torch.stack([F.pad(packed, shifts[q]) for q in hl.static_range(n_shifts)])
-        acc = hl.zeros([w.size(2), n_out], dtype=torch.float32)
-        # Reshapes that only merge or only split dims read the stack in place.
-        if bf16:
-            flat_b = b.reshape(k // 2, n_out, 2)
-            if k_pad > 0:
-                padded = F.pad(flat_b, (0, 0, 0, 0, 0, k_pad // 2))
-                b4 = padded.reshape(blocks, block_k // 2, n_out, 2)
-            else:
-                b4 = flat_b.reshape(blocks, block_k // 2, n_out, 2)
-            acc = acc + torch.einsum("tmcv,tcnv->mn", w[tg.begin, :, :, :, :], b4)
+        if x.dtype == torch.bfloat16:
+            wg = w[tg.begin, :, :, :, :]
         else:
-            b3 = b.reshape(k, n_out).reshape(blocks, block_k, n_out)
-            acc = acc + torch.einsum("tmc,tcn->mn", w[tg.begin, :, :, :], b3)
+            wg = w[tg.begin, :, :, :]
+        y = _shifted_product(packed, wg, main, product)
         if bias is not None:
-            acc = acc + bias[tg.begin, :, None]
-        y = F.pad(acc, crop)
-        out[tn.begin, tg.begin, :, td.begin, th.begin, :] = y.to(x.dtype)
+            y = y + bias[tg.begin, :, None]
+        y = F.pad(y, main_crop)
+        out[tn.begin, tg.begin, :, td.begin, th.begin, 0:main_end] = y.to(x.dtype)
+        if last_start < ow:
+            z = _shifted_product(packed, wg, last, product)
+            if bias is not None:
+                z = z + bias[tg.begin, :, None]
+            z = F.pad(z, last_crop)
+            out[tn.begin, tg.begin, :, td.begin, th.begin, last_start:ow] = z.to(
+                x.dtype
+            )
     return out
 
 
@@ -339,17 +363,24 @@ def _split_taps(
 
 
 def _row_values(
-    taps: _Taps, ow: int, width: int, stride: tuple[int, int, int], last_pad: int
+    taps: _Taps,
+    ow: int,
+    width: int,
+    stride: tuple[int, int, int],
+    last_pad: int,
+    m_pad: int,
 ) -> tuple[dict[str, object], Tensor]:
     """The constexpr arguments of :func:`_correlate_rows` for inputs ``width`` long
     and ``ow`` outputs of a row, and its packed weights."""
     rows, shifts, weight = taps
     g, q, oc, r, ic = weight.shape
     bf16 = weight.dtype == torch.bfloat16
-    n_out = -(-ow // _BLOCK_N) * _BLOCK_N
     phases = stride[2]
-    # Whole vectors per packed row.
-    cols = max(s // phases for s in shifts) + n_out
+    # Whole register blocks; the last one overlaps, so that nothing is padded or
+    # cropped (but for rows shorter than a block).
+    main_n = max(ow // _BLOCK_N * _BLOCK_N, _BLOCK_N)
+    last_start = ow if ow <= main_n else ow - _BLOCK_N
+    cols = max(s // phases for s in shifts) + max(ow, main_n)
     cols = max(cols, -(-(width + last_pad) // phases))
     by_row = bf16 and ic % 2 == 0 and phases == 1
     if not by_row or (width + last_pad) % _BLOCK_N:
@@ -359,27 +390,33 @@ def _row_values(
     # The channels of all rows, in whole pairs.
     even = r * ic + (r * ic) % 2 if bf16 else r * ic
 
-    def crop(shift: int) -> tuple[int, ...]:
+    def crop(start: int, n: int, shift: int) -> tuple[int, ...]:
         first, phase = divmod(shift, phases)
-        sides = (-first, first + n_out - cols)
+        first += start
+        sides = (-first, first + n - cols)
         sides = (0, 0, *sides) if bf16 else sides
         return sides if phases == 1 else (*sides, 0, 0, -phase, phase + 1 - phases)
 
     k = q * even
     flat = F.pad(weight.reshape(g, q, oc, r * ic), (0, even - r * ic))
     if bf16:
-        block_k = ic if ic % _STEP == 0 else _STEP
-        blocks = -(-k // block_k)
+        # A block is a shift if that is whole AMX steps: nothing to merge or pad.
+        block_k = even if even % _STEP == 0 else _STEP
+        # At least two steps: with a single one, the rows' epilogue keeps a part of the
+        # accumulator off AMX.
+        blocks = max(-(-k // block_k), 2 if block_k == _STEP else 1)
         k_pad = blocks * block_k - k
         flat = F.pad(flat.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
         w = flat.reshape(g, oc, blocks, block_k // 2, 2).transpose(1, 2).contiguous()
     else:
         blocks, block_k, k_pad, w = q, even, 0, flat.contiguous()
     flat_shape = (r * ic, cols) if phases == 1 else (phases, r * ic, cols)
+
+    def span(start: int, n: int) -> tuple[int, tuple[tuple[int, ...], ...]]:
+        return n, tuple(crop(start, n, shift) for shift in shifts)
+
     values = {
         "rows": rows,
-        "shifts": tuple(map(crop, shifts)),
-        "n_shifts": q,
         "stride_d": stride[0],
         "stride_h": stride[1],
         "phases": phases,
@@ -391,11 +428,14 @@ def _row_values(
         "odd_pad": (0, 0, 0, even - r * ic),
         "pairs": even // 2,
         "rows_dim": 0 if phases == 1 else 1,
-        "k": k,
-        "k_pad": k_pad,
-        "blocks": blocks,
-        "block_k": block_k,
-        "n_out": n_out,
+        "product": (k, k_pad, blocks, block_k),
+        "main": span(0, main_n),
+        "main_end": min(main_n, ow),
+        "main_crop": (0, min(0, ow - main_n), 0, -m_pad),
+        "last": span(last_start, _BLOCK_N) if last_start < ow else (),
+        "last_start": last_start,
+        "last_crop": (0, 0, 0, -m_pad),
+        "ow": ow,
     }
     return values, w
 
@@ -440,9 +480,8 @@ def correlation(
         return _correlate_runs, pack_taps(weight), values
 
     def rows_plan(width: int) -> tuple[object, tuple[object, ...]]:
-        values, w = _row_values(split, out3[2], width, stride, last_pad)
-        crop = (0, out3[2] - values["n_out"], 0, -m_pad)
-        return _correlate_rows, w, (*values.values(), crop)
+        values, w = _row_values(split, out3[2], width, stride, last_pad, m_pad)
+        return _correlate_rows, w, tuple(values.values())
 
     plans: dict[int, tuple[object, Tensor, tuple[object, ...]]] = {}
 
