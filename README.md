@@ -180,6 +180,8 @@ with the residual add), gated activations, and a gated MLP. Specs are in
 `problems/specs/vllm_cpu/{motif,fused}/`, and their PyTorch references, written
 from the definitions or adapted from vLLM's PyTorch-native functions
 (Apache-2.0, see `references/vllm_cpu/NOTICE`), in `references/vllm_cpu/`.
+The problems in `runner/` are the sampling and batch preparation kernels around
+the model; their Triton versions are copies of vLLM's.
 Other backends keep their models in `backends/<backend>/<device>/vllm_cpu/`.
 Select the suite with `--suite`; KernelBench is the default.
 

@@ -1,4 +1,4 @@
-PyTorch references of the vllm_cpu suite
+PyTorch references and Triton kernels of the vllm_cpu suite
 
 The references in this directory are plain PyTorch modules written from
 the definitions of the motifs. Some adapt the PyTorch-native functions of
@@ -28,5 +28,22 @@ The adaptation wraps each function in an nn.Module that owns its
 weight, and does not change its arithmetic. Modifications to the
 functions are limited to that.
 
-The other references (01_linear, 11_lm_head) use torch.nn.Linear and
-contain no third-party code.
+The other references (01_linear, 11_lm_head, and all of runner/) contain
+no third-party code.
+
+The Triton kernels in backends/triton/cpu/vllm_cpu/runner/ are copies of
+vLLM's kernels with their launchers and helpers, from commit 302831b and
+under the same license and copyright. Each file names its sources and
+its changes:
+
+  Used in                         Source in vLLM (vllm/v1/worker/gpu/)
+  ------------------------------  ------------------------------------
+  01_greedy_sample.py             sample/gumbel.py
+                                  spec_decode/draft_logits.py
+  02_sampled_and_rejected.py      input_batch.py
+  03_temperature.py               sample/gumbel.py
+  04_min_p.py                     sample/min_p.py
+  05_token_logprobs.py            sample/logprob.py
+  06_token_ranks.py               sample/logprob.py
+  07_logprob_token_ids.py         sample/logprob.py
+  08_gather_block_table.py        block_table.py, buffer_utils.py

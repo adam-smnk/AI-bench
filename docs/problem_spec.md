@@ -75,9 +75,12 @@ inputs:
 
 | Field | Required | Type | Description |
 |---|---|---|---|
-| `shape` | yes | list of dim names | Names of dims (declared in a variant's `dims`) composing the tensor's shape. |
+| `shape` | yes | list of dim names | Names of dims (declared in a variant's `dims`) composing the tensor's shape. An entry may also be a [formula](#formula-fields-flop-mem_bytes) over dims, e.g. `N + 1`. |
 | `dtype` | yes | string | A torch dtype name (`float32`, `float16`, `bfloat16`, `int64`, `bool`, ...), or `inherit` to reuse the variant's own `dtype`. |
-| `range` | no | `[low, high]` | Value range for integer/bool inputs. Each bound is a number or a dim name. |
+| `range` | no | `[low, high]` | Value range for integer/bool inputs, without `high`. Each bound is a number, a dim name, or a formula over dims. |
+| `distinct` | no | bool | Integer values without duplicates, e.g. for an index mapping. |
+| `choices` | no | list of values | Draw every element from this list, whatever the dtype, instead of at random from its usual range. |
+| `inplace` | no | bool | The kernel overwrites this input. Every timed call starts from its original values; restoring them isn't timed. |
 | `inits` | no | list of strings | Initialization transforms applied in order (see [Input init transforms](#input-init-transforms)). |
 
 ### Input init transforms
@@ -96,6 +99,7 @@ Values for `inputs.<name>.inits`:
 | `transpose` | Transpose a 2D tensor. |
 | `uniform` | Fill with `Uniform(-1, 1)`. |
 | `rademacher` | Fill with random ±1 values. |
+| `offsets` | Turn the counts of a 1-D tensor into offsets: 0, then the running sum. |
 
 ## Inits
 
@@ -223,7 +227,8 @@ The reference is a `Model(torch.nn.Module)` whose constructor takes the
 spec's `inits`; its own `get_inputs` and `get_init_inputs` are not used.
 
 The `vllm_cpu` suite has the groups `motif` (one problem per operation of a
-decoder layer, numbered as in the motif list) and `fused` (chains of them).
+decoder layer, numbered as in the motif list), `fused` (chains of them), and
+`runner` (the work around the model: sampling and batch preparation).
 Its references are plain PyTorch, written from the definitions or adapted from
 vLLM's PyTorch-native functions; `references/vllm_cpu/NOTICE` names the sources
 and the license. Its variants:
@@ -235,5 +240,11 @@ and the license. Its variants:
   select a variant of the operation, such as `EPS` and `GEMMA` of the RMSNorm
   problems, are passed to the constructor through `inits` like sizes.
 
-A reference may return several tensors; `ai-bench-compare` checks every one of
+The `runner` problems have the inputs and outputs of the functions that vLLM
+calls, which run Triton kernels on x86 CPUs. Their variants use the dtypes vLLM
+passes: bfloat16 logits from the LM head, float32 after logits processors, and
+integers. The Triton backend holds copies of vLLM's kernels.
+
+Integer and boolean outputs have to be equal; tolerances apply to floating-point
+ones. A reference may return several tensors; `ai-bench-compare` checks every one of
 them, and a different number or structure of outputs fails the check.
