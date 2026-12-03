@@ -6,17 +6,23 @@ taps at explicit offsets into an input that is already padded:
 
     out[n, g, :, o] = bias[g] + sum over taps t of w[g, t] @ x[n, g, :, o * stride + offset_t]
 
-Per output tile (all of a group's output channels by a run of positions along the
-last spatial dim) the weights are GEMM's A and the input is its B. The input tile
-of every tap is packed into AMX's VNNI layout and stacked in a private buffer, so
-that all taps are one contraction, whose accumulator stays in AMX tiles over all
-of K. Rows of the result are output channels and its columns contiguous positions:
-the tile is stored as it is.
+Per output tile (all of a group's output channels by positions along the last
+spatial dim) the weights are GEMM's A and the input is its B. The inputs of all taps
+are packed into AMX's VNNI layout and stacked in a private buffer, so that they are
+one contraction, whose accumulator stays in AMX tiles over all of K. Rows of the
+result are output channels and its columns contiguous positions: the tile is stored
+as it is.
+
+Two kernels do this. :func:`_correlate_rows` computes a whole output row per tile:
+it packs each input row under the window once, and the taps along the last dim are
+shifted copies of it. Output rows too long for a tile run :func:`_correlate_runs`,
+which splits them into runs and packs the input tile of every tap.
 
 Interface of :func:`correlation` and its parts, in index order:
 
 - input: a contiguous ``[N, G * ICg, D, H, W]`` (or fewer spatial dims), padded: no
-  tap reads past its end;
+  tap reads past its end, except along the last dim, where missing elements are
+  zeros;
 - ``taps``: one offset per spatial dim and tap, all static and at least 0, with
   the dilation multiplied in, in any order and spacing;
 - tap weights: ``[G, T, OCg, ICg]``, in the order of the taps; :func:`pack_taps`
@@ -26,7 +32,7 @@ Interface of :func:`correlation` and its parts, in index order:
 Other kernels that read their taps this way use the same device code for a tile's
 accumulator ``[OCg, run]``: :func:`stack_taps`, then ``F.pad`` by the layout's
 zeros as a statement of the kernel's own (inside a helper, it fixes the run's
-symbolic size), then :func:`tap_product` (see :func:`_correlate`).
+symbolic size), then :func:`tap_product` (see :func:`_correlate_runs`).
 """
 
 from __future__ import annotations
@@ -62,6 +68,10 @@ _STEP = 32
 _BLOCK_M = 32
 # Columns of an AMX register block (two tiles): a run is whole blocks.
 _BLOCK_N = 32
+# A whole output row is one tile while its f32 accumulator and its packed taps are
+# within this many bytes each, half of a core's L2 cache: 1 MiB is also the limit of
+# the compiler's stack buffers.
+_MAX_ROW_BYTES = 1 << 20
 
 
 def _vnni(tile: Tensor, pairs: int) -> Tensor:
@@ -109,7 +119,7 @@ def tap_product(w: Tensor, b: Tensor, layout: tuple[int, ...]) -> Tensor:
 
 
 @helion.kernel(backend="mlir", config=helion.Config(block_sizes=[]))
-def _correlate(
+def _correlate_runs(
     x: Tensor,
     w: Tensor,
     bias: Tensor | None,
@@ -156,6 +166,100 @@ def _correlate(
     return out
 
 
+def _vnni_phases(tile: Tensor, pairs: int, cols: int, phases: int) -> Tensor:
+    """``[2 * pairs, cols * phases]`` in AMX's VNNI layout, ``[pairs, cols, 2]``, or
+    with several ``phases`` ``[phases, pairs, cols, 2]``: every ``phases``-th
+    column, from each of the first ones on."""
+    if phases == 1:
+        return tile.reshape(pairs, 2, cols).permute(0, 2, 1)
+    return tile.reshape(pairs, 2, cols, phases).permute(3, 0, 2, 1)
+
+
+@helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
+def _correlate_rows(
+    x: Tensor,
+    w: Tensor,
+    bias: Tensor | None,
+    rows: hl.constexpr,
+    n_rows: hl.constexpr,
+    shifts: hl.constexpr,
+    n_shifts: hl.constexpr,
+    stride_d: hl.constexpr,
+    stride_h: hl.constexpr,
+    phases: hl.constexpr,
+    row_pad: hl.constexpr,
+    flat_pad: hl.constexpr,
+    cols: hl.constexpr,
+    by_row: hl.constexpr,
+    channels: hl.constexpr,
+    even: hl.constexpr,
+    k: hl.constexpr,
+    k_pad: hl.constexpr,
+    blocks: hl.constexpr,
+    block_k: hl.constexpr,
+    n_out: hl.constexpr,
+    crop: hl.constexpr,
+    out: Tensor,
+) -> Tensor:
+    """:func:`correlation` with a whole output row per tile, for taps that are all
+    pairs of one of ``rows`` (offsets into planes and rows) and one of ``shifts``
+    (along the last dim, as ``F.pad`` crops of a packed row).
+
+    ``x`` ``[N, G, ICg, D, H, W]``, ``out`` ``[N, G, OCg, OD, OH, OW]``, ``bias``
+    ``[G, OCg]``. K runs over the shifts, the rows and the channels."""
+    n, g, _, od, oh, _ = out.shape
+    bf16 = x.dtype == torch.bfloat16
+    for tn, tg, td, th in hl.tile([n, g, od, oh], block_size=[1, 1, 1, 1]):
+        d, h = td.begin * stride_d, th.begin * stride_h
+        if by_row:
+            # Pairs of channels: each row is packed straight from the input.
+            packed = torch.stack(
+                [
+                    _vnni_phases(
+                        F.pad(x[tn.begin, tg.begin, :, d + r[0], h + r[1], :], row_pad),
+                        channels // 2,
+                        cols,
+                        phases,
+                    )
+                    for r in rows
+                ]
+            )
+        else:
+            # An odd number of channels: pairs over the rows and channels.
+            stacked = torch.stack(
+                [x[tn.begin, tg.begin, :, d + r[0], h + r[1], :] for r in rows]
+            )
+            flat = F.pad(
+                stacked.reshape(n_rows * channels, stacked.size(2)),
+                flat_pad,
+            )
+            if bf16:
+                packed = _vnni_phases(flat, even // 2, cols, phases)
+            elif phases > 1:
+                packed = flat.reshape(even, cols, phases).permute(2, 0, 1)
+            else:
+                packed = flat
+        # Views of one dim at a time: the stack is read in place.
+        b = torch.stack([F.pad(packed, shifts[q]) for q in hl.static_range(n_shifts)])
+        acc = hl.zeros([w.size(2), n_out], dtype=torch.float32)
+        if bf16:
+            pairs = b.reshape(k // 2, n_out, 2)
+            if k_pad > 0:
+                padded = F.pad(pairs, (0, 0, 0, 0, 0, k_pad // 2))
+                b4 = padded.reshape(blocks, block_k // 2, n_out, 2)
+            else:
+                b4 = pairs.reshape(blocks, block_k // 2, n_out, 2)
+            acc = acc + torch.einsum("tmcv,tcnv->mn", w[tg.begin, :, :, :, :], b4)
+        else:
+            b3 = b.reshape(blocks, block_k, n_out)
+            acc = acc + torch.einsum("tmc,tcn->mn", w[tg.begin, :, :, :], b3)
+        if bias is not None:
+            acc = acc + bias[tg.begin, :, None]
+        y = F.pad(acc, crop)
+        out[tn.begin, tg.begin, :, td.begin, th.begin, :] = y.to(x.dtype)
+    return out
+
+
 def taps_layout(weight: Tensor) -> tuple[int | None, ...]:
     """How :func:`pack_taps` lays out tap weights ``[G, T, OCg, ICg]``: blocks of K,
     AMX K pairs of a block, elements of K, and the zeros padding it, ``None`` if a
@@ -188,8 +292,92 @@ def pack_taps(weight: Tensor) -> Tensor:
 
 
 def run_tile(ow: int) -> int:
-    """Positions of a run: whole register blocks, at most 128."""
-    return min(128, max(ow // _BLOCK_N * _BLOCK_N, _BLOCK_N))
+    """Positions of a run: whole register blocks, at most 128; the largest whose
+    runs cover ``ow`` positions with the fewest past the end."""
+    sizes = [size for size in (128, 96, 64, 32) if size <= ow]
+    return min(sizes or [_BLOCK_N], key=lambda size: -(-ow // size) * size)
+
+
+class _Taps(NamedTuple):
+    """Taps as all pairs of ``rows`` and ``shifts``, their weights ``[G, shifts,
+    OCg, rows, ICg]``."""
+
+    rows: tuple[tuple[int, int], ...]
+    shifts: tuple[int, ...]
+    weight: Tensor
+
+
+def _split_taps(
+    weight: Tensor, offsets: tuple[tuple[int, int, int], ...]
+) -> _Taps | None:
+    """``offsets`` as rows and shifts, if they are all pairs of them."""
+    rows = tuple(sorted({(d, h) for d, h, _ in offsets}))
+    shifts = tuple(sorted({w for _, _, w in offsets}))
+    index = {tap: i for i, tap in enumerate(offsets)}
+    if len(index) != len(offsets) or len(offsets) != len(rows) * len(shifts):
+        return None
+    order = [index[(*row, shift)] for shift in shifts for row in rows]
+    g, t, oc, ic = weight.shape
+    split = weight[:, order].reshape(g, len(shifts), len(rows), oc, ic)
+    return _Taps(rows, shifts, split.transpose(2, 3))
+
+
+def _row_values(
+    taps: _Taps, ow: int, width: int, stride: tuple[int, int, int], last_pad: int
+) -> tuple[dict[str, object], Tensor]:
+    """The constexpr arguments of :func:`_correlate_rows` for inputs ``width`` long
+    and ``ow`` outputs of a row, and its packed weights."""
+    rows, shifts, weight = taps
+    g, q, oc, r, ic = weight.shape
+    bf16 = weight.dtype == torch.bfloat16
+    n_out = -(-ow // _BLOCK_N) * _BLOCK_N
+    phases = stride[2]
+    # Whole vectors per packed row.
+    cols = max(s // phases for s in shifts) + n_out
+    cols = max(cols, -(-(width + last_pad) // phases))
+    by_row = bf16 and ic % 2 == 0
+    if not by_row or (width + last_pad) % _BLOCK_N or phases > 1:
+        cols = -(-cols // _BLOCK_N) * _BLOCK_N
+    row_pad = (last_pad, cols * phases - width - last_pad)
+
+    def crop(shift: int) -> tuple[int, ...]:
+        first, phase = divmod(shift, phases)
+        sides = (-first, first + n_out - cols)
+        sides = (0, 0, *sides) if bf16 else sides
+        return sides if phases == 1 else (*sides, 0, 0, -phase, phase + 1 - phases)
+
+    even = r * ic + (r * ic) % 2 if bf16 else r * ic
+    k = q * even
+    flat = F.pad(weight.reshape(g, q, oc, r * ic), (0, even - r * ic))
+    if bf16:
+        block_k = ic if ic % _STEP == 0 else _STEP
+        blocks = -(-k // block_k)
+        k_pad = blocks * block_k - k
+        flat = F.pad(flat.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
+        w = flat.reshape(g, oc, blocks, block_k // 2, 2).transpose(1, 2).contiguous()
+    else:
+        blocks, block_k, k_pad, w = q, even, 0, flat.contiguous()
+    values = {
+        "rows": rows,
+        "n_rows": r,
+        "shifts": tuple(map(crop, shifts)),
+        "n_shifts": q,
+        "stride_d": stride[0],
+        "stride_h": stride[1],
+        "phases": phases,
+        "row_pad": row_pad,
+        "flat_pad": (*row_pad, 0, even - r * ic),
+        "cols": cols,
+        "by_row": by_row,
+        "channels": ic,
+        "even": even,
+        "k": k,
+        "k_pad": k_pad,
+        "blocks": blocks,
+        "block_k": block_k,
+        "n_out": n_out,
+    }
+    return values, w
 
 
 def correlation(
@@ -198,10 +386,12 @@ def correlation(
     out_sizes: Sequence[int],
     bias: Tensor | None = None,
     stride: Sequence[int] | None = None,
+    last_pad: int = 0,
 ) -> Callable[[Tensor], Tensor]:
     """A callable computing the sum over ``taps`` of an input ``[N, G * ICg, *S]``
     in the module docstring's interface, ``[N, G * OCg, *out_sizes]``, with the
-    weights packed here, once."""
+    weights packed here, once. ``last_pad`` zeros go before the first element of
+    the last dim; the offsets count them."""
     spatial = len(out_sizes)
     unit = (1,) * (3 - spatial)
     stride = unit + tuple(stride or (1,) * spatial)
@@ -210,32 +400,49 @@ def correlation(
     g, t, oc, ic = map(int, weight.shape)
     assert t == len(offsets), "one offset per tap"
     m_pad = 0
-    rows = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
-    if weight.dtype == torch.bfloat16 and oc % rows:
+    m_block = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
+    if weight.dtype == torch.bfloat16 and oc % m_block:
         # Rows of zero weights, not stored.
-        m_pad = -oc % rows
+        m_pad = -oc % m_block
         weight = F.pad(weight, (0, 0, 0, m_pad))
         if bias is not None:
             bias = F.pad(bias.reshape(g, oc), (0, m_pad))
-    if stride[2] != 1:
-        raise NotImplementedError("a stride along the last spatial dim")
-    w = pack_taps(weight)
     bias2 = None if bias is None else bias.reshape(g, oc + m_pad).float().contiguous()
-    layout = taps_layout(weight)
-    k_pad = layout[3] or 0 if layout else 0
-    values = (offsets, stride[0], stride[1], run_tile(out3[2]), layout, k_pad, m_pad)
-    consts = tuple(map(hl.constexpr, values))
+    n_out = -(-out3[2] // _BLOCK_N) * _BLOCK_N
+    tile_bytes = max((oc + m_pad) * n_out * 4, t * ic * n_out * 2)
+    split = _split_taps(weight, offsets) if tile_bytes <= _MAX_ROW_BYTES else None
+
+    def runs_plan(width: int) -> tuple[object, tuple[object, ...]]:
+        if stride[2] != 1:
+            raise NotImplementedError("a stride along a long last dim")
+        layout = taps_layout(weight)
+        k_pad = layout[3] or 0 if layout else 0
+        values = (offsets, stride[0], stride[1], run_tile(out3[2]))
+        values += (layout, k_pad, m_pad)
+        return _correlate_runs, pack_taps(weight), values
+
+    def rows_plan(width: int) -> tuple[object, tuple[object, ...]]:
+        values, w = _row_values(split, out3[2], width, stride, last_pad)
+        crop = (0, out3[2] - values["n_out"], 0, -m_pad)
+        return _correlate_rows, w, (*values.values(), crop)
+
+    plans: dict[int, tuple[object, Tensor, tuple[object, ...]]] = {}
 
     def call(x: Tensor) -> Tensor:
-        n = int(x.shape[0])
+        if last_pad and split is None:
+            x = pad_nd(x, (0,) * (spatial - 1) + (last_pad,), (0,) * spatial)
+        n, width = int(x.shape[0]), int(x.shape[-1])
         x6 = x.contiguous().view(n, g, ic, *unit, *x.shape[2:])
         out = output_pool.empty((n, g, oc, *out3), dtype=x.dtype, device=x.device)
-        key = (_correlate, x6.shape, w.shape, bias2 is None, x.dtype, x.device)
-        key += (out3, *values)
-        kernel = bound_kernel(
-            key, lambda: _correlate.bind((x6, w, bias2, *consts, out))
+        if width not in plans:
+            plan = (runs_plan if split is None else rows_plan)(width)
+            plans[width] = (*plan, tuple(map(hl.constexpr, plan[2])))
+        kernel, w, values, consts = plans[width]
+        key = (kernel, x6.shape, w.shape, out.shape, bias2 is None, x.dtype, x.device)
+        bound = bound_kernel(
+            (*key, *values), lambda: kernel.bind((x6, w, bias2, *consts, out))
         )
-        kernel(x6, w, bias2, *consts, out)
+        bound(x6, w, bias2, *consts, out)
         return out.view(n, g * oc, *out3[3 - spatial :])
 
     return call
@@ -261,22 +468,29 @@ def _convolution(
     groups: int,
 ) -> Callable[[Tensor], Tensor]:
     """The convolution of inputs of ``x_shape``."""
+    n, channels, *lengths = map(int, x_shape)
     oc, ic, *sizes = map(int, weight.shape)
-    spatial = len(sizes)
-    padded = [s + 2 * p for s, p in zip(x_shape[2:], padding, strict=True)]
-    out = [
-        (s - d * (k - 1) - 1) // st + 1
-        for s, k, st, d in zip(padded, sizes, stride, dilation, strict=True)
+    out_sizes = [
+        (length + 2 * p - d * (k - 1) - 1) // s + 1
+        for length, p, d, k, s in zip(
+            lengths, padding, dilation, sizes, stride, strict=True
+        )
     ]
-    out_sizes = tuple(out)
-    stride, dilation = list(stride), list(dilation)
-    # A last dim of kernel size 1 is part of the run of the dim before it.
-    while len(sizes) > 1 and sizes[-1] == stride[-1] == stride[-2] == 1:
-        last = padded.pop()
-        sizes.pop(), stride.pop(), out.pop(), dilation.pop()
-        padded[-1] *= last
-        out[-1] *= last
-        dilation[-1] *= last
+    # The last dim is padded by the kernel, in its packed rows.
+    leading = (*padding[:-1], 0)
+    last_pad = padding[-1]
+    viewed = [length + 2 * p for length, p in zip(lengths, leading, strict=True)]
+    out, stride, dilation = list(out_sizes), list(stride), list(dilation)
+    # A last dim of kernel size 1 is part of the rows of the dim before it.
+    while (
+        len(sizes) > 1 and last_pad == 0 and sizes[-1] == stride[-1] == stride[-2] == 1
+    ):
+        length = viewed.pop()
+        for per_dim in (sizes, stride, dilation, out):
+            per_dim.pop()
+        viewed[-1] *= length
+        out[-1] *= length
+        dilation[-1] *= length
     taps = [
         [i * d for i, d in zip(position, dilation, strict=True)]
         for position in itertools.product(*map(range, sizes))
@@ -286,16 +500,13 @@ def _convolution(
         .permute(0, 3, 1, 2)
         .contiguous()
     )
-    run = correlation(tap_weights, taps, out, bias, stride)
-    n, channels = x_shape[0], x_shape[1]
+    run = correlation(tap_weights, taps, out, bias, stride, last_pad)
 
     def call(x: Tensor) -> Tensor:
-        if any(padding):
-            x = pad_nd(x, padding, padding)
-        x = x.contiguous().view(n, channels, *padded)
-        return run(x).view(n, oc, *out_sizes)
+        if any(leading):
+            x = pad_nd(x, leading, leading)
+        return run(x.contiguous().view(n, channels, *viewed)).view(n, oc, *out_sizes)
 
-    assert spatial == len(out_sizes)
     return call
 
 
