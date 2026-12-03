@@ -35,6 +35,7 @@ def _problems() -> list[str]:
 
 PROBLEMS = _problems()
 RUNNER_PROBLEMS = [p for p in PROBLEMS if p.startswith("runner/")]
+FILTERS = ["runner/04_min_p", "runner/12_logit_bias"]  # their outputs hold -inf
 MODEL_PROBLEMS = [p for p in PROBLEMS if p not in RUNNER_PROBLEMS]
 RUNNER = ai_hr.KernelRunner(spec_type=ai_hc.SpecKey.V_CI)
 
@@ -90,6 +91,11 @@ class TestSuiteHarness:
             "runner/06_token_ranks",
             "runner/07_logprob_token_ids",
             "runner/08_gather_block_table",
+            "runner/09_combine_tokens",
+            "runner/10_add_computed_tokens",
+            "runner/11_post_update",
+            "runner/12_logit_bias",
+            "runner/13_gumbel_sample",
         ]
 
     def test_runner_directories(self, tmp_path):
@@ -205,7 +211,7 @@ class TestSpecsAndReferences:
                 out = model(*inputs)
             outs = out if isinstance(out, tuple) else (out,)
             assert not any(torch.isnan(o).any() for o in outs)
-            if problem != "runner/04_min_p":  # filters with -inf
+            if problem not in FILTERS:
                 assert all(torch.isfinite(o).all() for o in outs)
 
     @pytest.mark.parametrize("problem", PROBLEMS)

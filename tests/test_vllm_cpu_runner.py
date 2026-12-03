@@ -106,6 +106,93 @@ def _block_table(idx, table, num_blocks, batch):
     return (out,)
 
 
+def _combine(input_ids, idx, last_sampled, starts, seq_lens, prefill_len):
+    out = input_ids.clone()
+    for i, slot in enumerate(idx.tolist()):
+        if seq_lens[i] > prefill_len[slot]:
+            out[starts[i + 1] - 1] = last_sampled[slot, 0]
+    return starts[1:].long() - 1, out
+
+
+def _add_computed(idx, num_computed, starts):
+    out = num_computed.clone()
+    for i, slot in enumerate(idx.tolist()):
+        out[slot] += starts[i + 1] - starts[i]
+    return (out,)
+
+
+def _post_update(
+    idx, computed, last, counts, sampled, num_sampled, num_rejected, starts, ids, length
+):
+    out = [x.clone() for x in (computed, last, counts, ids, length)]
+    computed, last, counts, ids, length = out
+    for i, slot in enumerate(idx.tolist()):
+        computed[slot] += starts[i + 1] - starts[i] - num_rejected[i]
+        if num_sampled[i] > 0:
+            token = sampled[i, 0].item()
+            last[slot, 0] = token
+            ids[slot, length[slot].item()] = token
+            counts[slot, token] += 1
+            length[slot] += 1
+    return tuple(out)
+
+
+def _logit_bias(
+    logits,
+    idx,
+    pos,
+    num_allowed,
+    allowed_ids,
+    num_bias,
+    bias_ids,
+    bias,
+    min_lens,
+    num_stop,
+    stop_ids,
+):
+    out = logits.clone()
+    for i, slot in enumerate(idx.tolist()):
+        allowed = allowed_ids[slot, : num_allowed[slot]].tolist()
+        if allowed:
+            out[i] = torch.tensor(
+                [x if t in allowed else -INF for t, x in enumerate(logits[i].tolist())]
+            )
+        for j in range(num_bias[slot]):
+            out[i, bias_ids[slot, j]] += bias[slot, j]
+        if pos[i] + 1 < min_lens[slot]:
+            out[i, stop_ids[slot, : num_stop[slot]].long()] = -INF
+    return (out,)
+
+
+def _hash(seed, pos, token):
+    """MurmurHash3 of four 32-bit words, in Python integers."""
+    mask = 0xFFFFFFFF
+
+    def rotl(value, shift):
+        return (value << shift | value >> (32 - shift)) & mask
+
+    h = 0
+    for key in (seed & mask, seed >> 32 & mask, pos & mask, token):
+        key = rotl(key * 0xCC9E2D51 & mask, 15) * 0x1B873593 & mask
+        h = (rotl(h ^ key, 13) * 5 + 0xE6546B64) & mask
+    h ^= 16
+    h = (h ^ h >> 16) * 0x85EBCA6B & mask
+    h = (h ^ h >> 13) * 0xC2B2AE35 & mask
+    return h ^ h >> 16
+
+
+def _gumbel(logits, idx, temperature, seeds, pos):
+    best = []
+    for i, slot in enumerate(idx.tolist()):
+        row = logits[i].tolist()
+        if temperature[slot] != 0:
+            for token in range(len(row)):
+                u = (_hash(seeds[slot].item(), pos[i].item(), token) + 0.5) / 2**32
+                row[token] -= math.log(-math.log1p(-u))
+        best.append(row.index(max(row)))
+    return (torch.tensor(best),)
+
+
 DEFINITIONS = {
     "01_greedy_sample": _greedy,
     "02_sampled_and_rejected": _counts,
@@ -114,6 +201,11 @@ DEFINITIONS = {
     "05_token_logprobs": _logprobs,
     "06_token_ranks": _ranks,
     "08_gather_block_table": _block_table,
+    "09_combine_tokens": _combine,
+    "10_add_computed_tokens": _add_computed,
+    "11_post_update": _post_update,
+    "12_logit_bias": _logit_bias,
+    "13_gumbel_sample": _gumbel,
 }
 
 
@@ -125,6 +217,10 @@ class TestReferences:
         """Test the reference equals loops over the definition."""
         for model, inputs in _cases(problem):
             _assert_same(_run(model, inputs), DEFINITIONS[problem](*inputs))
+
+    def test_every_problem_has_a_definition(self):
+        """Test no reference is left without a check."""
+        assert sorted([*DEFINITIONS, "07_logprob_token_ids"]) == PROBLEMS
 
     def test_token_ids(self):
         """Test the id lists: the request's own, else the top-k, padded by 0."""

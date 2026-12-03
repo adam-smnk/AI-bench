@@ -28,8 +28,13 @@ The adaptation wraps each function in an nn.Module that owns its
 weight, and does not change its arithmetic. Modifications to the
 functions are limited to that.
 
-The other references (01_linear, 11_lm_head, and all of runner/) contain
-no third-party code.
+runner/13_gumbel_sample.py and the Helion kernel of the same name in
+backends/helion_mlir/cpu/vllm_cpu/runner/ follow the random numbers of
+vllm/v1/worker/gpu/sample/gumbel.py: the hash, its mapping to a uniform
+number, and the logarithm of it.
+
+The other references (01_linear, 11_lm_head, and the rest of runner/)
+contain no third-party code.
 
 The Triton kernels in backends/triton/cpu/vllm_cpu/runner/ are copies of
 vLLM's kernels with their launchers and helpers, from commit 302831b and
@@ -47,3 +52,8 @@ its changes:
   06_token_ranks.py               sample/logprob.py
   07_logprob_token_ids.py         sample/logprob.py
   08_gather_block_table.py        block_table.py, buffer_utils.py
+  09_combine_tokens.py            input_batch.py
+  10_add_computed_tokens.py       input_batch.py
+  11_post_update.py               input_batch.py
+  12_logit_bias.py                sample/logit_bias.py
+  13_gumbel_sample.py             as 01_greedy_sample.py
