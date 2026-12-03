@@ -408,8 +408,9 @@ def _row_values(
     if bf16:
         # A block is a shift if that is whole AMX steps: nothing to merge or pad.
         block_k = even if even % _STEP == 0 else _STEP
-        # At least two steps: with a single one, the rows' epilogue keeps a part of the
-        # accumulator off AMX.
+        # TODO: one step once the compiler keeps its accumulator on AMX. Two for now:
+        # fused with the epilogue, the zeros of a single step are read outside its
+        # loop, and a part of the contraction isn't rewritten.
         blocks = max(-(-k // block_k), 2 if block_k == _STEP else 1)
         k_pad = blocks * block_k - k
         flat = F.pad(flat.transpose(1, 2).reshape(g, oc, k), (0, k_pad))
