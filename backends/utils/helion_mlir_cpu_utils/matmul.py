@@ -431,8 +431,6 @@ def _fused_pack_heuristic(
         tiles_m, tile_m = rows(tile_n)
         chunk_cols = tile_n
     tile_m = _balanced_rows(m, -(-n // tile_n), tile_m, threads)
-    # A single-chunk K loop is what the AMX rewrite of a one-register-tile
-    # accumulator handles.
     packed = max(chunk_cols, tile_m if trans_a else 0)
     max_chunk = _MAX_K_CHUNK * 4 * BLOCK_N // packed
     # A read in place from aligned rows: one chunk while its packed B fits
@@ -2036,7 +2034,7 @@ def _bmm_batched_tiles(batch: int, m: int, n: int, k: int) -> tuple[int, ...] | 
         else:
             break  # Idle threads cost less than a parallel kernel per small slice.
     if tile_m == BLOCK_M and tile_n == BLOCK_N:
-        # K in chunks on a tile of one AMX block doesn't reach AMX.
+        # One AMX block accumulates in tile registers over all of K.
         return (1, tile_m, tile_n, k)
     chunk = next(c for c in range(_BMM_MAX_K_CHUNK, 0, -2 * BLOCK_K) if k % c == 0)
     return (1, tile_m, tile_n, chunk)
