@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import TYPE_CHECKING
 
+import helion
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
 from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
+import torch.nn.functional as F
 
 from .kernels import per_config
 
@@ -48,6 +50,10 @@ def _pad_kernel(
                         ]
     return out
 
+
+# Inputs per run of a long row: a few dozen vectors, which are unrolled whole. Wider
+# values go through loops over parts of them, with masked tails.
+_RUN = 128
 
 # Least recently used bound kernels, evicted past _BOUND_SIZE.
 _BOUND: OrderedDict[tuple, object] = OrderedDict()
@@ -93,12 +99,83 @@ def pad_nd(
     out_sizes = [s + a + b for s, a, b in zip(sizes, low, high, strict=True)]
     unit = [1] * (3 - spatial)
     x4 = x.view(n * c, *unit, *sizes)
-    args = [0] * (3 - spatial) + list(low) + unit + out_sizes + [float(value)]
+    none = [0] * (3 - spatial)
+    numbers = (*none, *low, *unit, *out_sizes, float(value))
+    return call_bound(_pad_kernel((1, 1, 1)), (x4,), numbers).view(n, c, *out_sizes)
 
-    def bind() -> Callable[[Tensor], Tensor]:
-        constants = tuple(map(hl.constexpr, args))
-        bound = _pad_kernel((1, 1, 1)).bind((x4, *constants))
-        return lambda x4: bound(x4, *constants)
 
-    key = (_pad_kernel, x4.shape, x4.dtype, x4.device, *args, str(value))
-    return bound_kernel(key, bind)(x4).view(n, c, *out_sizes)
+def per_axis(value: int | Sequence[int], axes: int) -> tuple[int, ...]:
+    """``value`` per spatial axis, as torch's modules take it: one for all or one
+    each."""
+    if isinstance(value, int):
+        return (value,) * axes
+    value = tuple(map(int, value))
+    if len(value) == 1:
+        return value * axes
+    if len(value) != axes:
+        raise ValueError(f"expected 1 or {axes} values, got {value}")
+    return value
+
+
+def output_sizes(
+    sizes: Sequence[int],
+    kernel: Sequence[int],
+    stride: Sequence[int],
+    padding: Sequence[int],
+    dilation: Sequence[int],
+) -> tuple[int, ...]:
+    """Positions of a window along each axis (torch's ``ceil_mode=False``)."""
+    return tuple(
+        (n + 2 * p - d * (k - 1) - 1) // s + 1
+        for n, k, s, p, d in zip(sizes, kernel, stride, padding, dilation, strict=True)
+    )
+
+
+def part(v: Tensor, size: int, start: int, length: int) -> Tensor:
+    """``v[start : start + length]`` of the ``size`` elements of ``v``. (Helion has
+    no slices of a tile's values; a negative pad is one.)"""
+    return F.pad(v, (-start, start + length - size))
+
+
+def every(v: Tensor, size: int, stride: int, count: int) -> Tensor:
+    """``count`` of the ``size`` elements of ``v``, every ``stride``-th."""
+    if stride == 1:
+        return v
+    if not isinstance(v.shape[0], int):  # A tile's size: no reshape to whole strides.
+        return v.index_select(0, torch.arange(0, count * stride, stride))
+    whole = part(v, size, 0, count * stride).reshape(count, stride)
+    return F.pad(whole, (0, 1 - stride)).reshape(count)
+
+
+def call_bound(
+    kernel: helion.Kernel,
+    tensors: tuple[Tensor, ...],
+    numbers: tuple[float, ...],
+    functions: tuple[Callable[..., Tensor], ...] = (),
+) -> Tensor:
+    """``kernel(*tensors, *numbers, *functions)`` with constant ``numbers``, bound
+    once per layout of the tensors and the rest."""
+
+    def bind() -> Callable[..., Tensor]:
+        rest = (*map(hl.constexpr, numbers), *functions)
+        bound = kernel.bind((*tensors, *rest))
+        return lambda *tensors: bound(*tensors, *rest)
+
+    layouts = tuple((t.shape, t.dtype, t.device) for t in tensors)
+    return bound_kernel((kernel, layouts, str(numbers), functions), bind)(*tensors)
+
+
+def long_row(
+    w: int, kernel: int, stride: int, padding: int, dilation: int, ow: int
+) -> tuple[int, ...]:
+    """How a long output row of ``ow`` is made in runs: outputs per run and of the
+    last run, inputs under a run, the last run's first output and first input, and
+    how far its windows reach past the end. Zeros for a short row, made whole."""
+    run = max(16, _RUN // stride)
+    if ow < 3 * run or padding > run:
+        return (0,) * 6
+    last = (ow // run - 1) * run
+    start = last * stride - padding
+    reach = (kernel - 1) * dilation + 1
+    missing = (ow - last - 1) * stride + reach - (w - start)
+    return run, ow - last, (run - 1) * stride + reach, last, start, missing

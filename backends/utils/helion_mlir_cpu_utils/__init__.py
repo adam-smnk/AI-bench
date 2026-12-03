@@ -8,6 +8,9 @@ from .conv import correlation
 from .conv import pack_taps
 from .conv import tap_gemm
 from .conv import taps_layout
+from .conv_transposed import conv_transpose_nd
+from .conv_transposed import conv_transposed
+from .conv_transposed import supports_conv_transposed
 from .elementwise import leaky_relu
 from .elementwise import relu
 from .elementwise import scalar_mul
@@ -50,6 +53,8 @@ __all__ = [
     "cache_prepacked_weights",
     "column_sum",
     "conv_nd",
+    "conv_transpose_nd",
+    "conv_transposed",
     "correlation",
     "group_norm",
     "identity_epilogue",
@@ -76,6 +81,7 @@ __all__ = [
     "scalar_mul",
     "softmax",
     "supports",
+    "supports_conv_transposed",
     "supports_matvec",
     "tall_output_tiles",
     "tap_gemm",
