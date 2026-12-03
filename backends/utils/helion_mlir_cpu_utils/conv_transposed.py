@@ -20,6 +20,8 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
+from .conv import _BLOCK_M
+from .conv import _BLOCK_N
 from .conv import _vnni
 from .conv import correlation
 from .conv import pack_taps
@@ -142,6 +144,11 @@ def plan_axes(
     )
 
 
+# Outputs per phase of a row made in one tile: the packed taps of a longer one leave
+# the caches.
+_MAX_ROW = 128
+
+
 def _part(v: Tensor, start: int, stop: int) -> Tensor:
     """``v[start:stop]`` along the first dim. (Helion has no slices of a tile's
     values; a negative pad is one.)"""
@@ -155,13 +162,20 @@ def _accumulate(w: Tensor, tiles: list[Tensor]) -> Tensor:
         return torch.einsum("tmc,tcn->mn", w.squeeze(-1), torch.stack(tiles))
     blocks, _, pairs, _ = w.shape
     if tiles[0].size(0) == 2 * pairs:
-        b = torch.stack([_vnni(tile, pairs) for tile in tiles])
+        tiles = [_vnni(tile, pairs) for tile in tiles]
+        b = torch.stack(tiles) if blocks > 1 else tiles[0]
     else:
         b = torch.stack(tiles)
         k = b.size(0) * b.size(1)
         b = F.pad(b.reshape(k, b.size(2)), (0, 0, 0, blocks * pairs * 2 - k))
-        b = b.reshape(blocks, pairs, 2, b.size(1)).permute(0, 1, 3, 2)
-    return torch.einsum("tmcv,tcnv->mn", w, b)
+        if blocks > 1:
+            b = b.reshape(blocks, pairs, 2, b.size(1)).permute(0, 1, 3, 2)
+        else:
+            b = _vnni(b, pairs)
+    if blocks > 1:
+        return torch.einsum("tmcv,tcnv->mn", w, b)
+    # (A batch dim of 1 keeps the contraction off AMX.)
+    return torch.einsum("mcv,cnv->mn", w.squeeze(0), b)
 
 
 def _interleave(
@@ -174,20 +188,101 @@ def _interleave(
 ) -> Tensor:
     """``[OC, run * phases - cut]``: the outputs of every phase, from its part of
     ``tiles`` and of ``w``, or the bias alone for a phase without taps."""
-    empty = bias.expand(w.size(1), tiles[0].size(1))
-    parts = [
-        _accumulate(_part(w, first, last), tiles[start:stop]) + bias
-        if stop > start
-        else empty
-        for start, stop, first, last in phases
-    ]
-    outs = torch.stack([p.to(dtype) for p in parts], dim=2)
+    channels = bias.size(0)
+    parts = []
+    for start, stop, first, last in phases:
+        if stop > start:
+            acc = torch.zeros([w.size(1), tiles[0].size(1)], dtype=torch.float32)
+            acc = acc + _accumulate(_part(w, first, last), tiles[start:stop])
+            if acc.size(0) != channels:
+                acc = _part(acc, 0, channels)
+            parts.append(acc + bias)
+        else:
+            zeros = torch.zeros([channels, tiles[0].size(1)], dtype=torch.float32)
+            parts.append(zeros + bias)
+    if len(parts) == 1:
+        outs = parts[0].to(dtype)
+        return F.pad(outs, (0, -cut)) if cut else outs
+    # (Transposed as a whole: stacking along the last dim copies by element.)
+    outs = torch.stack([p.to(dtype) for p in parts], dim=1).permute(0, 2, 1)
     outs = outs.reshape(outs.size(0), outs.size(1) * outs.size(2))
     return F.pad(outs, (0, -cut)) if cut else outs
 
 
 @per_config(backend="mlir", static_shapes=True)
-def _strided_kernel(
+def _run_kernel(
+    x: Tensor,
+    w: Tensor,
+    bias: Tensor,
+    out: Tensor,
+    taps: hl.constexpr,
+    phases: hl.constexpr,
+    run: hl.constexpr,
+    stride_d: hl.constexpr,
+    stride_h: hl.constexpr,
+    phase_d: hl.constexpr,
+    phase_h: hl.constexpr,
+) -> Tensor:
+    """The rows ``phase + j * stride`` of ``out`` ``[N, G, OCg, OD, OH, OW]`` from the
+    padded ``x`` ``[N, G, ICg, D, H, W]``. A tile is ``run`` outputs of every phase of
+    the last axis, whose taps and weights follow each other in ``taps`` and ``w``."""
+    n, g, _, od, oh, ow = out.shape
+    for tn, tg, td, th, to in hl.tile([n, g, od, oh, ow]):
+        if td.begin % stride_d == phase_d:
+            if th.begin % stride_h == phase_h:
+                j = to.begin // len(phases)
+                for tj in hl.tile(j, j + run, block_size=run):
+                    tiles = _tiles(
+                        x,
+                        tn.begin,
+                        tg.begin,
+                        td.begin // stride_d,
+                        th.begin // stride_h,
+                        taps,
+                        tj.index,
+                        None,
+                    )
+                    out[tn.begin, tg.begin, :, td.begin, th.begin, to] = _interleave(
+                        w[tg.begin, :, :, :, :],
+                        tiles,
+                        bias[tg.begin, :, :],
+                        phases,
+                        0,
+                        x.dtype,
+                    )
+    return out
+
+
+def _tiles(
+    x: Tensor,
+    n: int,
+    g: int,
+    d: int,
+    h: int,
+    taps: tuple[tuple[int, int, int], ...],
+    index: Tensor | None,
+    run: int | None,
+) -> list[Tensor]:
+    """The inputs of each tap: at the tile ``index`` of outputs per phase, or of
+    the first ``run`` of them."""
+    return [
+        hl.load(
+            x,
+            [
+                n,
+                g,
+                slice(None),
+                d + t[0],
+                h + t[1],
+                slice(t[2], t[2] + run) if index is None else index + t[2],
+            ],
+        )
+        for t in taps
+    ]
+
+
+@per_config(backend="mlir", static_shapes=True)
+def _row_kernel(
     x: Tensor,
     w: Tensor,
     bias: Tensor,
@@ -196,48 +291,40 @@ def _strided_kernel(
     phases: hl.constexpr,
     run: hl.constexpr,
     cut: hl.constexpr,
-    stride: hl.constexpr,
     stride_d: hl.constexpr,
     stride_h: hl.constexpr,
     phase_d: hl.constexpr,
     phase_h: hl.constexpr,
-    count_d: hl.constexpr,
-    count_h: hl.constexpr,
 ) -> Tensor:
-    """The rows ``phase + j * stride`` of ``out`` ``[N, G, OCg, OD, OH, OW]`` from the
-    padded ``x`` ``[N, G, ICg, D, H, W]``. A tile is ``run`` outputs of every phase of
-    the last axis, whose taps and weights follow each other in ``taps`` and ``w``.
-    ``cut``: outputs of a row's only tile past the row's end."""
-    n, g, _, _, _, ow = out.shape
-    for tn, tg, td, th, to in hl.tile([n, g, count_d, count_h, ow]):
-        j = to.begin // stride
-        for tj in hl.tile(j, j + run, block_size=run):
-            outs = _interleave(
-                w[tg.begin, :, :, :, :],
-                [
-                    x[
-                        tn.begin,
-                        tg.begin,
-                        :,
-                        td.begin + t[0],
-                        th.begin + t[1],
-                        tj.index + t[2],
-                    ]
-                    for t in taps
-                ],
-                bias[tg.begin, :, :],
-                phases,
-                cut,
-                x.dtype,
-            )
-            out[
-                tn.begin,
-                tg.begin,
-                :,
-                td.begin * stride_d + phase_d,
-                th.begin * stride_h + phase_h,
-                to,
-            ] = outs
+    """:func:`_run_kernel` with one tile per row: ``run`` outputs of every phase,
+    ``cut`` of them past the row's end. Every size is static, so a row of any length
+    is computed by whole AMX tiles."""
+    n, g, _, od, oh, ow = out.shape
+    _, _, ic, _, _, width = x.shape
+    hl.specialize(ic)
+    hl.specialize(width)
+    hl.specialize(ow)
+    for tn, tg, td, th in hl.tile([n, g, od, oh]):
+        if td.begin % stride_d == phase_d:
+            if th.begin % stride_h == phase_h:
+                tiles = _tiles(
+                    x,
+                    tn.begin,
+                    tg.begin,
+                    td.begin // stride_d,
+                    th.begin // stride_h,
+                    taps,
+                    None,
+                    run,
+                )
+                out[tn.begin, tg.begin, :, td.begin, th.begin, :] = _interleave(
+                    w[tg.begin, :, :, :, :],
+                    tiles,
+                    bias[tg.begin, :, :],
+                    phases,
+                    cut,
+                    x.dtype,
+                )
     return out
 
 
@@ -249,22 +336,22 @@ def _bias_kernel(
     stride_h: hl.constexpr,
     phase_d: hl.constexpr,
     phase_h: hl.constexpr,
-    count_d: hl.constexpr,
-    count_h: hl.constexpr,
 ) -> Tensor:
     """``bias`` ``[G, OCg, 1]`` into the rows ``phase + j * stride`` of ``out``."""
-    n, g, _, _, _, ow = out.shape
-    for tn, tg, td, th in hl.tile([n, g, count_d, count_h]):
-        row = bias[tg.begin, :, :].expand(bias.size(1), ow)
-        out[
-            tn.begin,
-            tg.begin,
-            :,
-            td.begin * stride_d + phase_d,
-            th.begin * stride_h + phase_h,
-            :,
-        ] = row.to(out.dtype)
+    n, g, _, od, oh, ow = out.shape
+    for tn, tg, td, th in hl.tile([n, g, od, oh]):
+        if td.begin % stride_d == phase_d:
+            if th.begin % stride_h == phase_h:
+                row = bias[tg.begin, :, :].expand(bias.size(1), ow)
+                out[tn.begin, tg.begin, :, td.begin, th.begin, :] = row.to(out.dtype)
     return out
+
+
+def row_run(count: int) -> int:
+    """Outputs per phase that a whole row of ``count`` takes in one tile, in whole
+    AMX register blocks; 0 for a row that is made in runs."""
+    run = -(-count // _BLOCK_N) * _BLOCK_N
+    return run if run <= _MAX_ROW else 0
 
 
 def _strided_calls(
@@ -274,12 +361,18 @@ def _strided_calls(
     ``[N, G, ICg, *3 sizes]``, one per phase of the rows."""
     rows, run_axis = axes[:2], axes[2]
     stride = run_axis.stride
+    longest = run_axis.phases[0].count
+    whole = row_run(longest)
     # Whole AMX columns of every phase; fewer where a tile holds more phases.
-    run = 64 if stride < 3 else 32
-    run = min(run, max(32, run_axis.phases[0].count // 32 * 32))
+    run = whole or (64 if stride < 3 else 32)
+    # Rows of zero weights up to whole AMX tiles: a partial one is compiled to much
+    # code. They are cut from the accumulator.
+    oc = weight.shape[1]
+    tile = _BLOCK_M if oc > _BLOCK_M // 2 else _BLOCK_M // 2
+    pad_oc = -oc % tile if weight.dtype == torch.bfloat16 else 0
     calls = []
     for row in phase_parts(rows):
-        strides = (*(a.stride for a in rows), *row.phase, *row.counts)
+        strides = (*(a.stride for a in rows), *row.phase)
         taps, phases, blocks = [], [], []
         total = 0
         for phase in run_axis.phases:
@@ -287,7 +380,8 @@ def _strided_calls(
             start, first = len(taps), total
             if kernel:
                 taps += [(*c, i) for c in row.offsets for _, i in phase.taps]
-                block = pack_taps(tap_weights(weight, groups, kernel))
+                block = tap_weights(weight, groups, kernel)
+                block = pack_taps(F.pad(block, (0, 0, 0, pad_oc)))
                 blocks.append(block if block.dim() == 5 else block.unsqueeze(-1))
                 total += block.shape[1]
             phases.append((start, len(taps), first, total))
@@ -300,9 +394,13 @@ def _strided_calls(
             )
             continue
         w = torch.cat(blocks, 1).contiguous()
-        cut = max(0, run * stride - run_axis.size)
-        numbers = (tuple(taps), tuple(phases), run, cut, stride, *strides)
-        kernel = _strided_kernel((1, 1, 1, 1, run * stride))
+        numbers = (tuple(taps), tuple(phases), run)
+        if whole:
+            numbers += (run * stride - run_axis.size,)
+            kernel = _row_kernel((1, 1, 1, 1))
+        else:
+            kernel = _run_kernel((1, 1, 1, 1, run * stride))
+        numbers += strides
         calls.append(
             lambda x, out, w=w, n=numbers, k=kernel: call_bound(k, (x, w, bias, out), n)
         )
@@ -326,11 +424,16 @@ def _build(
     oc = weight.shape[1] * groups
     low, high = [a.low for a in axes], [a.high for a in axes]
     out_sizes = [a.size for a in axes]
-    if all(a.stride == 1 for a in axes):
+    run = row_run(axes[-1].phases[0].count)
+    if all(a.stride == 1 for a in axes) and not run:
         (part,) = phase_parts(axes)
         taps = tap_weights(weight, groups, part.kernel)
-        run = correlation(taps, part.offsets, part.counts, bias)
-        return lambda x: run(pad_nd(x, low, high))
+        correlate = correlation(taps, part.offsets, part.counts, bias, last_pad=low[-1])
+        low[-1] = high[-1] = 0
+        return lambda x: correlate(pad_nd(x, low, high))
+    if run:
+        ends = [run + c for phase in axes[-1].phases for _, c in phase.taps]
+        high[-1] = max([high[-1]] + [e - low[-1] - sizes[-1] for e in ends])
 
     unit = 3 - len(axes)
     weight = weight.reshape(*weight.shape[:2], *[1] * unit, *weight.shape[2:])
@@ -445,8 +548,9 @@ def conv_transposed(
     options = (layer.stride, layer.padding, layer.output_padding, layer.groups)
     options += (layer.dilation,)
     weight = layer.weight
-    if (cache is None or cache.key[2:4] != (x.shape, x.dtype)) and (
-        x.dtype != weight.dtype or not supports_conv_transposed(x, weight, *options)
+    known = cache is not None and cache.key[2:4] == (x.shape, x.dtype)
+    if x.dtype != weight.dtype or not (
+        known or supports_conv_transposed(x, weight, *options)
     ):
         return layer(x), cache
     return conv_transpose_nd(x, weight, layer.bias, *options, cache=cache)

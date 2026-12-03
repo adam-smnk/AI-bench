@@ -81,11 +81,11 @@ __all__ = [
     "row_sum",
     "scalar_mul",
     "softmax",
+    "stack_taps",
     "supports",
     "supports_conv_transposed",
     "supports_matvec",
     "tall_output_tiles",
-    "stack_taps",
     "tap_product",
     "taps_layout",
 ]
