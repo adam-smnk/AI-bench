@@ -691,6 +691,12 @@ def _kernel_units(
     run = row_run(last.phases[0].count, weight, groups)
     taps = sum(len(phase.taps) for phase in last.phases)
     each_tap = 1 / 25 if run else 1 / 4
+    # What an input of a phase adds if others have more or less of them, in runs: code
+    # that grows with the square of the channels, unless those are halved down to one.
+    ic = weight.shape[0] // groups
+    uneven = 0.0
+    if not run and ic < 2 * _STEP and ic & (ic - 1):
+        uneven = ic**2 / (200 if weight.dtype == torch.float32 else 1000)
     # Interleaved phases of some rows only, with channels that aren't whole vectors,
     # are moved by element.
     oc = weight.shape[1]
@@ -701,6 +707,10 @@ def _kernel_units(
     for part in phase_parts(rows):
         if contracted := len(part.kernel) * taps:
             units += 1 + contracted * each_tap + moved / 1000
+            # (A phase of one input has no sum over them.)
+            inputs = {len(part.kernel) * len(phase.taps) for phase in last.phases}
+            if len(inputs - {0, 1}) > 1:
+                units += contracted * uneven
         else:
             units += 0.5
     return units
