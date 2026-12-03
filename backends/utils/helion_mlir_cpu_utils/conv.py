@@ -136,8 +136,9 @@ def _correlate_runs(
     m_pad: hl.constexpr,
     out: Tensor,
 ) -> Tensor:
-    """:func:`correlation` by runs: ``x`` ``[N, G, ICg, D, H, W]`` (``[.., W / stride_w,
-    stride_w]`` with a stride along the runs), ``out`` ``[N, G, OCg, OD, OH, OW]``, ``bias`` ``[G, OCg]``."""
+    """:func:`correlation` by runs: ``x`` ``[N, G, ICg, D, H, W]`` (``[.., W /
+    stride_w, stride_w]`` with a stride along the runs), ``out`` ``[N, G, OCg, OD, OH,
+    OW]``, ``bias`` ``[G, OCg]``."""
     n, g, _, od, oh, ow = out.shape
     for tn, tg, td, th, run in hl.tile(
         [n, g, od, oh, ow], block_size=[1, 1, 1, 1, run_size]
@@ -331,9 +332,13 @@ def pack_taps(weight: Tensor) -> Tensor:
     return flat.reshape(g, oc, blocks, pairs, 2).transpose(1, 2).contiguous()
 
 
-def run_tile(ow: int) -> int:
+def run_tile(ow: int, stride: int = 1) -> int:
     """Positions of a run: whole register blocks, at most 128; the largest whose
-    runs cover ``ow`` positions with the fewest past the end."""
+    runs cover ``ow`` positions with the fewest past the end. One block with a
+    ``stride``: a partial run is then packed element by element, and the thread
+    that gets it holds up the others."""
+    if stride > 1:
+        return _BLOCK_N
     sizes = [size for size in (128, 96, 64, 32) if size <= ow]
     return min(sizes or [_BLOCK_N], key=lambda size: -(-ow // size) * size)
 
@@ -475,7 +480,7 @@ def correlation(
     def runs_plan(width: int) -> tuple[object, tuple[object, ...]]:
         layout = taps_layout(weight)
         k_pad = layout[3] or 0 if layout else 0
-        values = (offsets, *stride, run_tile(out3[2]))
+        values = (offsets, *stride, run_tile(out3[2], stride[2]))
         values += (layout, k_pad, m_pad)
         return _correlate_runs, pack_taps(weight), values
 
