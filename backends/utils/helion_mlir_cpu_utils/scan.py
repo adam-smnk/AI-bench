@@ -10,63 +10,12 @@ from typing import Callable
 
 import helion
 import helion.language as hl
-from helion_mlir_backend import inline_mlir
 from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
 # Elements per step: what a 512-bit register holds in f64.
 _LANES = 8
-
-
-def _prefix_snippet(
-    op: str, unit: float, *, reverse: bool = False, exclusive: bool = False
-) -> str:
-    """MLIR for the prefix sums or products of a ``[1, 8]`` f64 tile.
-
-    Three steps, each combining every lane with the one 1, 2 and 4 lanes before it
-    (after it, if ``reverse``): the scan of the register, and no serial chain. An
-    exclusive scan is the scan of the lanes moved by one.
-    """
-    vector = f"vector<{_LANES}xf64>"
-    tile = f"tensor<1x{_LANES}xf64>"
-    lines = []
-
-    def moved(value: str, by: int) -> str:
-        sources = [lane + by if reverse else lane - by for lane in range(_LANES)]
-        picks = [lane if 0 <= lane < _LANES else _LANES for lane in sources]
-        name = f"%m{len(lines)}"
-        lines.append(
-            f"{name} = vector.shuffle {value}, %unit {picks} : {vector}, {vector}"
-        )
-        return name
-
-    value = moved("%v", 1) if exclusive else "%v"
-    for by in (1, 2, 4):
-        other = moved(value, by)
-        lines.append(f"%p{by} = arith.{op} {value}, {other} : {vector}")
-        value = f"%p{by}"
-    steps = "\n  ".join(lines)
-    return f"""
-func.func @prefix(%tile: {tile}) -> {tile} {{
-  %c0 = arith.constant 0 : index
-  %pad = arith.constant 0.0 : f64
-  %unit = arith.constant dense<{unit}> : {vector}
-  %v = vector.transfer_read %tile[%c0, %c0], %pad {{in_bounds = [true]}}
-    : {tile}, {vector}
-  {steps}
-  %empty = tensor.empty() : {tile}
-  %out = vector.transfer_write {value}, %empty[%c0, %c0] {{in_bounds = [true]}}
-    : {vector}, {tile}
-  return %out : {tile}
-}}
-"""
-
-
-_SUM = _prefix_snippet("addf", 0.0)
-_SUM_REVERSE = _prefix_snippet("addf", 0.0, reverse=True)
-_SUM_EXCLUSIVE = _prefix_snippet("addf", 0.0, exclusive=True)
-_PROD = _prefix_snippet("mulf", 1.0)
 
 
 def _sum_lanes(v: Tensor) -> Tensor:
@@ -81,10 +30,10 @@ def _prod_lanes(v: Tensor) -> Tensor:
 def _scan_kernel(
     x: Tensor,
     mask: Tensor | None,
-    snippet: hl.constexpr,
     combine: Callable[[Tensor, Tensor], Tensor],
     over_lanes: Callable[[Tensor], Tensor],
     unit: hl.constexpr,
+    reverse: hl.constexpr,
     first: hl.constexpr,
     step: hl.constexpr,
     width: hl.constexpr,
@@ -103,9 +52,32 @@ def _scan_kernel(
                 v = x[tile_b, tile].to(torch.float64)
                 if mask is not None:
                     v = v * mask[tile_b, tile].to(torch.float64)
-                inner = inline_mlir(snippet, [v], v)
+                inner = hl.associative_scan(combine, v, dim=1, reverse=reverse)
                 out[tile_b, tile] = combine(carry[:, None], inner).to(x.dtype)
                 carry = combine(carry, over_lanes(v))
+    return out
+
+
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[_LANES, 1]))
+def _exclusive_sum_kernel(x: Tensor, width: hl.constexpr, head: hl.constexpr) -> Tensor:
+    """Exclusive sums of the rows of ``[B, N]``. Steps of ``width`` results read the
+    elements one column before them; the first ``head`` results are made one by one."""
+    b, n = x.shape
+    hl.specialize(n)
+    lanes = hl.register_block_size(width)
+    out = output_pool.empty_like(x)
+    for tile_b in hl.tile(b):
+        carry = hl.zeros([tile_b], dtype=torch.float64)
+        out[tile_b, 0] = carry.to(x.dtype)
+        for i in hl.grid(1, head):
+            carry = carry + x[tile_b, i - 1].to(torch.float64)
+            out[tile_b, i] = carry.to(x.dtype)
+        if head < n:
+            for tile in hl.tile(head, n, block_size=lanes):
+                v = x[tile_b, tile.index - 1].to(torch.float64)
+                inner = torch.cumsum(v, dim=1)
+                out[tile_b, tile] = (carry[:, None] + inner).to(x.dtype)
+                carry = carry + v.sum(1)
     return out
 
 
@@ -121,22 +93,27 @@ def supports_scan(x: Tensor, dim: int) -> bool:
     )
 
 
+def _rows(x: Tensor) -> Tensor:
+    """``x`` as ``[B, N]``, checked."""
+    if not supports_scan(x, -1):
+        raise ValueError(
+            f"scans take a non-empty f32 or bf16 CPU tensor, got {tuple(x.shape)} "
+            f"{x.dtype} on {x.device}"
+        )
+    return x.contiguous().view(-1, x.shape[-1])
+
+
 def _scan(
     x: Tensor,
     mask: Tensor | None,
-    snippet: str,
     combine: Callable[[Tensor, Tensor], Tensor],
     over_lanes: Callable[[Tensor], Tensor],
     unit: float,
     *,
     reverse: bool = False,
 ) -> Tensor:
-    if not supports_scan(x, -1):
-        raise ValueError(
-            f"scans take a non-empty f32 or bf16 CPU tensor, got {tuple(x.shape)} "
-            f"{x.dtype} on {x.device}"
-        )
-    n = x.shape[-1]
+    rows = _rows(x)
+    n = rows.shape[1]
     if mask is not None:
         if mask.shape != x.shape or mask.dtype != torch.bool:
             raise ValueError(
@@ -147,12 +124,11 @@ def _scan(
         mask = mask.contiguous().view(-1, n).view(torch.int8)
     first, step = ((n - 1) // _LANES, -1) if reverse else (0, 1)
     out = _scan_kernel(
-        x.contiguous().view(-1, n),
+        rows,
         mask,
-        hl.constexpr(snippet),
         combine,
         over_lanes,
-        *(hl.constexpr(value) for value in (unit, first, step, _LANES)),
+        *(hl.constexpr(value) for value in (unit, reverse, first, step, _LANES)),
     )
     return out.view(x.shape)
 
@@ -169,22 +145,17 @@ def cumsum(
     itself."""
     if reverse and exclusive:
         raise ValueError("cumsum() is either reverse or exclusive")
-    snippet = _SUM
-    if reverse:
-        snippet = _SUM_REVERSE
-    elif exclusive:
-        snippet = _SUM_EXCLUSIVE
-    return _scan(
-        x,
-        mask,
-        snippet,
-        torch.add,
-        _sum_lanes,
-        0.0,
-        reverse=reverse,
-    )
+    if exclusive:
+        if mask is not None:
+            raise ValueError("cumsum() is either masked or exclusive")
+        rows = _rows(x)
+        head = min(_LANES, rows.shape[1])
+        return _exclusive_sum_kernel(
+            rows, hl.constexpr(_LANES), hl.constexpr(head)
+        ).view(x.shape)
+    return _scan(x, mask, torch.add, _sum_lanes, 0.0, reverse=reverse)
 
 
 def cumprod(x: Tensor) -> Tensor:
     """Prefix products over the last dimension."""
-    return _scan(x, None, _PROD, torch.mul, _prod_lanes, 1.0)
+    return _scan(x, None, torch.mul, _prod_lanes, 1.0)
