@@ -75,6 +75,9 @@ _BLOCK_N = 32
 # within this many bytes each, half of a core's L2 cache: 1 MiB is also the limit of
 # the compiler's stack buffers.
 _MAX_ROW_BYTES = 1 << 20
+# And while it has at most this many outputs: a row is compiled as one block, in a time
+# that grows faster than its length. Few channels reach it, with rows that were joined.
+_MAX_ROW = 1536
 
 
 def _vnni(tile: Tensor, pairs: int) -> Tensor:
@@ -479,7 +482,8 @@ def correlation(
     n_out = -(-out3[2] // _BLOCK_N) * _BLOCK_N
     tile_bytes = max((oc + m_pad) * n_out * 4, t * ic * n_out * 2)
     # A run can't be shorter than a register block.
-    by_rows = tile_bytes <= _MAX_ROW_BYTES or out3[2] <= _BLOCK_N
+    fits = tile_bytes <= _MAX_ROW_BYTES and out3[2] <= _MAX_ROW
+    by_rows = fits or out3[2] <= _BLOCK_N
     split = _split_taps(weight, offsets) if by_rows else None
 
     def runs_plan(width: int) -> tuple[object, tuple[object, ...]]:
