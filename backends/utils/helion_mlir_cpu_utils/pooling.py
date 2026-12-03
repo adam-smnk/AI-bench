@@ -9,9 +9,11 @@ their product. Everything accumulates in f32 and is rounded once.
 
 from __future__ import annotations
 
+from itertools import starmap
 import math
 from typing import TYPE_CHECKING
 
+import helion
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
 from helion_mlir_backend import output_pool
@@ -19,9 +21,9 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
-from .kernels import per_config
 from .window import call_bound
 from .window import every
+from .window import has_inner_window
 from .window import long_row
 from .window import output_sizes
 from .window import part
@@ -97,7 +99,8 @@ def _mean_row(
         width *= 2
 
 
-@per_config(backend="mlir")
+# One output row per iteration.
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 1, 1]))
 def _pool_kernel(
     x: Tensor,
     KD: hl.constexpr,
@@ -119,6 +122,8 @@ def _pool_kernel(
     looped: hl.constexpr,
     UD: hl.constexpr,
     UH: hl.constexpr,
+    BD: hl.constexpr,
+    BH: hl.constexpr,
     RUN: hl.constexpr,
     LAST: hl.constexpr,
     span: hl.constexpr,
@@ -134,7 +139,8 @@ def _pool_kernel(
     runs of ``RUN`` outputs from the ``span`` inputs under them, the last one of
     ``LAST``, from output ``last`` and input ``start`` on, with windows that reach
     ``missing`` elements past the end. Rows ``looped`` or more inside the tensor take
-    the ``UD x UH`` input rows in one expression, the others in a loop."""
+    the ``UD x UH`` input rows in one expression, from ``-BD`` and ``-BH`` on, the
+    others in a loop."""
     p, d, h, w = x.shape
     hl.specialize(d)
     hl.specialize(h)
@@ -155,8 +161,8 @@ def _pool_kernel(
                     for ah in hl.static_range(UH):
                         arow = x[
                             tp.begin,
-                            td.begin * SD + ad * DD - PD,
-                            th.begin * SH + ah * DH - PH,
+                            td.begin * SD + ad * DD - BD,
+                            th.begin * SH + ah * DH - BH,
                             0 : span - PW,
                         ]
                         a = combine(arow.to(torch.float32), a)
@@ -171,8 +177,8 @@ def _pool_kernel(
                             for vh in hl.static_range(UH):
                                 vrow = x[
                                     tp.begin,
-                                    td.begin * SD + vd * DD - PD,
-                                    th.begin * SH + vh * DH - PH,
+                                    td.begin * SD + vd * DD - BD,
+                                    th.begin * SH + vh * DH - BH,
                                     tx,
                                 ]
                                 v = combine(vrow.to(torch.float32), v)
@@ -184,8 +190,8 @@ def _pool_kernel(
                     for zh in hl.static_range(UH):
                         zrow = x[
                             tp.begin,
-                            td.begin * SD + zd * DD - PD,
-                            th.begin * SH + zh * DH - PH,
+                            td.begin * SD + zd * DD - BD,
+                            th.begin * SH + zh * DH - BH,
                             start:w,
                         ]
                         z = combine(zrow.to(torch.float32), z)
@@ -198,8 +204,8 @@ def _pool_kernel(
                     for rh in hl.static_range(UH):
                         rrow = x[
                             tp.begin,
-                            td.begin * SD + rd * DD - PD,
-                            th.begin * SH + rh * DH - PH,
+                            td.begin * SD + rd * DD - BD,
+                            th.begin * SH + rh * DH - BH,
                             :,
                         ]
                         r = combine(rrow.to(torch.float32), r)
@@ -224,6 +230,11 @@ def _pool_kernel(
     return out
 
 
+def _given(stride: int | Sequence[int] | None) -> bool:
+    """Not torch's two ways to say "the window": ``None`` and an empty sequence."""
+    return isinstance(stride, int) or bool(stride)
+
+
 def supports_pooling(
     x: Tensor,
     axes: int,
@@ -242,7 +253,7 @@ def supports_pooling(
     ):
         return False
     kernel = per_axis(kernel, axes)
-    stride = per_axis(stride, axes) if stride else kernel
+    stride = per_axis(stride, axes) if _given(stride) else kernel
     padding, dilation = per_axis(padding, axes), per_axis(dilation, axes)
     return (
         min(kernel + stride + dilation) > 0
@@ -269,20 +280,25 @@ def _pool(
             "supports_pooling()"
         )
     kernel = per_axis(kernel, axes)
-    stride = per_axis(stride, axes) if stride else kernel
+    stride = per_axis(stride, axes) if _given(stride) else kernel
     padding, dilation = per_axis(padding, axes), per_axis(dilation, axes)
     x = x.contiguous()
     lead, sizes = x.shape[:-axes], tuple(map(int, x.shape[-axes:]))
     out = output_sizes(sizes, kernel, stride, padding, dilation)
     unit = (1,) * (3 - axes)
-    rows = (0, *unit, *kernel)[:-1]
     runs = long_row(
         sizes[-1], kernel[-1], stride[-1], padding[-1], dilation[-1], out[-1]
     )
-    if math.prod(kernel[:-1]) > _MAX_UNROLLED_ROWS:
-        # No output row is that far inside: all take the loop over the window's rows.
-        rows, runs = (max(sizes), 1, 1), (0,) * 6
     none = (0,) * (3 - axes)
+    rows = (0, *(*unit, *kernel)[:2], *(*none, *padding)[:2])
+    inner = starmap(
+        has_inner_window,
+        zip(sizes, kernel, stride, padding, dilation, out, strict=True),
+    )
+    if math.prod(kernel[:-1]) > _MAX_UNROLLED_ROWS or not all(list(inner)[:-1]):
+        # All output rows take the loop over the window's rows: none is this far
+        # inside. The expression not taken reads one row at a valid position.
+        rows, runs = (max(sizes), 1, 1, 0, 0), (0,) * 6
     x4 = x.view(math.prod(lead), *unit, *sizes)
     args = (
         *unit,
@@ -300,9 +316,7 @@ def _pool(
         *runs,
     )
 
-    return call_bound(_pool_kernel((1, 1, 1)), (x4,), args, (combine, finish)).view(
-        *lead, *out
-    )
+    return call_bound(_pool_kernel, (x4,), args, (combine, finish)).view(*lead, *out)
 
 
 def max_pool_nd(
@@ -314,8 +328,8 @@ def max_pool_nd(
     dilation: int | Sequence[int] = 1,
 ) -> Tensor:
     """``F.max_pool{axes}d`` over the last ``axes`` dims (1 to 3) of f32 or bf16,
-    NaN propagated as torch does; no ``ceil_mode``, no indices. Raises
-    ``ValueError`` where :func:`supports_pooling` is false."""
+    NaN propagated as torch does; no ``ceil_mode``, no indices. Denormal bf16
+    values may become 0. Raises ``ValueError`` where :func:`supports_pooling` is false."""
     return _pool(
         x,
         axes,
@@ -337,6 +351,7 @@ def avg_pool_nd(
     padding: int | Sequence[int] = 0,
 ) -> Tensor:
     """``F.avg_pool{axes}d`` over the last ``axes`` dims (1 to 3) of f32 or bf16,
-    with the padding counted (torch's default); no ``ceil_mode``. Raises
-    ``ValueError`` where :func:`supports_pooling` is false."""
+    with the padding counted (torch's default); no ``ceil_mode``.
+    Denormal bf16 values may become 0. Raises ``ValueError`` where
+    :func:`supports_pooling` is false."""
     return _pool(x, axes, kernel, stride, padding, 1, 0.0, torch.add, _mean_row)

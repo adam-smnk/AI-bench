@@ -13,14 +13,13 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
-from .kernels import per_config
-
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
 
-@per_config(backend="mlir")
+# One output row per iteration.
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 1, 1]))
 def _pad_kernel(
     x: Tensor,
     low_d: hl.constexpr,
@@ -54,6 +53,9 @@ def _pad_kernel(
 # Inputs per run of a long row: a few dozen vectors, which are unrolled whole. Wider
 # values go through loops over parts of them, with masked tails.
 _RUN = 128
+# Elements a window may span in a run. The runtime-sized values of a run have a size
+# hint of 64 in Helion, and crops that leave fewer than 2 of those fail to trace.
+_MAX_RUN_REACH = 63
 
 # Least recently used bound kernels, evicted past _BOUND_SIZE.
 _BOUND: OrderedDict[tuple, object] = OrderedDict()
@@ -101,7 +103,7 @@ def pad_nd(
     x4 = x.view(n * c, *unit, *sizes)
     none = [0] * (3 - spatial)
     numbers = (*none, *low, *unit, *out_sizes, float(value))
-    return call_bound(_pad_kernel((1, 1, 1)), (x4,), numbers).view(n, c, *out_sizes)
+    return call_bound(_pad_kernel, (x4,), numbers).view(n, c, *out_sizes)
 
 
 def per_axis(value: int | Sequence[int], axes: int) -> tuple[int, ...]:
@@ -165,18 +167,28 @@ def call_bound(
     return bound_kernel((kernel, layouts, str(numbers), functions), bind)(*tensors)
 
 
+def has_inner_window(
+    n: int, kernel: int, stride: int, padding: int, dilation: int, out: int
+) -> bool:
+    """Whether any of the ``out`` windows along an axis of ``n`` elements lies inside
+    it, without padding."""
+    first = -(-padding // stride)
+    return first < out and first * stride - padding + (kernel - 1) * dilation < n
+
+
 def long_row(
     w: int, kernel: int, stride: int, padding: int, dilation: int, ow: int
 ) -> tuple[int, ...]:
     """How a long output row of ``ow`` is made in runs: outputs per run and of the
     last run, inputs under a run, the last run's first output and first input, and
-    how far its windows reach past the end. Zeros for a short row, made whole."""
+    how far its windows reach past the end. Zeros for a row made whole: a short one, or
+    a window too wide for a run."""
     run = max(16, _RUN // stride)
-    if ow < 3 * run or padding > run:
+    reach = (kernel - 1) * dilation + 1
+    if ow < 3 * run or padding > run or reach > _MAX_RUN_REACH:
         return (0,) * 6
     last = (ow // run - 1) * run
     start = last * stride - padding
-    reach = (kernel - 1) * dilation + 1
     missing = (ow - last - 1) * stride + reach - (w - start)
     return run, ow - last, (run - 1) * stride + reach, last, start, missing
 

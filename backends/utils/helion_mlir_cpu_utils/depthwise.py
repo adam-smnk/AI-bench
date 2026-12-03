@@ -7,8 +7,10 @@ out, and the ends of a padded row are extended in a copy of that row.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
+import helion
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
 from helion_mlir_backend import output_pool
@@ -16,9 +18,9 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
-from .kernels import per_config
 from .window import call_bound
 from .window import every
+from .window import has_inner_window
 from .window import long_row
 from .window import output_sizes
 from .window import part
@@ -26,6 +28,9 @@ from .window import per_axis
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+# Taps of a window, all in one expression: more take long to compile.
+_MAX_TAPS = 128
 
 
 def _taps(
@@ -51,7 +56,8 @@ def _taps(
     return total
 
 
-@per_config(backend="mlir")
+# One output row per iteration.
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 1, 1]))
 def _depthwise_kernel(
     x: Tensor,
     weight: Tensor,
@@ -67,6 +73,9 @@ def _depthwise_kernel(
     oh: hl.constexpr,
     ow: hl.constexpr,
     whole: hl.constexpr,
+    looped: hl.constexpr,
+    UH: hl.constexpr,
+    BH: hl.constexpr,
     RUN: hl.constexpr,
     LAST: hl.constexpr,
     span: hl.constexpr,
@@ -76,7 +85,9 @@ def _depthwise_kernel(
 ) -> Tensor:
     """``x`` ``[N, C, H, W]`` with the f32 ``weight`` ``[C, KH, KW]`` and ``bias``
     ``[C, 1]``, as ``[N, C, oh, ow]``. ``whole``: positions of a window in a padded
-    row, before the stride. The runs of a long row: ``window.long_row``."""
+    row, before the stride. Rows ``looped`` or more inside the tensor take the ``UH``
+    input rows from ``-BH`` on in one expression, the others in a loop. The runs of a
+    long row: ``window.long_row``."""
     n, c, h, w = x.shape
     hl.specialize(h)
     hl.specialize(w)
@@ -84,11 +95,12 @@ def _depthwise_kernel(
     for tn, tc, th in hl.tile([n, c, oh]):
         top = th.begin * SH - PH
         b = bias[tc.begin, :]
-        if min(top, h - 1 - (KH - 1) * DH - top) >= 0:
+        if min(top, h - 1 - (KH - 1) * DH - top) >= looped:
+            row = th.begin * SH - BH
             if RUN:
                 a = _taps(
                     None,
-                    x[tn.begin, tc.begin, top, 0 : span - PW],
+                    x[tn.begin, tc.begin, row, 0 : span - PW],
                     span - PW,
                     weight[tc.begin, 0, :],
                     KW,
@@ -96,11 +108,11 @@ def _depthwise_kernel(
                     0,
                     DW,
                 )
-                if KH > 1:
-                    for ah in hl.static_range(1, KH):
+                if UH > 1:
+                    for ah in hl.static_range(1, UH):
                         a = _taps(
                             a,
-                            x[tn.begin, tc.begin, top + ah * DH, 0 : span - PW],
+                            x[tn.begin, tc.begin, row + ah * DH, 0 : span - PW],
                             span - PW,
                             weight[tc.begin, ah, :],
                             KW,
@@ -116,7 +128,7 @@ def _depthwise_kernel(
                     for tx in hl.tile(i, i + span, block_size=span):
                         v = _taps(
                             None,
-                            x[tn.begin, tc.begin, top, tx],
+                            x[tn.begin, tc.begin, row, tx],
                             span,
                             weight[tc.begin, 0, :],
                             KW,
@@ -124,11 +136,11 @@ def _depthwise_kernel(
                             0,
                             DW,
                         )
-                        if KH > 1:
-                            for vh in hl.static_range(1, KH):
+                        if UH > 1:
+                            for vh in hl.static_range(1, UH):
                                 v = _taps(
                                     v,
-                                    x[tn.begin, tc.begin, top + vh * DH, tx],
+                                    x[tn.begin, tc.begin, row + vh * DH, tx],
                                     span,
                                     weight[tc.begin, vh, :],
                                     KW,
@@ -141,7 +153,7 @@ def _depthwise_kernel(
                         ).to(x.dtype)
                 z = _taps(
                     None,
-                    x[tn.begin, tc.begin, top, start:w],
+                    x[tn.begin, tc.begin, row, start:w],
                     w - start,
                     weight[tc.begin, 0, :],
                     KW,
@@ -149,11 +161,11 @@ def _depthwise_kernel(
                     missing,
                     DW,
                 )
-                if KH > 1:
-                    for zh in hl.static_range(1, KH):
+                if UH > 1:
+                    for zh in hl.static_range(1, UH):
                         z = _taps(
                             z,
-                            x[tn.begin, tc.begin, top + zh * DH, start:w],
+                            x[tn.begin, tc.begin, row + zh * DH, start:w],
                             w - start,
                             weight[tc.begin, zh, :],
                             KW,
@@ -167,7 +179,7 @@ def _depthwise_kernel(
             else:
                 r = _taps(
                     None,
-                    x[tn.begin, tc.begin, top, :],
+                    x[tn.begin, tc.begin, row, :],
                     w,
                     weight[tc.begin, 0, :],
                     KW,
@@ -175,11 +187,11 @@ def _depthwise_kernel(
                     PW,
                     DW,
                 )
-                if KH > 1:
-                    for rh in hl.static_range(1, KH):
+                if UH > 1:
+                    for rh in hl.static_range(1, UH):
                         r = _taps(
                             r,
-                            x[tn.begin, tc.begin, top + rh * DH, :],
+                            x[tn.begin, tc.begin, row + rh * DH, :],
                             w,
                             weight[tc.begin, rh, :],
                             KW,
@@ -220,8 +232,8 @@ def supports_depthwise(
     dilation: int | Sequence[int] = 1,
 ) -> bool:
     """Whether :func:`depthwise_nd` can convolve ``x``: ``[N, C, *S]`` with 1 or 2
-    spatial dims, f32 or bf16, on the CPU and not empty, one filter per channel and
-    numeric padding."""
+    spatial dims, f32 or bf16, on the CPU and not empty, one filter per channel of at
+    most ``_MAX_TAPS`` taps and numeric padding."""
     axes = x.dim() - 2
     if (
         axes not in (1, 2)
@@ -238,6 +250,7 @@ def supports_depthwise(
     stride, padding, dilation = (per_axis(v, axes) for v in (stride, padding, dilation))
     return (
         min(kernel + stride + dilation) > 0
+        and math.prod(kernel) <= _MAX_TAPS
         and min(padding) >= 0
         and min(output_sizes(x.shape[2:], kernel, stride, padding, dilation)) > 0
     )
@@ -267,6 +280,12 @@ def depthwise_nd(
     out = output_sizes(sizes, kernel, stride, padding, dilation)
     unit, none = (1,) * (2 - axes), (0,) * (2 - axes)
     reach = (kernel[-1] - 1) * dilation[-1]
+    axis = tuple(zip(sizes, kernel, stride, padding, dilation, out, strict=True))
+    rows, runs = (0, (1, *kernel)[-2], (0, *padding)[-2]), long_row(*axis[-1])
+    if axes == 2 and not has_inner_window(*axis[0]):
+        # All output rows take the loop over the window's rows: none is this far
+        # inside. The expression not taken reads one row at a valid position.
+        rows, runs = (max(sizes), 1, 0), (0,) * 6
     numbers = (
         *(*unit, *kernel),
         *(*unit, *stride),
@@ -274,13 +293,12 @@ def depthwise_nd(
         *(*unit, *dilation),
         *(*unit, *out),
         sizes[-1] + 2 * padding[-1] - reach,
-        *long_row(
-            sizes[-1], kernel[-1], stride[-1], padding[-1], dilation[-1], out[-1]
-        ),
+        *rows,
+        *runs,
     )
     x = x.contiguous().view(n, c, *unit, *sizes)
     weight = weight.detach().to(torch.float32).contiguous()
     weight = weight.view(c, *unit, *kernel)
     bias = x.new_zeros(c, dtype=torch.float32) if bias is None else bias.detach()
     tensors = (x, weight, bias.to(torch.float32).view(c, 1))
-    return call_bound(_depthwise_kernel((1, 1, 1)), tensors, numbers).view(n, c, *out)
+    return call_bound(_depthwise_kernel, tensors, numbers).view(n, c, *out)

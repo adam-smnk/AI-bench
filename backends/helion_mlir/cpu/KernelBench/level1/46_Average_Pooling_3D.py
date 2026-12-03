@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 
 from helion_mlir_cpu_utils import avg_pool_nd
-from helion_mlir_cpu_utils import in_format_of
 from helion_mlir_cpu_utils import supports_pooling
 
 
@@ -16,4 +15,4 @@ class Model(nn.Module):
         window = (pool.kernel_size, pool.stride, pool.padding)
         if not supports_pooling(x, 3, *window):
             return pool(x)
-        return in_format_of(x, avg_pool_nd(x, 3, *window))
+        return avg_pool_nd(x, 3, *window)
