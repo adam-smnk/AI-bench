@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from .conv import ConvCache
+from .conv import conv_nd
+from .conv import correlation
+from .conv import pack_taps
+from .conv import tap_gemm
+from .conv import taps_layout
 from .elementwise import leaky_relu
 from .elementwise import relu
 from .elementwise import scalar_mul
@@ -33,14 +39,18 @@ from .reduction import matvec
 from .reduction import row_dot
 from .reduction import row_sum
 from .reduction import supports_matvec
+from .window import pad_nd
 
 __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
     "AffineLinearCache",
+    "ConvCache",
     "LinearCache",
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
+    "conv_nd",
+    "correlation",
     "group_norm",
     "identity_epilogue",
     "leaky_relu",
@@ -57,6 +67,8 @@ __all__ = [
     "pack_b_blocked_vnni",
     "pack_b_blocked_vnni_t",
     "pack_b_vnni_t",
+    "pack_taps",
+    "pad_nd",
     "per_config",
     "relu",
     "row_dot",
@@ -66,4 +78,6 @@ __all__ = [
     "supports",
     "supports_matvec",
     "tall_output_tiles",
+    "tap_gemm",
+    "taps_layout",
 ]
