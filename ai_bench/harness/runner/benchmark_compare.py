@@ -9,6 +9,7 @@ from typing import Optional
 import torch
 
 from ai_bench.harness import core as ai_hc
+from ai_bench.harness.runner import DEFAULT_SUITE
 from ai_bench.harness.runner import KernelBenchRunner
 from ai_bench.harness.runner.config import FlopsUnit
 from ai_bench.harness.runner.config import MemBwUnit
@@ -98,9 +99,19 @@ def set_all_seeds(seed: int) -> None:
         pass
 
 
+def _describe_output(output) -> str:
+    """Short description of an output for log messages."""
+    if isinstance(output, (tuple, list)):
+        return f"{type(output).__name__} of length {len(output)}"
+    return type(output).__name__
+
+
 def check_correctness(original_output, optimized_output, rtol, atol) -> bool:
     """
-    Compare two output tensors and check correctness.
+    Compare two outputs and check correctness.
+
+    Multiple outputs (tuples or lists, possibly nested) are compared element
+    by element; a different structure or length is a failure.
 
     Args:
         original_output: Output from original kernel
@@ -112,11 +123,37 @@ def check_correctness(original_output, optimized_output, rtol, atol) -> bool:
         True if outputs match within tolerance
     """
 
-    # Handle tuple outputs (some models return multiple tensors)
-    if isinstance(original_output, tuple):
-        original_output = original_output[0]
-    if isinstance(optimized_output, tuple):
-        optimized_output = optimized_output[0]
+    # Handle multiple outputs (some models return several tensors)
+    seq = (tuple, list)
+    if isinstance(original_output, seq) or isinstance(optimized_output, seq):
+        if not (
+            isinstance(original_output, seq)
+            and isinstance(optimized_output, seq)
+            and len(original_output) == len(optimized_output)
+        ):
+            logger.warning(
+                "Output structure mismatch: "
+                f"original={_describe_output(original_output)}, "
+                f"optimized={_describe_output(optimized_output)}"
+            )
+            return False
+        # Compare all elements, so that every mismatch is reported.
+        results = [
+            check_correctness(orig, opt, rtol, atol)
+            for orig, opt in zip(original_output, optimized_output)
+        ]
+        return all(results)
+
+    if not (
+        isinstance(original_output, torch.Tensor)
+        and isinstance(optimized_output, torch.Tensor)
+    ):
+        logger.warning(
+            "Output type mismatch: "
+            f"original={_describe_output(original_output)}, "
+            f"optimized={_describe_output(optimized_output)}"
+        )
+        return False
 
     # Check shapes
     if original_output.shape != optimized_output.shape:
@@ -137,6 +174,18 @@ def check_correctness(original_output, optimized_output, rtol, atol) -> bool:
     if torch.isinf(optimized_output).any() and not torch.isinf(original_output).any():
         logger.warning("Optimized output contains Inf values not present in original")
         return False
+
+    # Integer and boolean outputs have to be equal.
+    outputs = (original_output, optimized_output)
+    if not any(out.is_floating_point() or out.is_complex() for out in outputs):
+        mismatched = (original_output != optimized_output).sum().item()
+        if mismatched or original_output.dtype != optimized_output.dtype:
+            logger.warning(
+                f"Output mismatch: {mismatched}/{original_output.numel()} elements, "
+                f"dtypes {original_output.dtype} and {optimized_output.dtype}"
+            )
+            return False
+        return True
 
     # Compare values
     is_close = torch.allclose(original_output, optimized_output, rtol=rtol, atol=atol)
@@ -216,6 +265,7 @@ def benchmark_problem(
     dtype: str | None = None,
     flops_unit: FlopsUnit = FlopsUnit.TFLOPS,
     mem_bw_unit: MemBwUnit = MemBwUnit.GBS,
+    suite: str = DEFAULT_SUITE,
 ) -> dict:
     """Benchmark a specific problem across multiple backends.
 
@@ -234,6 +284,7 @@ def benchmark_problem(
         dtype: Run only variants whose problem-spec dtype matches this value.
         flops_unit: FLOPS unit to use for reporting.
         mem_bw_unit: Memory bandwidth unit to use for reporting.
+        suite: Problem suite, the name of its spec directory.
     Returns:
         Dictionary with benchmark results
     """
@@ -282,6 +333,7 @@ def benchmark_problem(
                     dtype=dtype,
                     flops_unit=flops_unit,
                     mem_bw_unit=mem_bw_unit,
+                    suite=suite,
                 )
 
                 spec_path = runner.specs / level / f"{kernel_name}.yaml"
@@ -392,7 +444,12 @@ def benchmark_problem(
 
                 # benchmark
                 kernel_stats = runner.benchmark_model(
-                    variants[variant_idx], model, inputs
+                    variants[variant_idx],
+                    model,
+                    inputs,
+                    inplace=ai_hc.get_inplace_inputs(
+                        variants[variant_idx], spec_inputs, inputs
+                    ),
                 )
 
                 # Continue if desired configuration is not available or

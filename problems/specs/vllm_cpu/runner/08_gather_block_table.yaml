@@ -1,0 +1,72 @@
+# Block table of a step, gathered from the persistent one, for one KV cache
+# group. BLOCKS is the longest sequence over the block size of 128 tokens:
+# 131072 tokens for Llama-3.1 and Gemma-3, 40960 for Qwen3. A request holds up
+# to 32 blocks (4096 tokens).
+inputs:
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  table:
+    shape: [SLOTS, BLOCKS]
+    dtype: int32
+    range: [1, 100000]
+  num_blocks:
+    shape: [SLOTS]
+    dtype: int32
+    range: [1, HELD + 1]
+  batch:
+    shape: [ROWS + PADDING, BLOCKS]
+    dtype: int32
+    choices: [0]
+    inplace: true
+
+ci:
+  - params: [idx_mapping, table, num_blocks, batch]
+    dims:
+      - ROWS: 5
+        BLOCKS: 100
+        PADDING: 3
+        SLOTS: 32
+        HELD: 64
+      - ROWS: 1
+        BLOCKS: 1500
+        PADDING: 0
+        SLOTS: 32
+        HELD: 64
+      - ROWS: 17
+        BLOCKS: 64
+        PADDING: 0
+        SLOTS: 32
+        HELD: 64
+
+bench-cpu:
+  - params: [idx_mapping, table, num_blocks, batch]
+    dims:
+      - ROWS: 12
+        BLOCKS: 1024
+        PADDING: 0
+        SLOTS: 256
+        HELD: 32
+      - ROWS: 64
+        BLOCKS: 320
+        PADDING: 0
+        SLOTS: 256
+        HELD: 32
+      - ROWS: 64
+        BLOCKS: 1024
+        PADDING: 0
+        SLOTS: 256
+        HELD: 32
+      - ROWS: 200
+        BLOCKS: 320
+        PADDING: 0
+        SLOTS: 256
+        HELD: 32
+      - ROWS: 200
+        BLOCKS: 1024
+        PADDING: 0
+        SLOTS: 256
+        HELD: 32
+    mem_bytes: "2*ROWS*BLOCKS * 4"

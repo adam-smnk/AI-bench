@@ -1,0 +1,52 @@
+# Gated MLP: gate+up linear, SwiGLU, down linear. Bytes count the input,
+# the output and the weights, not the intermediate.
+inputs:
+  x:
+    shape: [ROWS, HIDDEN]
+    dtype: inherit
+
+inits:
+  - dim: HIDDEN
+  - dim: INTERMEDIATE
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        HIDDEN: 40
+        INTERMEDIATE: 72
+      - ROWS: 3
+        HIDDEN: 50
+        INTERMEDIATE: 90
+      - ROWS: 1
+        HIDDEN: 33
+        INTERMEDIATE: 49
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # Llama-3.1-8B.
+      - ROWS: 2048
+        HIDDEN: 4096
+        INTERMEDIATE: 14336
+      - ROWS: 64
+        HIDDEN: 4096
+        INTERMEDIATE: 14336
+      - ROWS: 12
+        HIDDEN: 4096
+        INTERMEDIATE: 14336
+      # Qwen3-4B.
+      - ROWS: 2048
+        HIDDEN: 2560
+        INTERMEDIATE: 9728
+      - ROWS: 64
+        HIDDEN: 2560
+        INTERMEDIATE: 9728
+      - ROWS: 12
+        HIDDEN: 2560
+        INTERMEDIATE: 9728
+    atol: 5.e-3 # outputs have std 0.2; intermediates rounded to bf16
+    flop: "6*ROWS*HIDDEN*INTERMEDIATE"
+    mem_bytes: "(2*ROWS*HIDDEN + 3*HIDDEN*INTERMEDIATE) * 2" # bf16

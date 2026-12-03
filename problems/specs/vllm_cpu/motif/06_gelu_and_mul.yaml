@@ -1,0 +1,31 @@
+# GeGLU activation (GELU, tanh approximation) on the output of the fused
+# gate+up linear: WIDTH = 2 * intermediate size.
+inputs:
+  x:
+    shape: [ROWS, WIDTH]
+    dtype: inherit
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        WIDTH: 80
+      - ROWS: 3
+        WIDTH: 150
+      - ROWS: 9
+        WIDTH: 56
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # Gemma-3-4B, intermediate size 10240.
+      - ROWS: 2048
+        WIDTH: 20480
+      - ROWS: 64
+        WIDTH: 20480
+      - ROWS: 12
+        WIDTH: 20480
+    atol: 2.e-2 # products of two unit-scale inputs; two bf16 roundings
+    mem_bytes: "(ROWS*WIDTH + ROWS*WIDTH/2) * 2" # bf16

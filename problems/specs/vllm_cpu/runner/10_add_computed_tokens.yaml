@@ -1,0 +1,44 @@
+# Computed tokens of every request, increased by its tokens in the step.
+inputs:
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  num_computed:
+    shape: [SLOTS]
+    dtype: int32
+    range: [0, 4096]
+    inplace: true
+  query_start_loc: # first token of every request in the step
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_QUERY + 1]
+    inits: [offsets]
+
+ci:
+  - params: [idx_mapping, num_computed, query_start_loc]
+    dims:
+      - ROWS: 5
+        SLOTS: 32
+        MAX_QUERY: 4
+      - ROWS: 1
+        SLOTS: 32
+        MAX_QUERY: 4
+      - ROWS: 17
+        SLOTS: 32
+        MAX_QUERY: 4
+
+bench-cpu:
+  - params: [idx_mapping, num_computed, query_start_loc]
+    dims:
+      - ROWS: 12
+        SLOTS: 256
+        MAX_QUERY: 8
+      - ROWS: 64
+        SLOTS: 256
+        MAX_QUERY: 8
+      - ROWS: 200
+        SLOTS: 256
+        MAX_QUERY: 8
+    mem_bytes: "ROWS * 24"

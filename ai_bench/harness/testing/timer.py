@@ -46,12 +46,17 @@ def _summarize(times: torch.Tensor) -> TimeStats:
     )
 
 
+def _no_reset() -> None:
+    """Default 'reset' for functions that leave their arguments unchanged."""
+
+
 def time_cpu(
     fn: Callable,
     args: tuple,
     warmup: int = 25,
     rep: int = 100,
     min_cache_nuke_mib: int = 0,
+    reset: Callable[[], None] = _no_reset,
 ) -> TimeStats:
     """Measure execution time of the provided function on CPU.
     Args:
@@ -60,6 +65,7 @@ def time_cpu(
         warmup: Warmup iterations
         rep: Measurement iterations
         min_cache_nuke_mib: Minimum memory size (in MiB) for a cache-nuking GEMM between timed iterations, or 0 to disable
+        reset: Called before every iteration, outside the measured time, e.g., to restore arguments that the function overwrites
     Returns:
         Runtime statistics in microseconds
     """
@@ -83,6 +89,7 @@ def time_cpu(
         nuke_c = torch.empty((n_layers, nuke_size, nuke_size), dtype=torch.bfloat16)
 
     for _ in range(warmup):
+        reset()
         fn(*args)
 
     try:
@@ -90,6 +97,7 @@ def time_cpu(
             for _ in range(rep):
                 if min_cache_nuke_mib > 0:
                     torch.bmm(nuke_a, nuke_b, out=nuke_c)
+                reset()
 
                 with record_function("profiled_fn"):
                     fn(*args)
@@ -108,6 +116,7 @@ def time_cpu(
         for _ in range(rep):
             if min_cache_nuke_mib > 0:
                 torch.bmm(nuke_a, nuke_b, out=nuke_c)
+            reset()
             start = pytime.perf_counter_ns()
             fn(*args)
             end = pytime.perf_counter_ns()
@@ -118,7 +127,12 @@ def time_cpu(
 
 
 def _time_gpu_wallclock(
-    device: torch.device, fn: Callable, args: tuple, warmup: int = 25, rep: int = 100
+    device: torch.device,
+    fn: Callable,
+    args: tuple,
+    warmup: int = 25,
+    rep: int = 100,
+    reset: Callable[[], None] = _no_reset,
 ) -> TimeStats:
     """Measure host wall-clock time of each call, with device synchronization
     before and after it.
@@ -129,12 +143,14 @@ def _time_gpu_wallclock(
 
     for _ in range(warmup):
         cache.zero_()
+        reset()
         fn(*args)
     torch.accelerator.synchronize()
 
     times = []
     for _ in range(rep):
         cache.zero_()
+        reset()
         # Drain the device so the timed region contains only this call.
         torch.accelerator.synchronize()
         start = pytime.perf_counter_ns()
@@ -148,7 +164,12 @@ def _time_gpu_wallclock(
 
 
 def _time_gpu_events(
-    device: torch.device, fn: Callable, args: tuple, warmup: int = 25, rep: int = 100
+    device: torch.device,
+    fn: Callable,
+    args: tuple,
+    warmup: int = 25,
+    rep: int = 100,
+    reset: Callable[[], None] = _no_reset,
 ) -> TimeStats:
     """Measure GPU-side execution time using device events.
 
@@ -167,6 +188,7 @@ def _time_gpu_events(
     # Warmup: load kernels and stabilize GPU state.
     for _ in range(warmup):
         cache.zero_()
+        reset()
         fn(*args)
     torch.accelerator.synchronize()
 
@@ -178,6 +200,7 @@ def _time_gpu_events(
     for i in range(rep):
         # Flush L2 cache.
         cache.zero_()
+        reset()
 
         # Fill GPU pipeline with a dummy untimed kernel.
         #
@@ -206,7 +229,12 @@ def _time_gpu_events(
 
 
 def time_gpu(
-    device: torch.device, fn: Callable, args: tuple, warmup: int = 25, rep: int = 100
+    device: torch.device,
+    fn: Callable,
+    args: tuple,
+    warmup: int = 25,
+    rep: int = 100,
+    reset: Callable[[], None] = _no_reset,
 ) -> TimeStats:
     """Measure execution time of the provided function on GPU.
 
@@ -222,6 +250,7 @@ def time_gpu(
         args: Arguments to pass to the function
         warmup: Warmup iterations
         rep: Measurement iterations
+        reset: Called before every iteration, outside the measured time
     Returns:
         Runtime statistics in microseconds
     """
@@ -232,9 +261,11 @@ def time_gpu(
 
     mode = os.environ.get("AIBENCH_GPU_TIMER", "wallclock").lower()
     if mode == "wallclock":
-        return _time_gpu_wallclock(device, fn, args, warmup=warmup, rep=rep)
+        return _time_gpu_wallclock(
+            device, fn, args, warmup=warmup, rep=rep, reset=reset
+        )
     if mode == "events":
-        return _time_gpu_events(device, fn, args, warmup=warmup, rep=rep)
+        return _time_gpu_events(device, fn, args, warmup=warmup, rep=rep, reset=reset)
     raise ValueError(f"Invalid timer mode: {mode}")
 
 
@@ -245,6 +276,7 @@ def time(
     rep: int = 100,
     min_cache_nuke_mib: int = 0,
     device: torch.device | None = None,
+    reset: Callable[[], None] = _no_reset,
 ) -> TimeStats:
     """Measure execution time of the provided function.
     Args:
@@ -254,13 +286,19 @@ def time(
         rep: Measurement iterations
         min_cache_nuke_mib: Minimum memory size (in MiB) for a cache-nuking GEMM between timed iterations on CPU, or 0 to disable
         device: Device type to use
+        reset: Called before every iteration, outside the measured time, e.g., to restore arguments that the function overwrites
     Returns:
         Runtime statistics in microseconds
     """
     if not device or device.type == "cpu":
         return time_cpu(
-            fn, args, warmup=warmup, rep=rep, min_cache_nuke_mib=min_cache_nuke_mib
+            fn,
+            args,
+            warmup=warmup,
+            rep=rep,
+            min_cache_nuke_mib=min_cache_nuke_mib,
+            reset=reset,
         )
     if device.type == "xpu" or device.type == "cuda":
-        return time_gpu(device, fn, args, warmup=warmup, rep=rep)
+        return time_gpu(device, fn, args, warmup=warmup, rep=rep, reset=reset)
     raise ValueError(f"Unsupported device for timing: {device.type}")
