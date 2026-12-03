@@ -1,8 +1,9 @@
-"""Matrix-vector product (gemv) on Helion's MLIR backend.
+"""Reductions on Helion's MLIR backend: matrix-vector products (gemv) and sums
+over rows and columns, reductions over any dimension but the last, and sums of an
+elementwise term of two tensors.
 
-A memory-bound row reduction: each tile of rows multiplies its K-wide slices
-by the vector's and sums them, in f32. No matrix unit: a gemv reads every
-element of A once, so its speed is A's bandwidth.
+They read every element once and use no matrix unit, so on large inputs their
+speed is the memory's bandwidth.
 """
 
 from __future__ import annotations
@@ -215,7 +216,8 @@ def row_dot(
 
 # Columns per tile: the running values of a tile stay in L1.
 _REDUCE_COLUMNS = 4096
-# Rows per inner running sum: two short chains of adds round less than a long one.
+# Rows per f32 running sum. The groups' sums are added in f64, so the rounding
+# error doesn't grow with the number of rows.
 _REDUCE_GROUP = 32
 
 
@@ -240,18 +242,18 @@ def _reduce_middle_kernel(
     reduce_rows: Callable[[Tensor], Tensor],
     combine: Callable[[Tensor, Tensor], Tensor],
     unit: hl.constexpr,
-    scale: hl.constexpr,
+    divisor: hl.constexpr,
 ) -> Tensor:
-    """``[B, M, N]`` reduced over M, in f32, times ``scale``, as ``[B, N]``. Each
-    batch entry is split into ``parts`` of ``rows`` rows for the threads, and a part into
-    groups of ``chain`` rows."""
+    """``[B, M, N]`` reduced over M, over ``divisor``, as ``[B, N]``. Each batch
+    entry is split into ``parts`` of ``rows`` rows for the threads, and a part into
+    groups of ``chain`` rows, reduced in f32 and combined in f64."""
     b, m, n = x.shape
     hl.specialize(m)
     hl.specialize(n)
-    partial = torch.empty([b, parts, n], dtype=torch.float32, device=x.device)
+    partial = torch.empty([b, parts, n], dtype=torch.float64, device=x.device)
     out = output_pool.empty([b, n], dtype=x.dtype, device=x.device)
     for tile_b, tile_p, tile_n in hl.tile([b, parts, n]):
-        acc = hl.full([tile_b, tile_n], unit, dtype=torch.float32)
+        acc = hl.full([tile_b, tile_n], unit, dtype=torch.float64)
         begin = tile_p.begin * rows
         end = min(begin + rows, m)
         for group in hl.grid((rows + chain - 1) // chain):
@@ -259,12 +261,12 @@ def _reduce_middle_kernel(
             inner = hl.full([tile_b, tile_n], unit, dtype=torch.float32)
             for i in hl.grid(start, min(start + chain, end)):
                 inner = combine(inner, x[tile_b, i, tile_n].to(torch.float32))
-            acc = combine(acc, inner)
+            acc = combine(acc, inner.to(torch.float64))
         partial[tile_b, tile_p, tile_n] = acc[:, None, :]
     hl.barrier()
     for tile_b, tile_n in hl.tile([b, n]):
         total = reduce_rows(partial[tile_b, :, tile_n])
-        out[tile_b, tile_n] = (total * scale).to(x.dtype)
+        out[tile_b, tile_n] = (total / divisor).to(x.dtype)
     return out
 
 
@@ -351,7 +353,7 @@ def supports_reduce_dim(x: Tensor, dim: int) -> bool:
 
 def reduce_dim(x: Tensor, dim: int, kind: str, *, keepdim: bool = False) -> Tensor:
     """``sum``, ``mean``, ``amax``, ``amin``, ``argmax`` or ``argmin`` of ``x`` over
-    ``dim``, in f32. NaN, and the first of equal values, win as in torch."""
+    ``dim``. NaN, and the first of equal values, win as in torch."""
     if not supports_reduce_dim(x, dim):
         raise ValueError(
             f"reduce_dim() does not support dim {dim} of {tuple(x.shape)} {x.dtype} "
@@ -372,7 +374,7 @@ def reduce_dim(x: Tensor, dim: int, kind: str, *, keepdim: bool = False) -> Tens
         out = kernel(x3, *split, better, hl.constexpr(unit))
     else:
         over_parts, combine, unit = _REDUCTIONS[kind]
-        scale = 1.0 / m if kind == "mean" else 1.0
+        divisor = float(m) if kind == "mean" else 1.0
         kernel = _reduce_middle_kernel(block_sizes)
         out = kernel(
             x3,
@@ -381,7 +383,7 @@ def reduce_dim(x: Tensor, dim: int, kind: str, *, keepdim: bool = False) -> Tens
             over_parts,
             combine,
             hl.constexpr(unit),
-            hl.constexpr(scale),
+            hl.constexpr(divisor),
         )
     return out.view(*outer, *((1,) if keepdim else ()), *inner)
 
@@ -397,13 +399,10 @@ def _pair_sum_kernel(
     term: Callable[[Tensor, Tensor], Tensor],
     chunks: hl.constexpr,
     size: hl.constexpr,
-    whole: hl.constexpr,
     divisor: hl.constexpr,
 ) -> Tensor:
     """The f32 sum of ``term(a, b)`` over two ``[N]``, over ``divisor``, as ``[1]``:
-    a running sum per lane of a chunk of ``size`` elements, then the chunks in f64.
-    The partial tile from ``whole`` on is masked: its padding would enter the sum,
-    as ``term`` of two zeros need not be 0."""
+    a running sum per lane of a chunk of ``size`` elements, then the chunks in f64."""
     (n,) = a.shape
     hl.specialize(n)
     lanes = hl.register_block_size(size)
@@ -411,17 +410,13 @@ def _pair_sum_kernel(
     out = torch.empty([1], dtype=a.dtype, device=a.device)
     for chunk in hl.grid(chunks):
         acc = hl.zeros([lanes], dtype=torch.float32)
-        end = min((chunk + 1) * size, whole)
+        end = min((chunk + 1) * size, n)
         for tile in hl.tile(chunk * size, end, block_size=lanes):
             acc = acc + term(a[tile].to(torch.float32), b[tile].to(torch.float32))
         partial[chunk] = acc.sum()
     hl.barrier()
     for i in hl.grid(1):
         total = partial[:].to(torch.float64).sum()
-        for tile in hl.tile(whole, n, block_size=lanes):
-            rest = term(a[tile].to(torch.float32), b[tile].to(torch.float32))
-            rest = torch.where(tile.index < n, rest, 0.0)
-            total = total + rest.to(torch.float64).sum()
         out[i] = (total / divisor).to(a.dtype)
     return out
 
@@ -464,6 +459,5 @@ def pair_sum(
         term,
         hl.constexpr(-(-n // size)),
         hl.constexpr(size),
-        hl.constexpr(n // _MEAN_LANES * _MEAN_LANES),
         hl.constexpr(float(divisor)),
     ).view(())

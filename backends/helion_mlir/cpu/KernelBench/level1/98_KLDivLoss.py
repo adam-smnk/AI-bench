@@ -1,13 +1,28 @@
+import math
+
 import torch
 import torch.nn as nn
 
 from helion_mlir_cpu_utils import pair_sum
 from helion_mlir_cpu_utils import supports_pair_sum
 
+# The smallest normal f32, 2**24 and its logarithm.
+_MIN_NORMAL = 2.0**-126
+_SCALE = 2.0**24
+_LOG_SCALE = math.log(_SCALE)
+
+
+def _log(p: torch.Tensor) -> torch.Tensor:
+    """``log`` of an f32 tile that may hold denormals, as a softmax's output does:
+    MLIR's vector approximation takes them all for the smallest normal number."""
+    scaled = torch.log(p * _SCALE) - _LOG_SCALE
+    return torch.where(p < _MIN_NORMAL, scaled, torch.log(p))
+
 
 def _term(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    # A denormal target contributes nothing at f32's precision, whatever its log.
     entropy = torch.where(t == 0, 0.0, t * torch.log(t))
-    return entropy - t * torch.log(p)
+    return entropy - t * _log(p)
 
 
 class Model(nn.Module):
@@ -19,4 +34,5 @@ class Model(nn.Module):
             return torch.nn.functional.kl_div(
                 torch.log(predictions), targets, reduction="batchmean"
             )
-        return pair_sum(predictions, targets, _term, predictions.shape[0])
+        batch = predictions.shape[0] if predictions.dim() else 1
+        return pair_sum(predictions, targets, _term, batch)

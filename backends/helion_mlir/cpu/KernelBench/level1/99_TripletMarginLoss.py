@@ -43,7 +43,8 @@ def _triplet_loss(
 class Model(nn.Module):
     def __init__(self, margin: float = 1.0):
         super().__init__()
-        self.margin = margin
+        # Refuses a margin that isn't positive, as the reference.
+        self.loss_fn = nn.TripletMarginLoss(margin=margin)
 
     def forward(
         self, anchor: torch.Tensor, positive: torch.Tensor, negative: torch.Tensor
@@ -57,9 +58,13 @@ class Model(nn.Module):
             or a.shape[0] == 0
             or a.shape[1] < 2
         ):
-            return torch.nn.functional.triplet_margin_loss(a, p, n, margin=self.margin)
-        # 256 lanes: 16 registers of running sums hide the latency of an add.
+            return self.loss_fn(a, p, n)
+        # 256 lanes for each of the two running sums: 16 registers hide the latency
+        # of an add.
         kernel = _triplet_loss((min(a.shape[1], 256),))
         return kernel(
-            a.contiguous(), p.contiguous(), n.contiguous(), hl.constexpr(self.margin)
+            a.contiguous(),
+            p.contiguous(),
+            n.contiguous(),
+            hl.constexpr(self.loss_fn.margin),
         ).view(())

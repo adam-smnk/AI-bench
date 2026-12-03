@@ -898,16 +898,24 @@ def test_gemm_sum_integer_inputs_raise_as_the_reference(dtype, gemm_sum_rewrite)
 def _loss_case(key, shape, dtype):
     torch.manual_seed(0)
     x, y, z = (torch.rand(shape, dtype=torch.float32) for _ in range(3))
+    row = torch.arange(shape[0])[:, None]
     if key.endswith("95_CrossEntropyLoss"):
         target = torch.randint(0, shape[1], shape[:1])
         target[1] = -100  # ignored, as by the reference
-        return (), [(4 * x).to(dtype), target]
+        # Exponentials of either sign overflow or vanish without the row's maximum.
+        x = 4 * x + torch.where(row % 2 == 0, -100.0, 100.0)
+        return (), [x.to(dtype), target]
     if key.endswith("98_KLDivLoss"):
         p, t = x.softmax(-1), y.softmax(-1)
         t[0, 1] = 0.0  # contributes 0, not 0 * log(0)
         return (), [p.to(dtype), t.to(dtype)]
     if key.endswith("99_TripletMarginLoss"):
-        return (1.0,), [x.to(dtype), y.to(dtype), z.to(dtype)]
+        # Rows whose loss is clamped, rows where the distance to the positive is
+        # only the eps, and random ones.
+        y = torch.where(row % 3 == 1, x, y)
+        near = x + 0.2 / shape[1] ** 0.5
+        z = torch.where(row % 3 == 0, x + 3 * z, torch.where(row % 3 == 1, near, z))
+        return (0.25,), [x.to(dtype), y.to(dtype), z.to(dtype)]
     if key.endswith("100_HingeLoss"):
         target = torch.randint(0, 2, shape[1:]).to(dtype) * 2 - 1
         return (), [(3 * x - 1).to(dtype), target]
@@ -948,5 +956,78 @@ def test_losses_over_partial_tiles(key, dtype):
 @kernel_test
 def test_cross_entropy_refuses_targets_out_of_range():
     _, model = _pair("level1/95_CrossEntropyLoss", (), torch.float32)
-    with pytest.raises(IndexError, match="out of bounds"):
-        model(torch.rand(4, 8), torch.tensor([0, 8, 1, 2]))
+    for target in (8, -1):
+        with pytest.raises(IndexError, match="out of bounds"):
+            model(torch.rand(4, 8), torch.tensor([0, target, 1, 2]))
+
+
+@kernel_test
+def test_kl_div_of_denormal_and_scalar_predictions():
+    """A sharp softmax has f32 denormals: their logarithm is not that of the
+    smallest normal number (33.638 instead of 33.651)."""
+    ref, model = _pair("level1/98_KLDivLoss", (), torch.float32)
+    torch.manual_seed(0)
+    p = (torch.randn(64, 64) * 16).softmax(-1).clamp_min(1e-44)  # no zeros
+    t = torch.rand(64, 64).softmax(-1)
+    assert ((p > 0) & (p < torch.finfo(torch.float32).tiny)).any()
+    assert _error(model(p, t), ref.double()(p.double(), t.double())) < 1e-6
+    scalars = torch.tensor(0.25), torch.tensor(0.5)
+    torch.testing.assert_close(model(*scalars), ref(*scalars))
+
+
+def test_triplet_loss_refuses_a_margin_that_is_not_positive():
+    for margin in (0.0, -1.0):
+        with pytest.raises(ValueError, match="margin"):
+            _pair("level1/99_TripletMarginLoss", (margin,), torch.float32)
+
+
+def _same(out, expected, exact):
+    assert out.shape == expected.shape
+    assert out.dtype == expected.dtype
+    tolerance = 0.0 if exact else 1e-6
+    assert (out.double() - expected.double()).abs().max() <= (
+        tolerance * expected.double().abs().max()
+    )
+
+
+# The dim the kernel reduces or scans, and one that falls back to torch.
+@pytest.mark.parametrize(
+    ("key", "shape", "dims", "exact"),
+    [
+        ("level1/47_Sum_reduction_over_a_dimension", (3, 20, 17), (1, 2), False),
+        ("level1/48_Mean_reduction_over_a_dimension", (3, 20, 17), (1, 2), False),
+        ("level1/49_Max_reduction_over_a_dimension", (3, 20, 17), (1, 2), True),
+        ("level1/51_Argmax_over_a_dimension", (3, 20, 17), (1, 2), True),
+        ("level1/52_Argmin_over_a_dimension", (3, 20, 17), (1, 2), True),
+        ("level1/53_Min_reduction_over_a_dimension", (3, 20, 17), (1, 2), True),
+        ("level1/89_cumsum", (5, 19), (1, 0), False),
+        ("level1/90_cumprod", (5, 19), (1, 0), False),
+        ("level1/91_cumsum_reverse", (5, 19), (1, 0), False),
+        ("level1/92_cumsum_exclusive", (5, 19), (1, 0), False),
+        ("level1/93_masked_cumsum", (5, 19), (1, 0), False),
+    ],
+)
+@kernel_test
+def test_reductions_and_scans_as_the_reference(key, shape, dims, exact):
+    torch.manual_seed(0)
+    args = [torch.randn(shape)]
+    if key.endswith("93_masked_cumsum"):
+        args.append(torch.rand(shape) > 0.5)
+    for dim in dims:
+        ref, model = _pair(key, (dim,), torch.float32)
+        _same(model(*args), ref(*args), exact)
+
+
+@kernel_test
+def test_new_gelu_of_any_rank_and_dtype():
+    """minGPT calls it on ``[B, T, C]``; other dtypes run the reference's ops."""
+    ref, model = _pair("level1/88_MinGPTNewGelu", (), torch.float32)
+    torch.manual_seed(0)
+    x = torch.rand(2, 3, 40) * 4 - 2
+    exact = ref(x.double())
+    out = model(x)
+    assert out.shape == x.shape
+    assert out.dtype == torch.float32
+    assert _error(out, exact) < 5e-7
+    for other in (x.double(), torch.tensor([[-1, 0, 2]])):
+        _same(model(other), ref(other), exact=False)

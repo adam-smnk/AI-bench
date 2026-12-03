@@ -1,6 +1,6 @@
 """Prefix sums and products along rows on Helion's MLIR backend.
 
-Values accumulate in f64, as torch's CPU scans do, and are rounded once per
+Values accumulate in f64, for f32 and bf16 inputs alike, and are rounded once per
 output element.
 """
 
@@ -15,8 +15,7 @@ from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
-# Elements per step: one register of the f64 values. The f32 output then goes out
-# in half cache lines.
+# Elements per step: what a 512-bit register holds in f64.
 _LANES = 8
 
 
