@@ -15,7 +15,7 @@ def logprob_token_ids(
     idx_mapping: Tensor,
     num_token_ids: Tensor,
     token_ids: Tensor,
-    num_cols: int,
+    num_cols: hl.constexpr,
 ) -> tuple[Tensor, Tensor]:
     rows, num_topk = topk_ids.shape
     ids = torch.empty([rows, 1 + num_cols], dtype=torch.int64, device=sampled.device)
