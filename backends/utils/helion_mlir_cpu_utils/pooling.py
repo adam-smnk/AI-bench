@@ -115,7 +115,9 @@ def _pool_kernel(
     oh: hl.constexpr,
     ow: hl.constexpr,
     init: hl.constexpr,
-    unroll: hl.constexpr,
+    looped: hl.constexpr,
+    UD: hl.constexpr,
+    UH: hl.constexpr,
     RUN: hl.constexpr,
     LAST: hl.constexpr,
     span: hl.constexpr,
@@ -130,7 +132,8 @@ def _pool_kernel(
     combined row to the output row. A long output row (``RUN`` not 0) is made in
     runs of ``RUN`` outputs from the ``span`` inputs under them, the last one of
     ``LAST``, from output ``last`` and input ``start`` on, with windows that reach
-    ``missing`` elements past the end."""
+    ``missing`` elements past the end. Rows ``looped`` or more inside the tensor take
+    the ``UD x UH`` input rows in one expression, the others in a loop."""
     p, d, h, w = x.shape
     hl.specialize(d)
     hl.specialize(h)
@@ -144,11 +147,11 @@ def _pool_kernel(
             th.begin * SH - PH,
             h - 1 + PH - (KH - 1) * DH - th.begin * SH,
         )
-        if unroll * inside - (1 - unroll) >= 0:
+        if inside >= looped:
             if RUN:
                 a = hl.full([span - PW], init, dtype=torch.float32)
-                for ad in hl.static_range(KD):
-                    for ah in hl.static_range(KH):
+                for ad in hl.static_range(UD):
+                    for ah in hl.static_range(UH):
                         arow = x[
                             tp.begin,
                             td.begin * SD + ad * DD - PD,
@@ -163,8 +166,8 @@ def _pool_kernel(
                     i = to.begin * SW - PW
                     for tx in hl.tile(i, i + span, block_size=span):
                         v = hl.full([tx], init, dtype=torch.float32)
-                        for vd in hl.static_range(KD):
-                            for vh in hl.static_range(KH):
+                        for vd in hl.static_range(UD):
+                            for vh in hl.static_range(UH):
                                 vrow = x[
                                     tp.begin,
                                     td.begin * SD + vd * DD - PD,
@@ -176,8 +179,8 @@ def _pool_kernel(
                             v, span, KW, SW, 0, 0, DW, RUN, KD * KH * KW
                         ).to(x.dtype)
                 z = hl.full([w - start], init, dtype=torch.float32)
-                for zd in hl.static_range(KD):
-                    for zh in hl.static_range(KH):
+                for zd in hl.static_range(UD):
+                    for zh in hl.static_range(UH):
                         zrow = x[
                             tp.begin,
                             td.begin * SD + zd * DD - PD,
@@ -190,8 +193,8 @@ def _pool_kernel(
                 ).to(x.dtype)
             else:
                 r = hl.full([w], init, dtype=torch.float32)
-                for rd in hl.static_range(KD):
-                    for rh in hl.static_range(KH):
+                for rd in hl.static_range(UD):
+                    for rh in hl.static_range(UH):
                         rrow = x[
                             tp.begin,
                             td.begin * SD + rd * DD - PD,
@@ -271,9 +274,13 @@ def _pool(
     lead, sizes = x.shape[:-axes], tuple(map(int, x.shape[-axes:]))
     out = output_sizes(sizes, kernel, stride, padding, dilation)
     unit = (1,) * (3 - axes)
+    rows = (0, *unit, *kernel)[:-1]
     runs = long_row(
         sizes[-1], kernel[-1], stride[-1], padding[-1], dilation[-1], out[-1]
     )
+    if math.prod(kernel[:-1]) > _MAX_UNROLLED_ROWS:
+        # No output row is that far inside: all take the loop over the window's rows.
+        rows, runs = (max(sizes), 1, 1), (0,) * 6
     none = (0,) * (3 - axes)
     x4 = x.view(math.prod(lead), *unit, *sizes)
     args = (
@@ -288,7 +295,7 @@ def _pool(
         *unit,
         *out,
         init,
-        int(math.prod(kernel[:-1]) <= _MAX_UNROLLED_ROWS),
+        *rows,
         *runs,
     )
 

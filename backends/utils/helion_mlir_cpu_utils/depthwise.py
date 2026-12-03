@@ -95,19 +95,20 @@ def _depthwise_kernel(
                     0,
                     DW,
                 )
-                for ah in hl.static_range(1, KH):
-                    a = _taps(
-                        a,
-                        x[tn.begin, tc.begin, top + ah * DH, 0 : span - PW].to(
-                            torch.float32
-                        ),
-                        span - PW,
-                        weight[tc.begin, ah, :],
-                        KW,
-                        PW,
-                        0,
-                        DW,
-                    )
+                if KH > 1:
+                    for ah in hl.static_range(1, KH):
+                        a = _taps(
+                            a,
+                            x[tn.begin, tc.begin, top + ah * DH, 0 : span - PW].to(
+                                torch.float32
+                            ),
+                            span - PW,
+                            weight[tc.begin, ah, :],
+                            KW,
+                            PW,
+                            0,
+                            DW,
+                        )
                 out[tn.begin, tc.begin, th.begin, 0:RUN] = (
                     every(a, (RUN - 1) * SW + 1, SW, RUN) + b
                 ).to(x.dtype)
@@ -124,19 +125,20 @@ def _depthwise_kernel(
                             0,
                             DW,
                         )
-                        for vh in hl.static_range(1, KH):
-                            v = _taps(
-                                v,
-                                x[tn.begin, tc.begin, top + vh * DH, tx].to(
-                                    torch.float32
-                                ),
-                                span,
-                                weight[tc.begin, vh, :],
-                                KW,
-                                0,
-                                0,
-                                DW,
-                            )
+                        if KH > 1:
+                            for vh in hl.static_range(1, KH):
+                                v = _taps(
+                                    v,
+                                    x[tn.begin, tc.begin, top + vh * DH, tx].to(
+                                        torch.float32
+                                    ),
+                                    span,
+                                    weight[tc.begin, vh, :],
+                                    KW,
+                                    0,
+                                    0,
+                                    DW,
+                                )
                         out[tn.begin, tc.begin, th.begin, to] = (
                             every(v, (RUN - 1) * SW + 1, SW, RUN) + b
                         ).to(x.dtype)
@@ -150,17 +152,20 @@ def _depthwise_kernel(
                     missing,
                     DW,
                 )
-                for zh in hl.static_range(1, KH):
-                    z = _taps(
-                        z,
-                        x[tn.begin, tc.begin, top + zh * DH, start:w].to(torch.float32),
-                        w - start,
-                        weight[tc.begin, zh, :],
-                        KW,
-                        0,
-                        missing,
-                        DW,
-                    )
+                if KH > 1:
+                    for zh in hl.static_range(1, KH):
+                        z = _taps(
+                            z,
+                            x[tn.begin, tc.begin, top + zh * DH, start:w].to(
+                                torch.float32
+                            ),
+                            w - start,
+                            weight[tc.begin, zh, :],
+                            KW,
+                            0,
+                            missing,
+                            DW,
+                        )
                 out[tn.begin, tc.begin, th.begin, last:ow] = (
                     every(z, (LAST - 1) * SW + 1, SW, LAST) + b
                 ).to(x.dtype)
@@ -175,17 +180,18 @@ def _depthwise_kernel(
                     PW,
                     DW,
                 )
-                for rh in hl.static_range(1, KH):
-                    r = _taps(
-                        r,
-                        x[tn.begin, tc.begin, top + rh * DH, :].to(torch.float32),
-                        w,
-                        weight[tc.begin, rh, :],
-                        KW,
-                        PW,
-                        PW,
-                        DW,
-                    )
+                if KH > 1:
+                    for rh in hl.static_range(1, KH):
+                        r = _taps(
+                            r,
+                            x[tn.begin, tc.begin, top + rh * DH, :].to(torch.float32),
+                            w,
+                            weight[tc.begin, rh, :],
+                            KW,
+                            PW,
+                            PW,
+                            DW,
+                        )
                 out[tn.begin, tc.begin, th.begin, :] = (every(r, whole, SW, ow) + b).to(
                     x.dtype
                 )
