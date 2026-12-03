@@ -28,3 +28,11 @@ simple-cpu:
       BATCH_SIZE: 2048
       INPUT_DIM: 512
       MARGIN: 1.0
+
+bench-cpu:
+  - params: [anchor, positive, negative]
+    dtype: float32
+    dims:
+      BATCH_SIZE: 8192
+      INPUT_DIM: 2048
+      MARGIN: 1.0

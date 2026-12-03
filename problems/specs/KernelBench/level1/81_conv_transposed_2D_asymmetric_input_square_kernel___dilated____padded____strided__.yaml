@@ -38,3 +38,18 @@ simple-cpu:
       DILATION: 2
       HEIGHT_IN: 16
       WIDTH_IN: 32
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      BATCH_SIZE: 16
+      IN_CHANNELS: 32
+      OUT_CHANNELS: 64
+      KERNEL_SIZE: 3
+      STRIDE: 5
+      PADDING: 1
+      DILATION: 2
+      HEIGHT_IN: 32
+      WIDTH_IN: 64
+    flop: "2*BATCH_SIZE*IN_CHANNELS*HEIGHT_IN*WIDTH_IN*OUT_CHANNELS*KERNEL_SIZE*KERNEL_SIZE"

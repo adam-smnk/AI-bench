@@ -43,3 +43,20 @@ simple-cpu:
       DEPTH: 12
       HEIGHT: 24
       WIDTH: 48
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      BATCH_SIZE: 8
+      IN_CHANNELS: 32
+      OUT_CHANNELS: 32
+      KERNEL_SIZE: [3, 5, 7]
+      STRIDE: [2, 2, 2]
+      PADDING: [1, 2, 3]
+      OUTPUT_PADDING: [1, 1, 1]
+      GROUPS: 4
+      DEPTH: 12
+      HEIGHT: 24
+      WIDTH: 48
+    flop: "2*BATCH_SIZE*IN_CHANNELS*DEPTH*HEIGHT*WIDTH*(OUT_CHANNELS/GROUPS)*KERNEL_SIZE[0]*KERNEL_SIZE[1]*KERNEL_SIZE[2]"
