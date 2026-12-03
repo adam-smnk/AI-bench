@@ -1,0 +1,32 @@
+PyTorch references of the vllm_cpu suite
+
+The references in this directory are plain PyTorch modules written from
+the definitions of the motifs. Some adapt the PyTorch-native functions of
+vLLM. Those files say so in their header; the sources are:
+
+  Project:    vLLM, https://github.com/vllm-project/vllm
+  License:    Apache License 2.0 (the text is in LICENSE-vllm)
+  Copyright:  Copyright contributors to the vLLM project
+
+  Used in                         Source in vLLM
+  ------------------------------  ------------------------------------
+  motif/04_rms_norm.py            vllm/ir/ops/layernorm.py: rms_norm
+                                  vllm/model_executor/layers/
+                                  layernorm.py: GemmaRMSNorm.forward_native
+  motif/04_fused_add_rms_norm.py  vllm/ir/ops/layernorm.py:
+                                  fused_add_rms_norm
+                                  GemmaRMSNorm.forward_native
+  motif/06_silu_and_mul.py        vllm/model_executor/layers/
+                                  activation.py:
+                                  SiluAndMul.forward_native
+  motif/06_gelu_and_mul.py        vllm/model_executor/layers/
+                                  activation.py:
+                                  GeluAndMul.forward_native
+  fused/mlp_swiglu.py             SiluAndMul.forward_native
+
+The adaptation wraps each function in an nn.Module that owns its
+weight, and does not change its arithmetic. Modifications to the
+functions are limited to that.
+
+The other references (01_linear, 11_lm_head) use torch.nn.Linear and
+contain no third-party code.
