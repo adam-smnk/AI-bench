@@ -6,6 +6,7 @@ import os
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import NamedTuple
+import warnings
 
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -48,7 +49,20 @@ class _StorageRef(StorageWeakRef):
 
 def _storage_refs(*parameters: Tensor | None) -> tuple[_StorageRef, ...]:
     """What a cache holds next to the :func:`_parameter_key` of ``parameters``: it
-    tells them from later ones while these live."""
+    tells them from later ones while these live. Warns, once per layer, if their key
+    can't be reused."""
+    unseen = [p for p in parameters if p is not None and p.is_inference()]
+    if unseen and not any(getattr(p, "_warned_repacking", False) for p in unseen):
+        for p in unseen:
+            p._warned_repacking = True
+        if cache_prepacked_weights():
+            warnings.warn(
+                "The weights of a layer are packed on every call: its parameters were "
+                "created or converted under torch.inference_mode(), where changes of "
+                "them can't be tracked. Create and convert the model outside of it; "
+                "calls inside keep the packed weights.",
+                stacklevel=3,
+            )
     return tuple(_StorageRef(p.untyped_storage()) for p in parameters if p is not None)
 
 
@@ -78,11 +92,14 @@ class AffineLinearCache(NamedTuple):
 _HERE = object()
 
 
-def _parameter_key(parameter: Tensor | None) -> tuple | None:
+def _parameter_key(parameter: Tensor | None) -> object:
     """Changes with the parameter's storage, also when a replacement gets the freed
-    data's address, and with in-place ops. The cache holds :func:`_storage_refs`."""
+    data's address, and with in-place ops. The cache holds :func:`_storage_refs`. The
+    key of an inference tensor equals no other: its in-place ops can't be seen."""
     if parameter is None:
         return None
+    if parameter.is_inference():
+        return object()
     return (
         _HERE,
         parameter.untyped_storage()._cdata,
@@ -142,6 +159,8 @@ def linear(
     and ``_version``: new parameters, in-place ops and ``load_state_dict`` are
     seen, but a change through ``.data`` (``p.data.mul_(2)``) changes
     neither, so the packed weight goes stale; pass ``cache=None`` after one.
+    Parameters created or converted under ``torch.inference_mode()`` are packed on
+    every call, with a warning; calls under it don't matter.
 
     ``whole_rows``: each thread computes whole rows of the output where
     :func:`~.matmul.whole_row_tiles` allows it (bf16, cached weights), so each
