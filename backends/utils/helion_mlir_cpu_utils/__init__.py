@@ -13,6 +13,8 @@ from .conv import taps_layout
 from .conv_transposed import conv_transpose_nd
 from .conv_transposed import conv_transposed
 from .conv_transposed import supports_conv_transposed
+from .depthwise import depthwise_nd
+from .depthwise import supports_depthwise
 from .elementwise import leaky_relu
 from .elementwise import relu
 from .elementwise import scalar_mul
@@ -39,11 +41,15 @@ from .matmul import supports
 from .matmul import tall_output_tiles
 from .normalization import group_norm
 from .normalization import softmax
+from .pooling import avg_pool_nd
+from .pooling import max_pool_nd
+from .pooling import supports_pooling
 from .reduction import column_sum
 from .reduction import matvec
 from .reduction import row_dot
 from .reduction import row_sum
 from .reduction import supports_matvec
+from .window import in_format_of
 from .window import pad_nd
 
 __all__ = [
@@ -51,6 +57,7 @@ __all__ = [
     "AffineLinearCache",
     "ConvCache",
     "LinearCache",
+    "avg_pool_nd",
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
@@ -59,8 +66,10 @@ __all__ = [
     "conv_transpose_nd",
     "conv_transposed",
     "correlation",
+    "depthwise_nd",
     "group_norm",
     "identity_epilogue",
+    "in_format_of",
     "leaky_relu",
     "linear",
     "linear_affine",
@@ -68,6 +77,7 @@ __all__ = [
     "matmul_prepacked_b",
     "matmul_prepacked_b_affine",
     "matvec",
+    "max_pool_nd",
     "pack_a_blocked",
     "pack_a_blocked_t",
     "pack_b_blocked",
@@ -87,6 +97,8 @@ __all__ = [
     "supports",
     "supports_conv_transposed",
     "supports_matvec",
+    "supports_depthwise",
+    "supports_pooling",
     "tall_output_tiles",
     "tap_product",
     "taps_layout",
