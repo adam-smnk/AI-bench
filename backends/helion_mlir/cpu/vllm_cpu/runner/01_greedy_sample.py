@@ -28,8 +28,8 @@ def greedy_sample(logits: Tensor) -> Tensor:
     out = torch.empty([rows], dtype=torch.int64, device=logits.device)
     for r, v in hl.tile([rows, vocab], block_size=[1, chunk]):
         value, token = _first_max(logits[r, v].to(torch.float32), v.index[None, :])
-        top[r, v.begin // chunk] = value
-        top_id[r, v.begin // chunk] = token.to(torch.int32)
+        top[r, v.id] = value
+        top_id[r, v.id] = token.to(torch.int32)
     hl.barrier()
     for r in hl.tile(rows, block_size=1):
         _, best = _first_max(top[r, :], top_id[r, :])
