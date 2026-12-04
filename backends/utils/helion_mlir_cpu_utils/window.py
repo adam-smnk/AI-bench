@@ -1,4 +1,19 @@
-"""Padding and shared rules of the kernels that slide a window over ``[N, C, *S]``."""
+"""Padding and shared rules of the kernels that slide a window over ``[N, C, *S]``:
+pooling and the convolutions.
+
+**What they ask of a backend.** Helion's reference mode gives the same results, and no
+result depends on the block sizes of a config. But most of these kernels are only for
+this backend, as Helion's own code generation refuses them:
+
+- They pad and crop tiles by ``F.pad``, as values computed in a tile have no slices.
+  It would take a lowering of ``aten.constant_pad_nd`` there.
+- They reshape what they cropped or stacked to static sizes, and contract it with
+  weights of static sizes. It would take slices of static size, ``x[i, :]`` of a tensor
+  with a static shape: their sizes are symbolic there.
+
+Without them, each tap would be a load at its own position, from an input that is
+padded before. The kernels would no longer pack a row once for all of its taps.
+"""
 
 from __future__ import annotations
 

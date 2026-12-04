@@ -535,6 +535,11 @@ def _planes_call(
     """The bf16 convolution of ``[N, C, *3 sizes]`` without groups, strides and
     padding, with the input packed once. ``None`` for what it doesn't cover.
 
+    It's for large 3-D outputs with many taps, as of KernelBench's level 1 problems 58,
+    61, 68 and 70, and for nothing else. The other 3-D convolutions are made in rows,
+    with fewer and smaller kernels: those with padding, which would only cut this
+    output, and those in f32.
+
     The zeros after a row are those before the next one, and the same holds for the
     rows of a plane. So an output plane is one run, at the pitch of the output's
     rows, and a tap along rows and columns is a shift of it."""
