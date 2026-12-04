@@ -32,6 +32,7 @@ from .linear import _parameter_key
 from .linear import _storage_refs
 from .linear import cache_prepacked_weights
 from .window import call_bound
+from .window import in_format_of
 from .window import pad_nd
 from .window import per_axis
 
@@ -812,9 +813,4 @@ def conv_transposed(
     ):
         return layer(x), cache
     out, cache = conv_transpose_nd(x, weight, layer.bias, *options, cache=cache)
-    if x.dim() > 3 and not x.is_contiguous():
-        # As torch: a channels-last input gives a channels-last output.
-        last = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
-        if x.is_contiguous(memory_format=last):
-            out = out.contiguous(memory_format=last)
-    return out, cache
+    return in_format_of(x, out), cache

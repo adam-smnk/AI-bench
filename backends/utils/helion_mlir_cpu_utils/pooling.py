@@ -99,6 +99,27 @@ def _mean_row(
         width *= 2
 
 
+def _window_rows(
+    x: Tensor,
+    at: tuple[int, int, int],
+    columns: object,
+    size: object,
+    rows: tuple[int, int],
+    dilation: tuple[int, int],
+    init: float,
+    combine: Callable[[Tensor, Tensor], Tensor],
+) -> Tensor:
+    """The ``columns`` (``size`` of them) of the ``rows`` of a window, combined in f32.
+    The first row is ``at`` a batch position, plane and row of ``x``."""
+    p, d, h = at
+    v = hl.full([size], init, dtype=torch.float32)
+    for i in range(rows[0]):
+        for j in range(rows[1]):
+            row = hl.load(x, [p, d + i * dilation[0], h + j * dilation[1], columns])
+            v = combine(row.to(torch.float32), v)
+    return v
+
+
 @helion.kernel(backend="mlir", config=helion.Config(block_sizes=[]))
 def _pool_kernel(
     x: Tensor,
@@ -154,60 +175,27 @@ def _pool_kernel(
             h - 1 + PH - (KH - 1) * DH - th * SH,
         )
         if inside >= looped:
+            at = (tp, td * SD - BD, th * SH - BH)
+            window = ((UD, UH), (DD, DH), init, combine)
             if RUN:
-                a = hl.full([span - PW], init, dtype=torch.float32)
-                for ad in hl.static_range(UD):
-                    for ah in hl.static_range(UH):
-                        arow = x[
-                            tp,
-                            td * SD + ad * DD - BD,
-                            th * SH + ah * DH - BH,
-                            0 : span - PW,
-                        ]
-                        a = combine(arow.to(torch.float32), a)
+                first = span - PW
+                a = _window_rows(x, at, slice(0, first), first, *window)
                 out[tp, td, th, 0:RUN] = finish(
-                    a, span - PW, KW, SW, PW, 0, DW, RUN, KD * KH * KW
+                    a, first, KW, SW, PW, 0, DW, RUN, KD * KH * KW
                 ).to(x.dtype)
                 for to in hl.tile(RUN, last, block_size=RUN):
                     i = to.begin * SW - PW
                     for tx in hl.tile(i, i + span, block_size=span):
-                        v = hl.full([tx], init, dtype=torch.float32)
-                        for vd in hl.static_range(UD):
-                            for vh in hl.static_range(UH):
-                                vrow = x[
-                                    tp,
-                                    td * SD + vd * DD - BD,
-                                    th * SH + vh * DH - BH,
-                                    tx,
-                                ]
-                                v = combine(vrow.to(torch.float32), v)
+                        v = _window_rows(x, at, tx.index, tx, *window)
                         out[tp, td, th, to] = finish(
                             v, span, KW, SW, 0, 0, DW, RUN, KD * KH * KW
                         ).to(x.dtype)
-                z = hl.full([w - start], init, dtype=torch.float32)
-                for zd in hl.static_range(UD):
-                    for zh in hl.static_range(UH):
-                        zrow = x[
-                            tp,
-                            td * SD + zd * DD - BD,
-                            th * SH + zh * DH - BH,
-                            start:w,
-                        ]
-                        z = combine(zrow.to(torch.float32), z)
+                z = _window_rows(x, at, slice(start, w), w - start, *window)
                 out[tp, td, th, last:ow] = finish(
                     z, w - start, KW, SW, 0, missing, DW, LAST, KD * KH * KW
                 ).to(x.dtype)
             else:
-                r = hl.full([w], init, dtype=torch.float32)
-                for rd in hl.static_range(UD):
-                    for rh in hl.static_range(UH):
-                        rrow = x[
-                            tp,
-                            td * SD + rd * DD - BD,
-                            th * SH + rh * DH - BH,
-                            :,
-                        ]
-                        r = combine(rrow.to(torch.float32), r)
+                r = _window_rows(x, at, slice(None), w, *window)
                 out[tp, td, th, :] = finish(
                     r, w, KW, SW, PW, PW, DW, ow, KD * KH * KW
                 ).to(x.dtype)
