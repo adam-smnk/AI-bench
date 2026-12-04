@@ -1,5 +1,3 @@
-import math
-
 import helion
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
@@ -82,8 +80,7 @@ class Model(nn.Module):
         channels = (groups, c // groups)
         x4 = x.contiguous().view(b, *channels, -1)
         hw = x4.shape[-1]
-        # Masked lanes would enter the centered sums: chunks divide the row.
         # Stats chunks 256 wide (swept best), output tiles up to 4096 wide.
-        return _kernel(math.gcd(hw, 256), min(hw, 4096))(
+        return _kernel(min(hw, 256), min(hw, 4096))(
             x4, gn.weight.view(channels), gn.bias.view(channels), hl.constexpr(gn.eps)
         ).view_as(x)

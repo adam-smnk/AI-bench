@@ -1,4 +1,4 @@
-import math
+import functools
 
 import helion
 import helion.language as hl
@@ -65,6 +65,14 @@ def _kernel(block_l: int, out_l: int) -> helion.Kernel:
     return _KERNELS[key]
 
 
+@functools.cache
+def _chunk(n: int) -> int:
+    """The chunk of a row of ``n``: its largest divisor up to 65536, so that a chunk fits
+    L2 and few rows still make parallel work; a row with only small ones is one chunk."""
+    chunk = next(c for c in range(min(n, 65536), 0, -1) if n % c == 0)
+    return chunk if chunk >= 1024 else n
+
+
 class Model(nn.Module):
     def __init__(self, normalized_shape: tuple):
         super().__init__()
@@ -75,12 +83,10 @@ class Model(nn.Module):
         if ln.weight is None or ln.bias is None:
             raise ValueError("only LayerNorm with affine parameters")
         n = ln.weight.numel()
-        # Chunks of a row: parallel work for few rows, and each fits L2.
-        chunk = math.gcd(n, 65536)
+        chunk = _chunk(n)
         chunks = (n // chunk, chunk)
         x3 = x.contiguous().view(-1, *chunks)
-        # Masked lanes would enter the centered sums: blocks divide the chunk.
         # Stats blocks 1024 wide (swept best), output tiles up to 4096 wide.
-        return _kernel(math.gcd(chunk, 1024), min(chunk, 4096))(
+        return _kernel(min(chunk, 1024), min(chunk, 4096))(
             x3, ln.weight.view(chunks), ln.bias.view(chunks), hl.constexpr(ln.eps)
         ).view_as(x)

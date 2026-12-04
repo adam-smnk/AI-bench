@@ -177,6 +177,39 @@ def test_softmax_over_one_column(key):
         assert torch.equal(model(x), ref(x))
 
 
+def _best_error(ref, dtype):
+    """What the reference may be off by, from its own error: a few roundings."""
+    return max(3 * ref, 4 * torch.finfo(dtype).eps)
+
+
+# Rows that no chunk divides.
+@pytest.mark.parametrize(
+    ("key", "inits", "shape"),
+    [
+        ("level1/23_Softmax", (), (3, 4097)),
+        ("level1/24_LogSoftmax", (), (3, 4097)),
+        ("level1/34_InstanceNorm", (3,), (2, 3, 255, 255)),
+        ("level1/35_GroupNorm_", (4, 2), (2, 4, 255, 255)),
+        ("level1/37_FrobeniusNorm_", (), (3, 5, 255, 255)),
+        ("level1/40_LayerNorm", ((16, 255, 255),), (2, 16, 255, 255)),
+        ("level1/40_LayerNorm", ((7, 9, 11),), (2, 7, 9, 11)),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@kernel_test
+def test_normalizations_of_ragged_rows(key, inits, shape, dtype):
+    """Every element is negative, so that the zeros of a partial chunk's padding would
+    be the maxima, and the sums of the normalizations would show them, too."""
+    ref, model = _pair(key, inits, dtype)
+    torch.manual_seed(0)
+    x = (torch.randn(shape) - 10).to(dtype)
+    with torch.no_grad():
+        out, expected = model(x), ref(x)
+        exact = ref.double()(x.double())
+    assert out.dtype == dtype
+    assert _error(out, exact) <= _best_error(_error(expected, exact), dtype)
+
+
 def test_matmul_dropout_softmax_needs_eval_mode():
     """AI-bench runs models in eval mode, where dropout is the identity;
     random training masks cannot match the reference, so they are refused."""

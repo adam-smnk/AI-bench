@@ -473,6 +473,7 @@ def _pair_sum_kernel(
     chunks: hl.constexpr,
     size: hl.constexpr,
     divisor: hl.constexpr,
+    dtype: torch.dtype,
 ) -> Tensor:
     """The f32 sum of ``term(a, b)`` over two ``[N]``, over ``divisor``, as ``[1]``:
     a running sum per lane of a chunk of ``size`` elements, then the chunks in f64."""
@@ -480,7 +481,7 @@ def _pair_sum_kernel(
     hl.specialize(n)
     lanes = hl.register_block_size(size)
     partial = torch.empty([chunks], dtype=torch.float32, device=a.device)
-    out = torch.empty([1], dtype=a.dtype, device=a.device)
+    out = torch.empty([1], dtype=dtype, device=a.device)
     for chunk in hl.grid(chunks):
         acc = hl.zeros([lanes], dtype=torch.float32)
         end = min((chunk + 1) * size, n)
@@ -490,7 +491,7 @@ def _pair_sum_kernel(
     hl.barrier()
     for i in hl.grid(1):
         total = partial[:].to(torch.float64).sum()
-        out[i] = (total / divisor).to(a.dtype)
+        out[i] = (total / divisor).to(dtype)
     return out
 
 
@@ -512,9 +513,10 @@ def pair_sum(
     b: Tensor,
     term: Callable[[Tensor, Tensor], Tensor],
     divisor: float = 1.0,
+    dtype: torch.dtype | None = None,
 ) -> Tensor:
-    """``term(a, b).sum() / divisor`` as a 0-d tensor. ``term`` is elementwise and
-    gets f32 tiles."""
+    """``term(a, b).sum() / divisor`` as a 0-d tensor of ``dtype``, or of the operands'.
+    ``term`` is elementwise and gets f32 tiles."""
     if not supports_pair_sum(a, b):
         raise ValueError(
             f"pair_sum() does not support {tuple(a.shape)} {a.dtype} and "
@@ -533,4 +535,5 @@ def pair_sum(
         hl.constexpr(-(-n // size)),
         hl.constexpr(size),
         hl.constexpr(float(divisor)),
+        dtype or a.dtype,
     ).view(())
