@@ -750,6 +750,11 @@ def supports_conv_transposed(
     return _kernel_units(x.shape[2:], weight, axes, groups) <= _MAX_KERNELS
 
 
+def _config(x: Tensor, weight: Tensor, options: tuple[object, ...]) -> tuple:
+    """What :func:`supports_conv_transposed` decides by."""
+    return x.shape, x.dtype, x.device, weight.shape, str(options)
+
+
 def conv_transpose_nd(
     x: Tensor,
     weight: Tensor,
@@ -766,12 +771,9 @@ def conv_transpose_nd(
     shape or the config change, as in :func:`~.linear.linear`."""
     options = (stride, padding, output_padding, groups, dilation)
     key = (
+        _config(x, weight, options),
         _parameter_key(weight),
         _parameter_key(bias),
-        x.shape,
-        x.dtype,
-        x.device,
-        str(options),
         os.environ.get("OMP_NUM_THREADS"),
     )
     if cache is None or cache.key != key:
@@ -805,7 +807,7 @@ def conv_transposed(
     options = (layer.stride, layer.padding, layer.output_padding, layer.groups)
     options += (layer.dilation,)
     weight = layer.weight
-    known = cache is not None and cache.key[2:4] == (x.shape, x.dtype)
+    known = cache is not None and cache.key[0] == _config(x, weight, options)
     if x.dtype != weight.dtype or not (
         known or supports_conv_transposed(x, weight, *options)
     ):
