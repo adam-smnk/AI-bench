@@ -21,18 +21,13 @@ which splits them into runs and packs the input tile of every tap.
 Interface of :func:`correlation` and its parts, in index order:
 
 - input: a contiguous ``[N, G * ICg, D, H, W]`` (or fewer spatial dims), padded: no
-  tap reads past its end, except along the last dim, where missing elements are
-  zeros;
+  tap reads past its end, except along the last dim, where :func:`correlation` adds
+  the zeros that are missing;
 - ``taps``: one offset per spatial dim and tap, all static and at least 0, with
   the dilation multiplied in, in any order and spacing;
 - tap weights: ``[G, T, OCg, ICg]``, in the order of the taps; :func:`pack_taps`
   makes them the kernels' A;
 - output: a contiguous ``[N, G * OCg, *O]``; ``bias`` is ``[G * OCg]``.
-
-Other kernels that read their taps this way use the same device code for a tile's
-accumulator ``[OCg, run]``: :func:`stack_taps`, then ``F.pad`` by the layout's
-zeros as a statement of the kernel's own (inside a helper, it fixes the run's
-symbolic size), then :func:`tap_product` (see :func:`_correlate_runs`).
 """
 
 from __future__ import annotations
@@ -57,6 +52,7 @@ from .linear import _parameter_key
 from .linear import _storage_refs
 from .linear import cache_prepacked_weights
 from .window import bound_kernel
+from .window import in_format_of
 from .window import pad_nd
 from .window import per_axis
 
@@ -164,6 +160,7 @@ def _correlate_runs(
         if x.dtype == torch.float32:
             acc = acc + tap_product(w[tg.begin, :, :, :], b, layout)
         elif k_pad > 0:
+            # (Not in a helper, which would fix the run's symbolic size.)
             padded = F.pad(b, (0, 0, 0, k_pad))
             acc = acc + tap_product(w[tg.begin, :, :, :, :], padded, layout)
         else:
@@ -497,14 +494,17 @@ def correlation(
         values, w = _row_values(split, out3[2], width, stride, last_pad, m_pad)
         return _correlate_rows, w, tuple(values.values())
 
+    # Elements along the last dim that the taps read, the padding before it included.
+    read = (out3[2] - 1) * stride[2] + max(w for _, _, w in offsets) + 1
     plans: dict[int, tuple[object, Tensor, tuple[object, ...]]] = {}
 
     def call(x: Tensor) -> Tensor:
         if split is None:
             # Runs are read in place: the padding, and whole strides, as a copy.
-            high = -(int(x.shape[-1]) + last_pad) % stride[2]
+            width = int(x.shape[-1]) + last_pad
+            whole = -(-max(width, read) // stride[2]) * stride[2]
             zeros = (0,) * (spatial - 1)
-            x = pad_nd(x, (*zeros, last_pad), (*zeros, high))
+            x = pad_nd(x, (*zeros, last_pad), (*zeros, whole - width))
         n, width = int(x.shape[0]), int(x.shape[-1])
         x6 = x.contiguous().view(n, g, ic, *unit, *x.shape[2:])
         if split is None and stride[2] > 1:
@@ -662,9 +662,4 @@ def conv_layer(
     out, cache = conv_nd(
         x, layer.weight, layer.bias, stride, padding, dilation, layer.groups, cache
     )
-    if x.dim() > 3 and not x.is_contiguous():
-        # As torch: a channels-last input gives a channels-last output.
-        last = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
-        if x.is_contiguous(memory_format=last):
-            out = out.contiguous(memory_format=last)
-    return out, cache
+    return in_format_of(x, out), cache

@@ -1,4 +1,19 @@
-"""Padding and shared rules of the kernels that slide a window over ``[N, C, *S]``."""
+"""Padding and shared rules of the kernels that slide a window over ``[N, C, *S]``:
+pooling and the convolutions.
+
+**What they ask of a backend.** Helion's reference mode gives the same results, and no
+result depends on the block sizes of a config. But most of these kernels are only for
+this backend, as Helion's own code generation refuses them:
+
+- They pad and crop tiles by ``F.pad``, as values computed in a tile have no slices.
+  It would take a lowering of ``aten.constant_pad_nd`` there.
+- They reshape what they cropped or stacked to static sizes, and contract it with
+  weights of static sizes. It would take slices of static size, ``x[i, :]`` of a tensor
+  with a static shape: their sizes are symbolic there.
+
+Without them, each tap would be a load at its own position, from an input that is
+padded before. The kernels would no longer pack a row once for all of its taps.
+"""
 
 from __future__ import annotations
 
@@ -18,8 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-# One output row per iteration.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 1, 1]))
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[]))
 def _pad_kernel(
     x: Tensor,
     low_d: hl.constexpr,
@@ -37,15 +51,15 @@ def _pad_kernel(
     hl.specialize(h)
     hl.specialize(w)
     out = output_pool.empty((p, od, oh, ow), dtype=x.dtype, device=x.device)
-    for tp, td, th in hl.tile([p, od, oh]):
+    for tp, td, th in hl.grid([p, od, oh]):
         row = hl.full([ow], value, dtype=x.dtype)
-        out[tp.begin, td.begin, th.begin, :] = row
-        if td.begin >= low_d:
-            if td.begin < low_d + d:
-                if th.begin >= low_h:
-                    if th.begin < low_h + h:
-                        out[tp.begin, td.begin, th.begin, low_w : low_w + w] = x[
-                            tp.begin, td.begin - low_d, th.begin - low_h, :
+        out[tp, td, th, :] = row
+        if td >= low_d:
+            if td < low_d + d:
+                if th >= low_h:
+                    if th < low_h + h:
+                        out[tp, td, th, low_w : low_w + w] = x[
+                            tp, td - low_d, th - low_h, :
                         ]
     return out
 

@@ -99,8 +99,28 @@ def _mean_row(
         width *= 2
 
 
-# One output row per iteration.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 1, 1]))
+def _window_rows(
+    x: Tensor,
+    at: tuple[int, int, int],
+    columns: object,
+    size: object,
+    rows: tuple[int, int],
+    dilation: tuple[int, int],
+    init: float,
+    combine: Callable[[Tensor, Tensor], Tensor],
+) -> Tensor:
+    """The ``columns`` (``size`` of them) of the ``rows`` of a window, combined in f32.
+    The first row is ``at`` a batch position, plane and row of ``x``."""
+    p, d, h = at
+    v = hl.full([size], init, dtype=torch.float32)
+    for i in range(rows[0]):
+        for j in range(rows[1]):
+            row = hl.load(x, [p, d + i * dilation[0], h + j * dilation[1], columns])
+            v = combine(row.to(torch.float32), v)
+    return v
+
+
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[]))
 def _pool_kernel(
     x: Tensor,
     KD: hl.constexpr,
@@ -146,87 +166,54 @@ def _pool_kernel(
     hl.specialize(h)
     hl.specialize(w)
     out = output_pool.empty((p, od, oh, ow), dtype=x.dtype, device=x.device)
-    for tp, td, th in hl.tile([p, od, oh]):
+    for tp, td, th in hl.grid([p, od, oh]):
         # The first and the last row under the window are in the tensor.
         inside = min(
-            td.begin * SD - PD,
-            d - 1 + PD - (KD - 1) * DD - td.begin * SD,
-            th.begin * SH - PH,
-            h - 1 + PH - (KH - 1) * DH - th.begin * SH,
+            td * SD - PD,
+            d - 1 + PD - (KD - 1) * DD - td * SD,
+            th * SH - PH,
+            h - 1 + PH - (KH - 1) * DH - th * SH,
         )
         if inside >= looped:
+            at = (tp, td * SD - BD, th * SH - BH)
+            window = ((UD, UH), (DD, DH), init, combine)
             if RUN:
-                a = hl.full([span - PW], init, dtype=torch.float32)
-                for ad in hl.static_range(UD):
-                    for ah in hl.static_range(UH):
-                        arow = x[
-                            tp.begin,
-                            td.begin * SD + ad * DD - BD,
-                            th.begin * SH + ah * DH - BH,
-                            0 : span - PW,
-                        ]
-                        a = combine(arow.to(torch.float32), a)
-                out[tp.begin, td.begin, th.begin, 0:RUN] = finish(
-                    a, span - PW, KW, SW, PW, 0, DW, RUN, KD * KH * KW
+                first = span - PW
+                a = _window_rows(x, at, slice(0, first), first, *window)
+                out[tp, td, th, 0:RUN] = finish(
+                    a, first, KW, SW, PW, 0, DW, RUN, KD * KH * KW
                 ).to(x.dtype)
                 for to in hl.tile(RUN, last, block_size=RUN):
                     i = to.begin * SW - PW
                     for tx in hl.tile(i, i + span, block_size=span):
-                        v = hl.full([tx], init, dtype=torch.float32)
-                        for vd in hl.static_range(UD):
-                            for vh in hl.static_range(UH):
-                                vrow = x[
-                                    tp.begin,
-                                    td.begin * SD + vd * DD - BD,
-                                    th.begin * SH + vh * DH - BH,
-                                    tx,
-                                ]
-                                v = combine(vrow.to(torch.float32), v)
-                        out[tp.begin, td.begin, th.begin, to] = finish(
+                        v = _window_rows(x, at, tx.index, tx, *window)
+                        out[tp, td, th, to] = finish(
                             v, span, KW, SW, 0, 0, DW, RUN, KD * KH * KW
                         ).to(x.dtype)
-                z = hl.full([w - start], init, dtype=torch.float32)
-                for zd in hl.static_range(UD):
-                    for zh in hl.static_range(UH):
-                        zrow = x[
-                            tp.begin,
-                            td.begin * SD + zd * DD - BD,
-                            th.begin * SH + zh * DH - BH,
-                            start:w,
-                        ]
-                        z = combine(zrow.to(torch.float32), z)
-                out[tp.begin, td.begin, th.begin, last:ow] = finish(
+                z = _window_rows(x, at, slice(start, w), w - start, *window)
+                out[tp, td, th, last:ow] = finish(
                     z, w - start, KW, SW, 0, missing, DW, LAST, KD * KH * KW
                 ).to(x.dtype)
             else:
-                r = hl.full([w], init, dtype=torch.float32)
-                for rd in hl.static_range(UD):
-                    for rh in hl.static_range(UH):
-                        rrow = x[
-                            tp.begin,
-                            td.begin * SD + rd * DD - BD,
-                            th.begin * SH + rh * DH - BH,
-                            :,
-                        ]
-                        r = combine(rrow.to(torch.float32), r)
-                out[tp.begin, td.begin, th.begin, :] = finish(
+                r = _window_rows(x, at, slice(None), w, *window)
+                out[tp, td, th, :] = finish(
                     r, w, KW, SW, PW, PW, DW, ow, KD * KH * KW
                 ).to(x.dtype)
         else:
             e = hl.full([w], init, dtype=torch.float32)
-            for jd in hl.tile(KD, block_size=1):
-                zd = td.begin * SD + jd.begin * DD - PD
+            for jd in hl.grid(KD):
+                zd = td * SD + jd * DD - PD
                 if zd >= 0:
                     if zd < d:
-                        for jh in hl.tile(KH, block_size=1):
-                            zh = th.begin * SH + jh.begin * DH - PH
+                        for jh in hl.grid(KH):
+                            zh = th * SH + jh * DH - PH
                             if zh >= 0:
                                 if zh < h:
-                                    edge = x[tp.begin, zd, zh, :]
+                                    edge = x[tp, zd, zh, :]
                                     e = combine(edge.to(torch.float32), e)
-            out[tp.begin, td.begin, th.begin, :] = finish(
-                e, w, KW, SW, PW, PW, DW, ow, KD * KH * KW
-            ).to(x.dtype)
+            out[tp, td, th, :] = finish(e, w, KW, SW, PW, PW, DW, ow, KD * KH * KW).to(
+                x.dtype
+            )
     return out
 
 

@@ -6,10 +6,6 @@ from .conv import ConvCache
 from .conv import conv_layer
 from .conv import conv_nd
 from .conv import correlation
-from .conv import pack_taps
-from .conv import stack_taps
-from .conv import tap_product
-from .conv import taps_layout
 from .conv_transposed import conv_transpose_nd
 from .conv_transposed import conv_transposed
 from .conv_transposed import supports_conv_transposed
@@ -94,7 +90,6 @@ __all__ = [
     "pack_b_blocked_vnni",
     "pack_b_blocked_vnni_t",
     "pack_b_vnni_t",
-    "pack_taps",
     "pad_nd",
     "pair_sum",
     "per_config",
@@ -104,7 +99,6 @@ __all__ = [
     "row_sum",
     "scalar_mul",
     "softmax",
-    "stack_taps",
     "supports",
     "supports_conv_transposed",
     "supports_depthwise",
@@ -114,6 +108,4 @@ __all__ = [
     "supports_reduce_dim",
     "supports_scan",
     "tall_output_tiles",
-    "tap_product",
-    "taps_layout",
 ]

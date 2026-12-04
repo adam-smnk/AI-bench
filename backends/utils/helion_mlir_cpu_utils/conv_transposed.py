@@ -14,6 +14,7 @@ import os
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 
+import helion
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
 from helion_mlir_backend import output_pool
@@ -27,11 +28,11 @@ from .conv import _STEP
 from .conv import _vnni
 from .conv import correlation
 from .conv import pack_taps
-from .kernels import per_config
 from .linear import _parameter_key
 from .linear import _storage_refs
 from .linear import cache_prepacked_weights
 from .window import call_bound
+from .window import in_format_of
 from .window import pad_nd
 from .window import per_axis
 
@@ -212,7 +213,7 @@ def _interleave(
     return F.pad(outs, (0, -cut)) if cut else outs
 
 
-@per_config(backend="mlir", static_shapes=True)
+@helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _run_kernel(
     x: Tensor,
     w: Tensor,
@@ -230,7 +231,9 @@ def _run_kernel(
     padded ``x`` ``[N, G, ICg, D, H, W]``. A tile is ``run`` outputs of every phase of
     the last axis, whose taps and weights follow each other in ``taps`` and ``w``."""
     n, g, _, od, oh, ow = out.shape
-    for tn, tg, td, th, to in hl.tile([n, g, od, oh, ow]):
+    for tn, tg, td, th, to in hl.tile(
+        [n, g, od, oh, ow], block_size=[1, 1, 1, 1, run * len(phases)]
+    ):
         if td.begin % stride_d == phase_d:
             if th.begin % stride_h == phase_h:
                 j = to.begin // len(phases)
@@ -284,7 +287,7 @@ def _tiles(
     ]
 
 
-@per_config(backend="mlir", static_shapes=True)
+@helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _row_kernel(
     x: Tensor,
     w: Tensor,
@@ -307,23 +310,23 @@ def _row_kernel(
     hl.specialize(ic)
     hl.specialize(width)
     hl.specialize(ow)
-    for tn, tg, td, th in hl.tile([n, g, od, oh]):
-        if td.begin % stride_d == phase_d:
-            if th.begin % stride_h == phase_h:
+    for tn, tg, td, th in hl.grid([n, g, od, oh]):
+        if td % stride_d == phase_d:
+            if th % stride_h == phase_h:
                 tiles = _tiles(
                     x,
-                    tn.begin,
-                    tg.begin,
-                    td.begin // stride_d,
-                    th.begin // stride_h,
+                    tn,
+                    tg,
+                    td // stride_d,
+                    th // stride_h,
                     taps,
                     None,
                     run,
                 )
-                out[tn.begin, tg.begin, :, td.begin, th.begin, :] = _interleave(
-                    w[tg.begin, :, :, :, :],
+                out[tn, tg, :, td, th, :] = _interleave(
+                    w[tg, :, :, :, :],
                     tiles,
-                    bias[tg.begin, :, :],
+                    bias[tg, :, :],
                     phases,
                     cut,
                     x.dtype,
@@ -331,7 +334,7 @@ def _row_kernel(
     return out
 
 
-@per_config(backend="mlir", static_shapes=True)
+@helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _bias_kernel(
     bias: Tensor,
     out: Tensor,
@@ -342,11 +345,11 @@ def _bias_kernel(
 ) -> Tensor:
     """``bias`` ``[G, OCg, 1]`` into the rows ``phase + j * stride`` of ``out``."""
     n, g, _, od, oh, ow = out.shape
-    for tn, tg, td, th in hl.tile([n, g, od, oh]):
-        if td.begin % stride_d == phase_d:
-            if th.begin % stride_h == phase_h:
-                row = bias[tg.begin, :, :].expand(bias.size(1), ow)
-                out[tn.begin, tg.begin, :, td.begin, th.begin, :] = row.to(out.dtype)
+    for tn, tg, td, th in hl.grid([n, g, od, oh]):
+        if td % stride_d == phase_d:
+            if th % stride_h == phase_h:
+                row = bias[tg, :, :].expand(bias.size(1), ow)
+                out[tn, tg, :, td, th, :] = row.to(out.dtype)
     return out
 
 
@@ -403,18 +406,17 @@ def _strided_calls(
         # Phases past the end of a row shorter than the stride.
         phases += [(0, 0, 0, 0)] * (stride - len(phases))
         if not taps:
-            fill = _bias_kernel((1, 1, 1, 1))
             calls.append(
-                lambda x, out, n=strides, k=fill: call_bound(k, (bias, out), n)
+                lambda x, out, n=strides: call_bound(_bias_kernel, (bias, out), n)
             )
             continue
         w = torch.cat(blocks, 1).contiguous()
         numbers = (tuple(taps), tuple(phases), run)
         if whole:
             numbers += (run * stride - run_axis.size,)
-            kernel = _row_kernel((1, 1, 1, 1))
+            kernel = _row_kernel
         else:
-            kernel = _run_kernel((1, 1, 1, 1, run * stride))
+            kernel = _run_kernel
         numbers += strides
         calls.append(
             lambda x, out, w=w, n=numbers, k=kernel: call_bound(k, (x, w, bias, out), n)
@@ -422,7 +424,7 @@ def _strided_calls(
     return calls
 
 
-@per_config(backend="mlir", static_shapes=True)
+@helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _pack_planes_kernel(
     x: Tensor,
     z: Tensor,
@@ -440,21 +442,19 @@ def _pack_planes_kernel(
     hl.specialize(w)
     hl.specialize(pairs)
     hl.specialize(width)
-    for tn, td, th in hl.tile([n, planes, rows]):
+    for tn, td, th in hl.grid([n, planes, rows]):
         inside = min(
-            td.begin - low_d,
-            d + low_d - 1 - td.begin,
-            th.begin - low_h,
-            h + low_h - 1 - th.begin,
+            td - low_d,
+            d + low_d - 1 - td,
+            th - low_h,
+            h + low_h - 1 - th,
         )
         if inside >= 0:
-            row = x[tn.begin, :, td.begin - low_d, th.begin - low_h, :]
+            row = x[tn, :, td - low_d, th - low_h, :]
             padded = F.pad(row, (low_w, 0, 0, channels))
-            z[tn.begin, td.begin, :, th.begin, :, :] = _vnni(padded, pairs)
+            z[tn, td, :, th, :, :] = _vnni(padded, pairs)
         else:
-            z[tn.begin, td.begin, :, th.begin, :, :] = hl.zeros(
-                [pairs, width, 2], dtype=x.dtype
-            )
+            z[tn, td, :, th, :, :] = hl.zeros([pairs, width, 2], dtype=x.dtype)
     return z
 
 
@@ -465,7 +465,7 @@ def _rounded(acc: Tensor, bias: Tensor, dtype: torch.dtype) -> Tensor:
     return (acc + bias).to(dtype)
 
 
-@per_config(backend="mlir", static_shapes=True)
+@helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[]))
 def _plane_runs_kernel(
     z: Tensor,
     w: Tensor,
@@ -535,6 +535,11 @@ def _planes_call(
     """The bf16 convolution of ``[N, C, *3 sizes]`` without groups, strides and
     padding, with the input packed once. ``None`` for what it doesn't cover.
 
+    It's for large 3-D outputs with many taps, as of KernelBench's level 1 problems 58,
+    61, 68 and 70, and for nothing else. The other 3-D convolutions are made in rows,
+    with fewer and smaller kernels: those with padding, which would only cut this
+    output, and those in f32.
+
     The zeros after a row are those before the next one, and the same holds for the
     rows of a plane. So an output plane is one run, at the pitch of the output's
     rows, and a tap along rows and columns is a shift of it."""
@@ -571,7 +576,6 @@ def _planes_call(
     low = tuple(a.low for a in axes)
     bias = bias.reshape(oc, 1)
     out_sizes = [a.size for a in axes]
-    pack = _pack_planes_kernel((1, 1, 1))
     # Every plane has the groups that start with it: one call per residue.
     residues = [
         (first, first + -(-(out_sizes[0] - first) // depth) * depth)
@@ -585,7 +589,7 @@ def _planes_call(
             (n * planes + depth, pairs, rows * row, 2), dtype=x.dtype, device=x.device
         )
         packed = z[: n * planes].view(n, planes, pairs, rows, row, 2)
-        call_bound(pack, (x, packed), (*low, pad_ic))
+        call_bound(_pack_planes_kernel, (x, packed), (*low, pad_ic))
         out = output_pool.empty(
             (n, oc, out_sizes[0], size), dtype=x.dtype, device=x.device
         )
@@ -595,10 +599,10 @@ def _planes_call(
             tensors = (under, w, bias, out)
             numbers = (shifts, first, last, depth, groups)
             if end:
-                call_bound(_plane_runs_kernel(()), tensors, (*numbers, run, 0, end))
+                call_bound(_plane_runs_kernel, tensors, (*numbers, run, 0, end))
             if tail:
                 last_run = (*numbers, tail, size - tail, size)
-                call_bound(_plane_runs_kernel(()), tensors, last_run)
+                call_bound(_plane_runs_kernel, tensors, last_run)
         return out.view(n, oc, *out_sizes)
 
     return call
@@ -614,9 +618,7 @@ class ConvTransposedCache(NamedTuple):
 
 def _is_correlation(weight: Tensor, axes: Sequence[AxisPlan], groups: int) -> bool:
     """Whether :func:`~.conv.correlation` makes the long rows of one phase."""
-    # (In f32, its long padded rows may abort LLVM: "too many operands to fit into
-    # SDNode".)
-    plain = all(a.stride == 1 for a in axes) and weight.dtype == torch.bfloat16
+    plain = all(a.stride == 1 for a in axes)
     return plain and not row_run(axes[-1].phases[0].count, weight, groups)
 
 
@@ -753,6 +755,11 @@ def supports_conv_transposed(
     return _kernel_units(x.shape[2:], weight, axes, groups) <= _MAX_KERNELS
 
 
+def _config(x: Tensor, weight: Tensor, options: tuple[object, ...]) -> tuple:
+    """What :func:`supports_conv_transposed` decides by."""
+    return x.shape, x.dtype, x.device, weight.shape, str(options)
+
+
 def conv_transpose_nd(
     x: Tensor,
     weight: Tensor,
@@ -769,12 +776,9 @@ def conv_transpose_nd(
     shape or the config change, as in :func:`~.linear.linear`."""
     options = (stride, padding, output_padding, groups, dilation)
     key = (
+        _config(x, weight, options),
         _parameter_key(weight),
         _parameter_key(bias),
-        x.shape,
-        x.dtype,
-        x.device,
-        str(options),
         os.environ.get("OMP_NUM_THREADS"),
     )
     if cache is None or cache.key != key:
@@ -808,15 +812,10 @@ def conv_transposed(
     options = (layer.stride, layer.padding, layer.output_padding, layer.groups)
     options += (layer.dilation,)
     weight = layer.weight
-    known = cache is not None and cache.key[2:4] == (x.shape, x.dtype)
+    known = cache is not None and cache.key[0] == _config(x, weight, options)
     if x.dtype != weight.dtype or not (
         known or supports_conv_transposed(x, weight, *options)
     ):
         return layer(x), cache
     out, cache = conv_transpose_nd(x, weight, layer.bias, *options, cache=cache)
-    if x.dim() > 3 and not x.is_contiguous():
-        # As torch: a channels-last input gives a channels-last output.
-        last = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
-        if x.is_contiguous(memory_format=last):
-            out = out.contiguous(memory_format=last)
-    return out, cache
+    return in_format_of(x, out), cache

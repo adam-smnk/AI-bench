@@ -56,8 +56,29 @@ def _taps(
     return total
 
 
-# One output row per iteration.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 1, 1]))
+def _window_taps(
+    x: Tensor,
+    at: tuple[int, int, int],
+    columns: object,
+    size: int,
+    weight: Tensor,
+    ends: tuple[int, int],
+    window: tuple[int, int, int, int],
+) -> Tensor:
+    """:func:`_taps` of the ``columns`` (``size`` of them) of every row of a window,
+    with ``ends`` zeros around them. The first row is ``at`` a batch position, channel
+    and row of ``x``."""
+    n, c, h = at
+    rows, kernel, dilation_h, dilation = window
+    total = None
+    for i in range(rows):
+        row = hl.load(x, [n, c, h + i * dilation_h, columns])
+        weights = hl.load(weight, [c, i, slice(None)])
+        total = _taps(total, row, size, weights, kernel, *ends, dilation)
+    return total
+
+
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[]))
 def _depthwise_kernel(
     x: Tensor,
     weight: Tensor,
@@ -92,135 +113,50 @@ def _depthwise_kernel(
     hl.specialize(h)
     hl.specialize(w)
     out = output_pool.empty((n, c, oh, ow), dtype=x.dtype, device=x.device)
-    for tn, tc, th in hl.tile([n, c, oh]):
-        top = th.begin * SH - PH
-        b = bias[tc.begin, :]
+    for tn, tc, th in hl.grid([n, c, oh]):
+        top = th * SH - PH
+        b = bias[tc, :]
         if min(top, h - 1 - (KH - 1) * DH - top) >= looped:
-            row = th.begin * SH - BH
+            at, window = (tn, tc, th * SH - BH), (UH, KW, DH, DW)
             if RUN:
-                a = _taps(
-                    None,
-                    x[tn.begin, tc.begin, row, 0 : span - PW],
-                    span - PW,
-                    weight[tc.begin, 0, :],
-                    KW,
-                    PW,
-                    0,
-                    DW,
+                first = span - PW
+                a = _window_taps(x, at, slice(0, first), first, weight, (PW, 0), window)
+                out[tn, tc, th, 0:RUN] = (every(a, (RUN - 1) * SW + 1, SW, RUN) + b).to(
+                    x.dtype
                 )
-                if UH > 1:
-                    for ah in hl.static_range(1, UH):
-                        a = _taps(
-                            a,
-                            x[tn.begin, tc.begin, row + ah * DH, 0 : span - PW],
-                            span - PW,
-                            weight[tc.begin, ah, :],
-                            KW,
-                            PW,
-                            0,
-                            DW,
-                        )
-                out[tn.begin, tc.begin, th.begin, 0:RUN] = (
-                    every(a, (RUN - 1) * SW + 1, SW, RUN) + b
-                ).to(x.dtype)
                 for to in hl.tile(RUN, last, block_size=RUN):
                     i = to.begin * SW - PW
                     for tx in hl.tile(i, i + span, block_size=span):
-                        v = _taps(
-                            None,
-                            x[tn.begin, tc.begin, row, tx],
-                            span,
-                            weight[tc.begin, 0, :],
-                            KW,
-                            0,
-                            0,
-                            DW,
-                        )
-                        if UH > 1:
-                            for vh in hl.static_range(1, UH):
-                                v = _taps(
-                                    v,
-                                    x[tn.begin, tc.begin, row + vh * DH, tx],
-                                    span,
-                                    weight[tc.begin, vh, :],
-                                    KW,
-                                    0,
-                                    0,
-                                    DW,
-                                )
-                        out[tn.begin, tc.begin, th.begin, to] = (
+                        v = _window_taps(x, at, tx.index, span, weight, (0, 0), window)
+                        out[tn, tc, th, to] = (
                             every(v, (RUN - 1) * SW + 1, SW, RUN) + b
                         ).to(x.dtype)
-                z = _taps(
-                    None,
-                    x[tn.begin, tc.begin, row, start:w],
-                    w - start,
-                    weight[tc.begin, 0, :],
-                    KW,
-                    0,
-                    missing,
-                    DW,
+                z = _window_taps(
+                    x, at, slice(start, w), w - start, weight, (0, missing), window
                 )
-                if UH > 1:
-                    for zh in hl.static_range(1, UH):
-                        z = _taps(
-                            z,
-                            x[tn.begin, tc.begin, row + zh * DH, start:w],
-                            w - start,
-                            weight[tc.begin, zh, :],
-                            KW,
-                            0,
-                            missing,
-                            DW,
-                        )
-                out[tn.begin, tc.begin, th.begin, last:ow] = (
+                out[tn, tc, th, last:ow] = (
                     every(z, (LAST - 1) * SW + 1, SW, LAST) + b
                 ).to(x.dtype)
             else:
-                r = _taps(
-                    None,
-                    x[tn.begin, tc.begin, row, :],
-                    w,
-                    weight[tc.begin, 0, :],
-                    KW,
-                    PW,
-                    PW,
-                    DW,
-                )
-                if UH > 1:
-                    for rh in hl.static_range(1, UH):
-                        r = _taps(
-                            r,
-                            x[tn.begin, tc.begin, row + rh * DH, :],
-                            w,
-                            weight[tc.begin, rh, :],
-                            KW,
-                            PW,
-                            PW,
-                            DW,
-                        )
-                out[tn.begin, tc.begin, th.begin, :] = (every(r, whole, SW, ow) + b).to(
-                    x.dtype
-                )
+                r = _window_taps(x, at, slice(None), w, weight, (PW, PW), window)
+                out[tn, tc, th, :] = (every(r, whole, SW, ow) + b).to(x.dtype)
         else:
             e = hl.zeros([whole], dtype=torch.float32)
-            for jh in hl.tile(KH, block_size=1):
-                zh_ = top + jh.begin * DH
+            for jh in hl.grid(KH):
+                zh_ = top + jh * DH
                 if zh_ >= 0:
                     if zh_ < h:
                         e = _taps(
                             e,
-                            x[tn.begin, tc.begin, zh_, :],
+                            x[tn, tc, zh_, :],
                             w,
-                            weight[tc.begin, jh.begin, :],
+                            weight[tc, jh, :],
                             KW,
                             PW,
                             PW,
                             DW,
                         )
-            out[tn.begin, tc.begin, th.begin, :] = (every(e, whole, SW, ow) + b).to(
-                x.dtype
-            )
+            out[tn, tc, th, :] = (every(e, whole, SW, ow) + b).to(x.dtype)
     return out
 
 
