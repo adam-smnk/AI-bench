@@ -1,0 +1,71 @@
+# Repetition, frequency and presence penalties; a third of the requests has
+# none. WORDS is the vocabulary over 32, rounded up.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+    inplace: true
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  repetition:
+    shape: [SLOTS]
+    dtype: float32
+    choices: [1.0, 1.0, 1.1, 1.3]
+  frequency:
+    shape: [SLOTS]
+    dtype: float32
+    choices: [0.0, 0.0, 0.5]
+  presence:
+    shape: [SLOTS]
+    dtype: float32
+    choices: [0.0, 0.0, 0.2, -0.4]
+  prompt_mask:
+    shape: [SLOTS, WORDS]
+    dtype: int32
+    range: [-2147483648, 2147483647]
+  counts:
+    shape: [SLOTS, VOCAB]
+    dtype: int32
+    choices: [0, 0, 0, 0, 0, 0, 1, 3]
+
+ci:
+  - params: [logits, idx_mapping, repetition, frequency, presence, prompt_mask, counts]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        SLOTS: 32
+        VOCAB: 1000
+        WORDS: 32
+      - ROWS: 1
+        SLOTS: 32
+        VOCAB: 1500
+        WORDS: 47
+      - ROWS: 17
+        SLOTS: 32
+        VOCAB: 2048
+        WORDS: 64
+
+bench-cpu:
+  - params: [logits, idx_mapping, repetition, frequency, presence, prompt_mask, counts]
+    dtype: float32
+    dims:
+      - ROWS: 12
+        SLOTS: 256
+        VOCAB: 128256
+        WORDS: 4008
+      - ROWS: 64
+        SLOTS: 256
+        VOCAB: 151936
+        WORDS: 4748
+      - ROWS: 200
+        SLOTS: 256
+        VOCAB: 151936
+        WORDS: 4748
+      - ROWS: 12
+        SLOTS: 256
+        VOCAB: 262208
+        WORDS: 8194
+    mem_bytes: "ROWS*VOCAB * 12 + ROWS*WORDS * 4"

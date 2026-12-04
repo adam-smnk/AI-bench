@@ -246,6 +246,20 @@ def _grammar(logits, requests, cu, bitmask):
     return (out,)
 
 
+def _penalties(logits, idx, repetition, frequency, presence, prompt_mask, counts):
+    out = logits.double()
+    for i, slot in enumerate(idx.tolist()):
+        for token in range(logits.shape[1]):
+            count = counts[slot, token].item()
+            bit = prompt_mask[slot, token // 32].item() >> token % 32 & 1
+            if bit or count:
+                factor = repetition[slot].item()
+                out[i, token] *= 1 / factor if out[i, token] > 0 else factor
+            out[i, token] -= frequency[slot].item() * count
+            out[i, token] -= presence[slot].item() * (count > 0)
+    return (out.to(logits.dtype),)
+
+
 DEFINITIONS = {
     "01_greedy_sample": _greedy,
     "02_sampled_and_rejected": _counts,
@@ -264,6 +278,7 @@ DEFINITIONS = {
     "16_slot_mapping": _slots,
     "17_prompt_token_ids": _prompt_ids,
     "18_grammar_bitmask": _grammar,
+    "19_penalties": _penalties,
 }
 
 

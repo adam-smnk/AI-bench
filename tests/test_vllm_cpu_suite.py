@@ -102,6 +102,7 @@ class TestSuiteHarness:
             "runner/16_slot_mapping",
             "runner/17_prompt_token_ids",
             "runner/18_grammar_bitmask",
+            "runner/19_penalties",
         ]
 
     def test_runner_directories(self, tmp_path):
