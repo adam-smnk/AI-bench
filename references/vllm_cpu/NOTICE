@@ -63,3 +63,5 @@ its changes:
   17_prompt_token_ids.py          sample/prompt_logprob.py
   18_grammar_bitmask.py           structured_outputs.py
   19_penalties.py                 sample/penalties.py
+  20_bad_words.py                 sample/bad_words.py
+  21_write_rows.py                buffer_utils.py

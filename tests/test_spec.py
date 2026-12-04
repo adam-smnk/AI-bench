@@ -530,6 +530,8 @@ class TestStructuredInputs:
         x = self._inputs({**entry, "inits": ["offsets"]}, {"N": 4})
         assert x.dtype == torch.int32
         assert x.tolist() == [0, 2, 4, 6]
+        x = self._inputs({**entry, "shape": [2, "N"], "inits": ["offsets"]}, {"N": 3})
+        assert x.tolist() == [[0, 2, 4], [0, 2, 4]]
 
     def test_inplace_inputs(self):
         """Test only inputs marked as overwritten are returned."""

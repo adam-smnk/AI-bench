@@ -99,7 +99,7 @@ Values for `inputs.<name>.inits`:
 | `transpose` | Transpose a 2D tensor. |
 | `uniform` | Fill with `Uniform(-1, 1)`. |
 | `rademacher` | Fill with random ±1 values. |
-| `offsets` | Turn the counts of a 1-D tensor into offsets: 0, then the running sum. |
+| `offsets` | Turn the counts in the last dim into offsets: 0, then the running sum. |
 
 ## Inits
 

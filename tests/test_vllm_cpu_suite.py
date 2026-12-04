@@ -36,7 +36,12 @@ def _problems() -> list[str]:
 PROBLEMS = _problems()
 RUNNER_PROBLEMS = [p for p in PROBLEMS if p.startswith("runner/")]
 # Their outputs hold -inf.
-FILTERS = ["runner/04_min_p", "runner/12_logit_bias", "runner/18_grammar_bitmask"]
+FILTERS = [
+    "runner/04_min_p",
+    "runner/12_logit_bias",
+    "runner/18_grammar_bitmask",
+    "runner/20_bad_words",
+]
 MODEL_PROBLEMS = [p for p in PROBLEMS if p not in RUNNER_PROBLEMS]
 RUNNER = ai_hr.KernelRunner(spec_type=ai_hc.SpecKey.V_CI)
 
@@ -103,6 +108,8 @@ class TestSuiteHarness:
             "runner/17_prompt_token_ids",
             "runner/18_grammar_bitmask",
             "runner/19_penalties",
+            "runner/20_bad_words",
+            "runner/21_write_rows",
         ]
 
     def test_runner_directories(self, tmp_path):

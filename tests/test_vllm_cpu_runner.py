@@ -260,6 +260,28 @@ def _penalties(logits, idx, repetition, frequency, presence, prompt_mask, counts
     return (out.to(logits.dtype),)
 
 
+def _bad_words(
+    logits, idx, word_tokens, word_offsets, num_words, ids, prompt_len, total_len
+):
+    out = logits.clone()
+    for i, slot in enumerate(idx.tolist()):
+        output = ids[slot, prompt_len[slot] : total_len[slot]].tolist()
+        for w in range(num_words[slot]):
+            start, end = word_offsets[slot, w], word_offsets[slot, w + 1]
+            *prefix, last = word_tokens[slot, start:end].tolist()
+            if output[len(output) - len(prefix) :] == prefix:
+                out[i, last] = -INF
+    return (out,)
+
+
+def _write_rows(output, indices, starts, contents, offsets):
+    out = output.clone()
+    for w, row in enumerate(indices.tolist()):
+        values = contents[offsets[w] : offsets[w + 1]]
+        out[row, starts[w] : starts[w] + len(values)] = values
+    return (out,)
+
+
 DEFINITIONS = {
     "01_greedy_sample": _greedy,
     "02_sampled_and_rejected": _counts,
@@ -279,6 +301,8 @@ DEFINITIONS = {
     "17_prompt_token_ids": _prompt_ids,
     "18_grammar_bitmask": _grammar,
     "19_penalties": _penalties,
+    "20_bad_words": _bad_words,
+    "21_write_rows": _write_rows,
 }
 
 
@@ -311,6 +335,13 @@ class TestReferences:
 
 BACKENDS = [ai_hc.Backend.TRITON, ai_hc.Backend.HELION_MLIR]
 
+# Valid Helion that the MLIR backend refuses: the store of a float constant, and a
+# variable that an if sets to a loaded element.
+REFUSED = {
+    "20_bad_words": "Value not found for node: -inf",
+    "21_write_rows": "'scf.if' op|operand type mismatch",
+}
+
 
 def _edge_rows(logits):
     """Rows with special values and ties in place of the first ones."""
@@ -329,6 +360,8 @@ def _edge_rows(logits):
 @pytest.mark.parametrize("problem", PROBLEMS)
 def test_kernels_match_reference(problem, backend):
     """Test a backend's kernel on the ci variants, twice from fresh inputs."""
+    if backend == ai_hc.Backend.HELION_MLIR and problem in REFUSED:
+        pytest.skip("test_refused_kernels")
     pytest.importorskip(
         "triton.backends.cpu" if backend == "triton" else "helion_mlir_backend"
     )
@@ -340,6 +373,17 @@ def test_kernels_match_reference(problem, backend):
         if inputs[0].is_floating_point() and len(inputs[0]) >= 4:
             edge = [_edge_rows(inputs[0]), *inputs[1:]]
             _assert_same(_run(model, edge), _run(ref, edge))
+
+
+@kernel_test
+@pytest.mark.parametrize("problem", REFUSED)
+def test_refused_kernels(problem):
+    """Test the MLIR backend refuses these with an error. If it takes one, remove it
+    from REFUSED: the test above then compares its result."""
+    pytest.importorskip("helion_mlir_backend")
+    model, inputs = next(_cases(problem, ai_hc.Backend.HELION_MLIR))
+    with pytest.raises(Exception, match=REFUSED[problem]):
+        _run(model, inputs)
 
 
 @kernel_test

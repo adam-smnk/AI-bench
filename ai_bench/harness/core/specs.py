@@ -239,7 +239,7 @@ def apply_input_inits(tensor: torch.Tensor, inits: list[str]) -> torch.Tensor:
             case InInitKey.OFFSETS:
                 # Row i holds entries [offsets[i], offsets[i + 1]).
                 offsets = torch.zeros_like(tensor)
-                offsets[1:] = tensor[:-1].cumsum(0)
+                offsets[..., 1:] = tensor[..., :-1].cumsum(-1)
                 tensor = offsets
     return tensor
 
