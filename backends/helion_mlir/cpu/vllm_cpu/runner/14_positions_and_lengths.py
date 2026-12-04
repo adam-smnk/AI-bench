@@ -7,7 +7,10 @@ from torch import Tensor
 import torch.nn as nn
 
 
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[256, 256]))
+@helion.kernel(
+    backend="mlir",
+    config=helion.Config(block_sizes=[256, 256], pid_type="persistent_blocked"),
+)
 def positions_and_lengths(
     idx_mapping: Tensor,
     query_start_loc: Tensor,

@@ -2,7 +2,8 @@
 
 The noise is that of vLLM's gumbel_sample: the hash functions and the mapping to
 a uniform follow vllm/v1/worker/gpu/sample/gumbel.py (Apache-2.0, Copyright
-contributors to the vLLM project; see references/vllm_cpu/NOTICE).
+contributors to the vLLM project; see references/vllm_cpu/NOTICE). Helion's
+reference mode can't run the kernel on a CPU, where torch doesn't shift uint32.
 """
 
 import helion
@@ -59,7 +60,10 @@ def _first_max(x: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:
 
 # A chunk of 4096 noised logits fits in L1, as it is read twice. Chunks of a row
 # go to different threads: a step may have fewer rows than there are threads.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[4096]))
+@helion.kernel(
+    backend="mlir",
+    config=helion.Config(block_sizes=[4096], pid_type="persistent_blocked"),
+)
 def gumbel_sample(
     logits: Tensor, idx_mapping: Tensor, temperature: Tensor, seeds: Tensor, pos: Tensor
 ) -> Tensor:

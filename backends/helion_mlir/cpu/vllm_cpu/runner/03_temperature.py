@@ -15,7 +15,7 @@ def apply_temperature(
     logits: Tensor, idx_mapping: Tensor, temperature: Tensor
 ) -> Tensor:
     rows, vocab = logits.shape
-    for r, v in hl.tile([rows, vocab]):
+    for r, v in hl.tile([rows, vocab], block_size=[1, hl.register_block_size(vocab)]):
         temp = temperature[idx_mapping[r.begin]]
         if (temp != 0.0) & (temp != 1.0):
             logits[r, v] = logits[r, v] / temp
@@ -24,8 +24,8 @@ def apply_temperature(
 
 class Model(nn.Module):
     def forward(self, logits, idx_mapping, temperature):
-        # Equal chunks of a row go to different threads: a step may have fewer rows
-        # than there are threads.
-        vocab = logits.shape[1]
-        chunk = vocab // math.gcd(vocab, 16)
-        return apply_temperature((1, chunk))(logits, idx_mapping, temperature)
+        # Chunks of a row go to different threads: a step may have fewer rows than
+        # there are threads. They divide the row unless that makes them tiny.
+        chunk = math.gcd(logits.shape[1], 8192)
+        chunk = chunk if chunk >= 64 else 8192
+        return apply_temperature((chunk,))(logits, idx_mapping, temperature)

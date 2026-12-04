@@ -17,17 +17,19 @@ def prefill_tokens(
     prefill_len: Tensor,
     num_computed: Tensor,
 ) -> tuple[Tensor, Tensor]:
+    ids, max_len = all_token_ids.view(-1), all_token_ids.size(1)
+    following, num_slots = next_tokens.view(-1), next_tokens.size(1)
     for r in hl.grid(idx_mapping.size(0)):
         slot = idx_mapping[r]
         computed, prefill = num_computed[slot], prefill_len[slot]
         start, end = query_start_loc[r], query_start_loc[r + 1]
         if computed < prefill:
             for t in hl.tile(start, end):
-                input_ids[t] = all_token_ids[slot, computed + t.index - start]
+                input_ids[t] = ids[slot * max_len + computed + t.index - start]
             for a in hl.tile(next_tokens.size(0)):
                 ahead = computed + end - start + a.index
-                next_tokens[a, slot] = hl.load(
-                    all_token_ids, [slot, ahead], extra_mask=ahead < prefill
+                following[a.index * num_slots + slot] = hl.load(
+                    ids, [slot * max_len + ahead], extra_mask=ahead < prefill
                 )
     return input_ids, next_tokens
 

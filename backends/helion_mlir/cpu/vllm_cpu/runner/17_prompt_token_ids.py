@@ -20,12 +20,13 @@ def prompt_token_ids(
     all_token_ids: Tensor,
 ) -> Tensor:
     out = torch.empty([num_tokens], dtype=torch.int64, device=idx_mapping.device)
+    ids, max_len = all_token_ids.view(-1), all_token_ids.size(1)
     for r in hl.grid(idx_mapping.size(0)):
         slot = idx_mapping[r]
         start = query_start_loc[r]
         first = num_computed[slot] + 1
         for t in hl.tile(start, query_start_loc[r + 1]):
-            out[t] = all_token_ids[slot, first + t.index - start].to(torch.int64)
+            out[t] = ids[slot * max_len + first + t.index - start].to(torch.int64)
     return out
 
 

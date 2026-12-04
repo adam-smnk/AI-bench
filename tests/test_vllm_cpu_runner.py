@@ -355,3 +355,60 @@ def test_helion_nan(problem):
     inputs[0][2] = NAN
     inputs[0][3, 3], inputs[0][3, 500] = INF, NAN
     _assert_same(_run(model, inputs), _run(ref, inputs))
+
+
+# torch doesn't shift uint32 on CPUs, so the reference mode can't run the hash.
+NO_REFERENCE_MODE = ["13_gumbel_sample"]
+
+
+class _GeneratedError(Exception):
+    """Ends a model's forward once its kernel's code is generated."""
+
+
+def _portable_kernel(reference_mode):
+    """helion.kernel for a backend's own kernel files, without the MLIR backend."""
+    helion = pytest.importorskip("helion")
+    from helion.runtime.ref_mode import RefMode
+
+    original = helion.kernel
+
+    def kernel(fn=None, **kwargs):
+        if fn is None:
+            return lambda fn: kernel(fn, **kwargs)
+        assert kwargs.pop("backend") == "mlir"
+        if reference_mode:
+            return original(fn, ref_mode=RefMode.EAGER, **kwargs)
+        bound = original(fn, **kwargs)
+
+        def generate(*args):
+            raise _GeneratedError(bound.bind(args).to_triton_code(kwargs["config"]))
+
+        return generate
+
+    return kernel
+
+
+class TestPortable:
+    """The kernels are valid Helion, not only what the MLIR backend accepts."""
+
+    @pytest.mark.parametrize(
+        "problem", [p for p in PROBLEMS if p not in NO_REFERENCE_MODE]
+    )
+    def test_reference_mode(self, problem, monkeypatch):
+        """Test Helion's reference mode, which runs plain torch, gives the result."""
+        pytest.importorskip("helion_mlir_backend")
+        monkeypatch.setattr("helion.kernel", _portable_kernel(reference_mode=True))
+        for (ref, inputs), (model, _) in zip(
+            _cases(problem), _cases(problem, ai_hc.Backend.HELION_MLIR)
+        ):
+            _assert_same(_run(model, inputs), _run(ref, inputs))
+
+    @pytest.mark.parametrize("problem", PROBLEMS)
+    def test_triton_code(self, problem, monkeypatch):
+        """Test Helion's own code generation takes the kernel and its config."""
+        pytest.importorskip("helion_mlir_backend")
+        monkeypatch.setattr("helion.kernel", _portable_kernel(reference_mode=False))
+        model, inputs = next(_cases(problem, ai_hc.Backend.HELION_MLIR))
+        with pytest.raises(_GeneratedError) as generated:
+            _run(model, inputs)
+        assert "@triton.jit" in str(generated.value)

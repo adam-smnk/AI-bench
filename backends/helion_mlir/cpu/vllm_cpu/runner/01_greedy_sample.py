@@ -18,7 +18,10 @@ def _first_max(x: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:
 
 # A chunk of 4096 logits fits in L1 as f32, as it is read twice. Chunks of a row
 # go to different threads: a step may have fewer rows than there are threads.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[4096]))
+@helion.kernel(
+    backend="mlir",
+    config=helion.Config(block_sizes=[4096], pid_type="persistent_blocked"),
+)
 def greedy_sample(logits: Tensor) -> Tensor:
     rows, vocab = logits.shape
     chunk = hl.register_block_size(vocab)

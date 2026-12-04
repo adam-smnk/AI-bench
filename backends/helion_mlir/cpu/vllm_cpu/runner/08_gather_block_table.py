@@ -8,7 +8,10 @@ from torch import Tensor
 import torch.nn as nn
 
 
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 1024, 1, 1024]))
+@helion.kernel(
+    backend="mlir",
+    config=helion.Config(block_sizes=[1, 1024, 1], pid_type="persistent_blocked"),
+)
 def gather_block_table(
     idx_mapping: Tensor, table: Tensor, num_blocks: Tensor, batch: Tensor
 ) -> Tensor:
@@ -19,8 +22,8 @@ def gather_block_table(
         held = b.index[None, :] < num_blocks[slot][:, None]
         batch[r, b] = torch.where(held, table[slot, b], 0)
     hl.barrier()
-    for r, b in hl.tile([num_reqs, 0], [rows, blocks]):
-        batch[r, b] = 0
+    for r in hl.tile(num_reqs, rows):
+        batch[r, :] = 0
     return batch
 
 
