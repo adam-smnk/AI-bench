@@ -16,7 +16,8 @@ def _triplet_loss(
     margin: hl.constexpr,
 ) -> torch.Tensor:
     """Mean over the rows of ``[B, N]`` of ``max(0, margin + |a-p| - |a-n|)``, as
-    ``[1]``."""
+    ``[1]``. Of long rows, the difference of the two f32 norms, large against the loss,
+    has most of its error."""
     b, n = anchor.shape
     hl.specialize(b)
     hl.specialize(n)
