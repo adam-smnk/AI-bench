@@ -8,17 +8,18 @@ from torch import Tensor
 import torch.nn as nn
 
 
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1024]))
+# One word of the mask holds the bits of 32 tokens.
+@helion.kernel(backend="mlir", config=helion.Config())
 def apply_grammar_bitmask(
     logits: Tensor, logits_indices: Tensor, cu_num_logits: Tensor, bitmask: Tensor
 ) -> Tensor:
-    for m in hl.grid(bitmask.size(0)):
-        request = logits_indices[m]
-        row = cu_num_logits[request]
-        if cu_num_logits[request + 1] > row:
-            for v in hl.tile(logits.size(1)):
-                bit = (bitmask[m, v.index // 32] >> (v.index % 32)) & 1
-                logits[row, v] = torch.where(bit == 0, float("-inf"), logits[row, v])
+    for t in hl.tile(logits.size(1), block_size=32):
+        for m in hl.grid(bitmask.size(0)):
+            request = logits_indices[m]
+            row = cu_num_logits[request]
+            if cu_num_logits[request + 1] > row:
+                bits = (bitmask[m, t.id] >> (t.index - t.begin)) & 1
+                logits[row, t] = torch.where(bits == 0, float("-inf"), logits[row, t])
     return logits
 
 

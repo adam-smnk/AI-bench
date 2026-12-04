@@ -8,18 +8,17 @@ from torch import Tensor
 import torch.nn as nn
 
 
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1024]))
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[16]))
 def write_rows(
     output: Tensor, indices: Tensor, starts: Tensor, contents: Tensor, ends: Tensor
 ) -> Tensor:
-    flat, columns = output.view(-1), output.size(1)
     for w in hl.grid(indices.size(0)):
         first = hl.zeros([], dtype=torch.int32)
         if w > 0:
             first = ends[w - 1]
-        at = indices[w].long() * columns + starts[w]
-        for t in hl.tile(first, ends[w]):
-            flat[at + t.index - first] = contents[t]
+        row, start = indices[w], starts[w]
+        for c in hl.tile(start, start + ends[w] - first):
+            output[row, c] = contents[first + c.index - start]
     return output
 
 

@@ -8,7 +8,8 @@ from torch import Tensor
 import torch.nn as nn
 
 
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1024]))
+# One word of the mask holds the bits of 32 tokens.
+@helion.kernel(backend="mlir", config=helion.Config())
 def apply_penalties(
     logits: Tensor,
     idx_mapping: Tensor,
@@ -18,18 +19,17 @@ def apply_penalties(
     prompt_mask: Tensor,
     counts: Tensor,
 ) -> Tensor:
-    words, num_words = prompt_mask.view(-1), prompt_mask.size(1)
-    for r in hl.grid(logits.size(0)):
-        slot = idx_mapping[r]
-        rep, freq, pres = repetition[slot], frequency[slot], presence[slot]
-        if (rep != 1.0) | (freq != 0.0) | (pres != 0.0):
-            for v in hl.tile(logits.size(1)):
-                x, count = logits[r, v], counts[slot, v]
-                word = words[slot * num_words + v.index // 32]
-                in_prompt = ((word >> (v.index % 32)) & 1) != 0
-                scale = torch.where(in_prompt | (count > 0), rep, 1.0)
-                x = x * torch.where(x > 0, 1.0 / scale, scale)
-                logits[r, v] = x - freq * count - pres * (count > 0)
+    for t in hl.tile(logits.size(1), block_size=32):
+        for r in hl.grid(logits.size(0)):
+            slot = idx_mapping[r]
+            rep, freq, pres = repetition[slot], frequency[slot], presence[slot]
+            if (rep != 1.0) | (freq != 0.0) | (pres != 0.0):
+                x, count = logits[r, t], counts[slot, t]
+                if rep != 1.0:
+                    bits = (prompt_mask[slot, t.id] >> (t.index - t.begin)) & 1
+                    scale = torch.where((bits != 0) | (count > 0), rep, 1.0)
+                    x = x * torch.where(x > 0, 1.0 / scale, scale)
+                logits[r, t] = x - freq * count - pres * (count > 0)
     return logits
 
 
