@@ -58,21 +58,17 @@ def _scan_kernel(
 
 
 @helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1]))
-def _exclusive_sum_kernel(x: Tensor, width: hl.constexpr, head: hl.constexpr) -> Tensor:
+def _exclusive_sum_kernel(x: Tensor, width: hl.constexpr) -> Tensor:
     """Exclusive sums of the rows of ``[B, N]``. Steps of ``width`` elements store their
-    results one column later; the first ``head`` results are made one by one, so that
-    the stores are the aligned side."""
+    results one column later."""
     b, n = x.shape
     hl.specialize(n)
     out = output_pool.empty_like(x)
     for tile_b in hl.tile(b):
         carry = hl.zeros([tile_b], dtype=torch.float64)
         out[tile_b, 0] = carry.to(x.dtype)
-        for i in hl.grid(1, head):
-            carry = carry + x[tile_b, i - 1].to(torch.float64)
-            out[tile_b, i] = carry.to(x.dtype)
-        if head < n:
-            for tile in hl.tile(head - 1, n - 1, block_size=width):
+        if n > 1:
+            for tile in hl.tile(n - 1, block_size=width):
                 v = x[tile_b, tile].to(torch.float64)
                 inner = torch.cumsum(v, dim=1)
                 result = (carry[:, None] + inner).to(x.dtype)
@@ -148,11 +144,8 @@ def cumsum(
     if exclusive:
         if mask is not None:
             raise ValueError("cumsum() is either masked or exclusive")
-        rows = _rows(x)
-        head = min(_LANES, rows.shape[1])
-        return _exclusive_sum_kernel(
-            rows, hl.constexpr(_LANES), hl.constexpr(head)
-        ).view(x.shape)
+        out = _exclusive_sum_kernel(_rows(x), hl.constexpr(_LANES))
+        return out.view(x.shape)
     return _scan(x, mask, torch.add, _sum_lanes, 0.0, reverse=reverse)
 
 
