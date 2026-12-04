@@ -210,6 +210,28 @@ def test_normalizations_of_ragged_rows(key, inits, shape, dtype):
     assert _error(out, exact) <= _best_error(_error(expected, exact), dtype)
 
 
+@pytest.mark.parametrize(
+    ("key", "inits", "x"),
+    [
+        # Logits with a large offset.
+        ("level1/24_LogSoftmax", (), torch.linspace(0, 2, 264).view(4, 66) + 1000),
+        # Results near 0.
+        ("level1/28_HardSigmoid", (), torch.linspace(-3.01, -2.9, 264).view(4, 66)),
+        ("level1/31_ELU", (1.0,), -torch.logspace(-30, 1, 264).view(4, 66)),
+    ],
+    ids=["log_softmax", "hardsigmoid", "elu"],
+)
+@kernel_test
+def test_small_results_are_accurate(key, inits, x):
+    """Each element has a small relative error, not only the largest one."""
+    ref, model = _pair(key, inits, torch.float32)
+    with torch.no_grad():
+        out, exact = model(x).double(), ref.double()(x.double())
+    assert (
+        (out - exact).abs() <= 12 * torch.finfo(torch.float32).eps * exact.abs()
+    ).all()
+
+
 def test_matmul_dropout_softmax_needs_eval_mode():
     """AI-bench runs models in eval mode, where dropout is the identity;
     random training masks cannot match the reference, so they are refused."""

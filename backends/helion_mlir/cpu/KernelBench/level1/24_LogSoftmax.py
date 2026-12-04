@@ -8,7 +8,8 @@ import torch.nn as nn
 def _log_softmax(x: torch.Tensor) -> torch.Tensor:
     """Row log-softmax in passes over column chunks: maxima, sums of
     exponentials, then the output. A tile of few rows keeps them in L2 for the
-    later passes."""
+    later passes. It subtracts the maximum first: added to the logarithm of the sum,
+    a large one would round that away."""
     m, n = x.shape
     hl.specialize(n)
     block_n = hl.register_block_size(n)
@@ -21,11 +22,10 @@ def _log_softmax(x: torch.Tensor) -> torch.Tensor:
         total = hl.zeros([tile_m, block_n], dtype=torch.float32)
         for tile_n in hl.tile(n, block_size=block_n):
             total = total + torch.exp(x[tile_m, tile_n].to(torch.float32) - row_top)
-        shift = row_top + torch.log(total.sum(-1, keepdim=True))
+        log_total = torch.log(total.sum(-1, keepdim=True))
         for tile_n in hl.tile(n, block_size=block_n):
-            out[tile_m, tile_n] = (x[tile_m, tile_n].to(torch.float32) - shift).to(
-                x.dtype
-            )
+            v = x[tile_m, tile_n].to(torch.float32) - row_top
+            out[tile_m, tile_n] = (v - log_total).to(x.dtype)
     return out
 
 
