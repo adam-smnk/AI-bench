@@ -8,9 +8,9 @@ import torch.nn as nn
 
 from helion_mlir_cpu_utils import cache_prepacked_weights
 from helion_mlir_cpu_utils import linear
+from helion_mlir_cpu_utils.kernels import omp_threads
 from helion_mlir_cpu_utils.linear import _parameter_key
 from helion_mlir_cpu_utils.linear import _storage_refs
-from helion_mlir_cpu_utils.matmul import _omp_threads
 
 
 def _gelu(x):
@@ -39,7 +39,7 @@ _ROW_MAX_BOUND: dict[tuple, object] = {}
 def _row_max(y: torch.Tensor, scale: float) -> torch.Tensor:
     y = y.contiguous()
     m, n = map(int, y.shape)
-    threads = _omp_threads()
+    threads = omp_threads()
     # Rows per tile: every thread a tile, at most 64 Ki elements (L2).
     rows = max(1, min((1 << 16) // n, -(-m // threads)))
     key = (rows, m, n, y.dtype, y.device, scale)

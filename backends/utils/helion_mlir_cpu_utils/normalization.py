@@ -7,7 +7,6 @@ one pass.
 
 from __future__ import annotations
 
-import os
 from typing import Callable
 
 import helion.language as hl
@@ -16,6 +15,7 @@ from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
+from .kernels import omp_threads
 from .kernels import per_config
 
 # f32 elements of a tile's rows: its intermediates stay in L2.
@@ -123,15 +123,11 @@ def _group_norm_kernel(
     return out
 
 
-def _threads() -> int:
-    return int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
-
-
 def _row_tile(
     rows: int, width: int, other_tiles: int = 1, elements: int = _TILE_ELEMENTS
 ) -> int:
     """Rows per tile: within ``elements`` and leaving every thread a tile."""
-    per_thread = -(-rows * other_tiles // _threads())
+    per_thread = -(-rows * other_tiles // omp_threads())
     return max(1, min(elements // width, per_thread))
 
 

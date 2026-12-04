@@ -13,7 +13,6 @@ from __future__ import annotations
 from collections import OrderedDict
 import functools
 import math
-import os
 from typing import Callable
 
 import helion
@@ -22,6 +21,7 @@ from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
+from .kernels import omp_threads
 from .kernels import per_config
 from .matmul import _prepared_call
 from .matmul import identity_epilogue
@@ -177,7 +177,7 @@ def row_sum(
     if x.dim() != 2:
         raise ValueError(f"row_sum() expects a 2-D tensor, got {tuple(x.shape)}")
     m, n = map(int, x.shape)
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     # The column block is registered first.
     block_sizes = (min(n, 512), _row_tile(m, threads))
     x = x.contiguous()
@@ -222,7 +222,7 @@ def column_sum(x: Tensor) -> Tensor:
     if m == 1:
         # New memory, as the sum is, and +0.0 where the row has -0.0, as a sum has.
         return x[0].to(torch.float32) + 0.0
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     block_sizes = (min(m, 32), max(1, min(512, -(-n // threads))))
     x = x.contiguous()
     key = (block_sizes, m, n, x.dtype, x.device)
@@ -271,7 +271,7 @@ def row_dot(
     if v.dtype != torch.float32:
         raise ValueError(f"row_dot() expects an f32 vector, got {v.dtype}")
     m, n = map(int, x.shape)
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     block_sizes = (min(n, 512), _row_tile(m, threads))
     x = x.contiguous()
     key = (block_sizes, m, n, x.dtype, x.device, epilogue)
@@ -396,7 +396,7 @@ def _arg_middle_kernel(
 def _split(b: int, m: int) -> tuple[int, int]:
     """Parts per batch entry, and rows per part, for reductions over M of
     ``[B, M, N]``: every thread gets the same number of parts, of at least 8 rows."""
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     parts = 1 if b >= 4 * threads else threads // math.gcd(b, threads)
     rows = -(-m // min(parts, max(1, m // 8)))
     return -(-m // rows), rows
@@ -521,7 +521,7 @@ def pair_sum(
             f"{tuple(b.shape)} {b.dtype}; check supports_pair_sum() first"
         )
     n = a.numel()
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     # Sixteen chunks per thread balance the load; at most 32K elements each keep
     # the running sums short.
     size = min(32768, max(_MEAN_LANES, -(-n // (16 * threads))))
