@@ -1,0 +1,57 @@
+# Log-probabilities of the sampled token and of the top-k tokens of every row.
+# The logits come in bf16 from the LM head, and in f32 if vLLM returns the
+# log-probabilities after the logits processors.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+  token_ids:
+    shape: [ROWS, TOKENS]
+    dtype: int64
+    range: [0, VOCAB]
+
+ci:
+  - params: [logits, token_ids]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        VOCAB: 1000
+        TOKENS: 6
+      - ROWS: 1
+        VOCAB: 1500
+        TOKENS: 1
+      - ROWS: 17
+        VOCAB: 2048
+        TOKENS: 21
+
+bench-cpu:
+  - params: [logits, token_ids]
+    dtype: bfloat16
+    dims:
+      - ROWS: 12
+        VOCAB: 128256
+        TOKENS: 6
+      - ROWS: 64
+        VOCAB: 128256
+        TOKENS: 6
+      - ROWS: 200
+        VOCAB: 151936
+        TOKENS: 6
+      - ROWS: 12
+        VOCAB: 262208
+        TOKENS: 6
+      - ROWS: 200
+        VOCAB: 262208
+        TOKENS: 6
+    rtol: 1.0e-4
+    atol: 1.0e-4
+    mem_bytes: "2*ROWS*VOCAB * 2"
+  - params: [logits, token_ids]
+    dtype: float32
+    dims:
+      - ROWS: 64
+        VOCAB: 151936
+        TOKENS: 6
+    rtol: 1.0e-4
+    atol: 1.0e-4
+    mem_bytes: "2*ROWS*VOCAB * 4"

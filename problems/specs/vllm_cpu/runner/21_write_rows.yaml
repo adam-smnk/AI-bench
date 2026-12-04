@@ -1,0 +1,66 @@
+# State writes of admitted requests: the ids of a prompt (up to WRITE tokens), or
+# a few block ids of running requests.
+inputs:
+  output:
+    shape: [SLOTS, MAX_LEN]
+    dtype: int32
+    range: [0, 100000]
+    inplace: true
+  indices: # row of every write
+    shape: [ROWS]
+    dtype: int32
+    range: [0, SLOTS]
+    distinct: true
+  starts:
+    shape: [ROWS]
+    dtype: int32
+    range: [0, "MAX_LEN - WRITE + 1"]
+  contents:
+    shape: ["ROWS * WRITE"]
+    dtype: int32
+    range: [0, 100000]
+  offsets: # first value of every write
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, WRITE + 1]
+    inits: [offsets]
+
+inits:
+  - dim: WRITE
+
+ci:
+  - params: [output, indices, starts, contents, offsets]
+    dims:
+      - ROWS: 5
+        WRITE: 4
+        SLOTS: 32
+        MAX_LEN: 64
+      - ROWS: 1
+        WRITE: 40
+        SLOTS: 32
+        MAX_LEN: 64
+      - ROWS: 17
+        WRITE: 1100
+        SLOTS: 32
+        MAX_LEN: 1500
+
+bench-cpu:
+  - params: [output, indices, starts, contents, offsets]
+    dims:
+      - ROWS: 1
+        WRITE: 4096
+        SLOTS: 256
+        MAX_LEN: 4096
+      - ROWS: 12
+        WRITE: 2048
+        SLOTS: 256
+        MAX_LEN: 4096
+      - ROWS: 64
+        WRITE: 1024
+        SLOTS: 256
+        MAX_LEN: 4096
+      - ROWS: 200
+        WRITE: 2
+        SLOTS: 256
+        MAX_LEN: 1024
+    mem_bytes: "ROWS*WRITE * 4"

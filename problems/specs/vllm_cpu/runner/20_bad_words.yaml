@@ -1,0 +1,99 @@
+# Tokens that would complete a bad word. A word has 1 to MAX_TOKENS tokens, and
+# the ids come from 0 to IDS, so that a small IDS gives matches.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+    inplace: true
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  word_tokens:
+    shape: [SLOTS, 1024]
+    dtype: int32
+    range: [0, IDS]
+  word_offsets: # first token of every word
+    shape: [SLOTS, 129]
+    dtype: int32
+    range: [1, MAX_TOKENS + 1]
+    inits: [offsets]
+  num_words:
+    shape: [SLOTS]
+    dtype: int32
+    range: [0, MAX_WORDS + 1]
+  all_token_ids:
+    shape: [SLOTS, MAX_LEN]
+    dtype: int32
+    range: [0, IDS]
+  prompt_len:
+    shape: [SLOTS]
+    dtype: int32
+    range: [1, PROMPT + 1]
+  total_len:
+    shape: [SLOTS]
+    dtype: int32
+    range: [PROMPT, MAX_LEN + 1]
+
+inits:
+  - dim: MAX_WORDS
+
+ci:
+  - params: [logits, idx_mapping, word_tokens, word_offsets, num_words, all_token_ids, prompt_len, total_len]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        SLOTS: 32
+        VOCAB: 1000
+        MAX_WORDS: 6
+        MAX_TOKENS: 4
+        IDS: 3
+        PROMPT: 20
+        MAX_LEN: 24
+      - ROWS: 1
+        SLOTS: 32
+        VOCAB: 1500
+        MAX_WORDS: 1
+        MAX_TOKENS: 3
+        IDS: 2
+        PROMPT: 20
+        MAX_LEN: 64
+      - ROWS: 17
+        SLOTS: 32
+        VOCAB: 2048
+        MAX_WORDS: 16
+        MAX_TOKENS: 2
+        IDS: 20
+        PROMPT: 20
+        MAX_LEN: 64
+
+bench-cpu:
+  - params: [logits, idx_mapping, word_tokens, word_offsets, num_words, all_token_ids, prompt_len, total_len]
+    dtype: float32
+    dims:
+      - ROWS: 12
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_WORDS: 16
+        MAX_TOKENS: 2
+        IDS: 1000
+        PROMPT: 1024
+        MAX_LEN: 4096
+      - ROWS: 64
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_WORDS: 16
+        MAX_TOKENS: 2
+        IDS: 1000
+        PROMPT: 1024
+        MAX_LEN: 4096
+      - ROWS: 200
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_WORDS: 16
+        MAX_TOKENS: 2
+        IDS: 1000
+        PROMPT: 1024
+        MAX_LEN: 4096
+    mem_bytes: "ROWS*MAX_WORDS * 8"

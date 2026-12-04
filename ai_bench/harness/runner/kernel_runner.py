@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -266,18 +267,28 @@ class KernelRunner:
             model = model.to(memory_format=memory_format)
         return model.eval()
 
-    def benchmark_model(self, variant, model, args) -> KernelStats:
+    def benchmark_model(
+        self, variant, model, args, inplace: Sequence[torch.Tensor] = ()
+    ) -> KernelStats:
         """Gather model's performance.
         Args:
             variant: Specs' variant entry
             model: PyTorch model
             args: Arguments to pass to the model
+            inplace: Arguments that the model overwrites. Every call starts
+                from their original values
         Returns:
             Performance statistics
         """
         # Call model directly to avoid skipping extra hooks if present.
         # It allows 'torch.compile' decorator to be invoked correctly.
         fn = model
+
+        originals = [(arg, arg.clone()) for arg in inplace]
+
+        def reset():
+            for arg, original in originals:
+                arg.copy_(original)
 
         # Measure performance.
         with torch.no_grad():
@@ -288,7 +299,9 @@ class KernelRunner:
                 rep=self.rep,
                 min_cache_nuke_mib=self.min_cache_nuke_mib,
                 device=self.device,
+                reset=reset,
             )
+        reset()
         meas_us = time_stats.mean
 
         # Statistics - FLOPs.
@@ -448,7 +461,12 @@ class KernelRunner:
                 continue
 
             self.logger.info(f"Benchmarking: {variant}")
-            kernel_stats = self.benchmark_model(variant, model, args)
+            kernel_stats = self.benchmark_model(
+                variant,
+                model,
+                args,
+                inplace=ai_hc.get_inplace_inputs(variant, spec_inputs, args),
+            )
             stats.append(kernel_stats)
 
         # Report statistics for all variants

@@ -1,0 +1,86 @@
+# The next prompt tokens of the requests that still process their prompt, and
+# one token ahead.
+inputs:
+  input_ids:
+    shape: ["ROWS * MAX_QUERY"]
+    dtype: int32
+    range: [0, VOCAB]
+    inplace: true
+  next_tokens:
+    shape: [LOOKAHEAD, SLOTS]
+    dtype: int32
+    range: [0, VOCAB]
+    inplace: true
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  query_start_loc: # first token of every request in the step
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_QUERY + 1]
+    inits: [offsets]
+  all_token_ids:
+    shape: [SLOTS, MAX_LEN]
+    dtype: int32
+    range: [0, VOCAB]
+  prefill_len:
+    shape: [SLOTS]
+    dtype: int32
+    range: [1, MAX_LEN + 1]
+  num_computed:
+    shape: [SLOTS]
+    dtype: int32
+    range: [0, "MAX_LEN - MAX_QUERY + 1"]
+
+ci:
+  - params: [input_ids, next_tokens, idx_mapping, query_start_loc, all_token_ids, prefill_len, num_computed]
+    dims:
+      - ROWS: 5
+        MAX_QUERY: 4
+        LOOKAHEAD: 1
+        SLOTS: 32
+        VOCAB: 1000
+        MAX_LEN: 64
+      - ROWS: 1
+        MAX_QUERY: 40
+        LOOKAHEAD: 3
+        SLOTS: 32
+        VOCAB: 1000
+        MAX_LEN: 64
+      - ROWS: 17
+        MAX_QUERY: 30
+        LOOKAHEAD: 1
+        SLOTS: 32
+        VOCAB: 1000
+        MAX_LEN: 64
+
+bench-cpu:
+  - params: [input_ids, next_tokens, idx_mapping, query_start_loc, all_token_ids, prefill_len, num_computed]
+    dims:
+      - ROWS: 1
+        MAX_QUERY: 2048
+        LOOKAHEAD: 1
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 4
+        MAX_QUERY: 1024
+        LOOKAHEAD: 1
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 12
+        MAX_QUERY: 341
+        LOOKAHEAD: 1
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 64
+        MAX_QUERY: 64
+        LOOKAHEAD: 1
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+    mem_bytes: "2*ROWS*MAX_QUERY * 4"

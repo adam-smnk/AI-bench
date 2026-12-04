@@ -96,6 +96,12 @@ Environment file (.env) example:
         metavar=("KERNEL_PATH", "SPEC_PATH"),
     )
 
+    runner_group.add_argument(
+        "--suite",
+        default=runner.DEFAULT_SUITE,
+        help="Problem suite to run, e.g. vllm_cpu (default: %(default)s)",
+    )
+
     # Environment file options
     env_group = parser.add_argument_group("environment file options")
     env_exclusive = env_group.add_mutually_exclusive_group()
@@ -433,6 +439,7 @@ def main(argv: list[str] | None = None) -> int:
             note=args.note,
             validate_only=args.ci,
             dtype=args.dtype,
+            suite=args.suite,
         )
         kb_runner.run_kernels()
         return 0

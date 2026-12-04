@@ -1,0 +1,65 @@
+# Residual add fused with RMSNorm; two outputs: the normalized sum and the
+# new residual. GEMMA selects the weight (1 + w) of Gemma models.
+inputs:
+  x:
+    shape: [ROWS, HIDDEN]
+    dtype: inherit
+  residual:
+    shape: [ROWS, HIDDEN]
+    dtype: inherit
+
+inits:
+  - dim: HIDDEN
+  - dim: EPS
+  - dim: GEMMA
+
+ci:
+  - params: [x, residual]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        HIDDEN: 40
+        EPS: 1.0e-5
+        GEMMA: false
+      - ROWS: 3
+        HIDDEN: 100
+        EPS: 1.0e-6
+        GEMMA: true
+      - ROWS: 17
+        HIDDEN: 130
+        EPS: 1.0e-6
+        GEMMA: false
+
+bench-cpu:
+  - params: [x, residual]
+    dtype: bfloat16
+    dims:
+      # Llama-3.1-8B, prefill and decode.
+      - ROWS: 2048
+        HIDDEN: 4096
+        EPS: 1.0e-5
+        GEMMA: false
+      - ROWS: 64
+        HIDDEN: 4096
+        EPS: 1.0e-5
+        GEMMA: false
+      # Qwen3-4B, prefill and decode with 12 sequences.
+      - ROWS: 2048
+        HIDDEN: 2560
+        EPS: 1.0e-6
+        GEMMA: false
+      - ROWS: 12
+        HIDDEN: 2560
+        EPS: 1.0e-6
+        GEMMA: false
+      # Gemma-3-4B, prefill and decode.
+      - ROWS: 2048
+        HIDDEN: 2560
+        EPS: 1.0e-6
+        GEMMA: true
+      - ROWS: 64
+        HIDDEN: 2560
+        EPS: 1.0e-6
+        GEMMA: true
+    atol: 2.e-2 # outputs reach 10 to 20 with the random weight
+    mem_bytes: "(4*ROWS*HIDDEN + HIDDEN) * 2" # bf16

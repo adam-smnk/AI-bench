@@ -10,6 +10,7 @@ from .finder import kernel_bench_dir
 from .finder import mlir_kernels_dir
 from .finder import mlir_schedules_dir
 from .finder import project_root
+from .finder import references_dir
 from .finder import reset_configuration
 from .finder import specs
 from .finder import sycl_kernels_dir
@@ -38,6 +39,7 @@ __all__ = [
     "mlir_kernels_dir",
     "mlir_schedules_dir",
     "project_root",
+    "references_dir",
     "reset_configuration",
     "specs",
     "sycl_kernels_dir",

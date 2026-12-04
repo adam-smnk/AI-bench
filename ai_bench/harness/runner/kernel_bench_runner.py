@@ -12,13 +12,14 @@ from ai_bench import utils as ai_utils
 from ai_bench.harness import core as ai_hc
 from ai_bench.utils.csv_logger import CSVLogger
 
+DEFAULT_SUITE = "KernelBench"
 _NATIVE_BACKENDS = frozenset({ai_hc.Backend.SYCL})
 _NATIVE_EXTENSIONS = {ai_hc.Backend.SYCL: ".cpp"}
 
 
 class KernelBenchRunner(KernelRunner):
     """
-    Run KernelBench problems.
+    Run KernelBench problems, or those of another suite.
 
     Args:
         spec_type: Type of problem spec to use
@@ -29,6 +30,7 @@ class KernelBenchRunner(KernelRunner):
         note: Optional note to include in CSV
         validate_only: Force a single validation run instead of benchmarking
         dtype: Run only variants whose problem-spec dtype matches this value
+        suite: Problem suite: the name of its spec directory, e.g. 'vllm_cpu'
     """
 
     def __init__(
@@ -42,6 +44,7 @@ class KernelBenchRunner(KernelRunner):
         note: str = "",
         validate_only: bool = False,
         dtype: str | None = None,
+        suite: str = DEFAULT_SUITE,
     ):
         super().__init__(
             spec_type=spec_type,
@@ -52,7 +55,8 @@ class KernelBenchRunner(KernelRunner):
             validate_only=validate_only,
             dtype=dtype,
         )
-        self.specs = ai_utils.specs() / "KernelBench"
+        self.suite = suite
+        self.specs = ai_utils.specs() / suite
         self.csv_path = csv_path
         self.note = note
         self.csv_fieldnames = [
@@ -89,35 +93,24 @@ class KernelBenchRunner(KernelRunner):
 
         # Set kernel directory based on backend.
         if self.is_torch_backend():
-            self.kernels = ai_utils.kernel_bench_dir() / "KernelBench"
+            if suite == DEFAULT_SUITE:
+                self.kernels = ai_utils.kernel_bench_dir() / "KernelBench"
+            else:
+                self.kernels = ai_utils.references_dir() / suite
         elif self.backend == ai_hc.Backend.TRITON:
-            self.kernels = (
-                ai_utils.triton_kernels_dir() / self.device.type / "KernelBench"
-            )
+            self.kernels = ai_utils.triton_kernels_dir() / self.device.type / suite
         elif self.backend == ai_hc.Backend.CUTILE:
-            self.kernels = (
-                ai_utils.cutile_kernels_dir() / self.device.type / "KernelBench"
-            )
+            self.kernels = ai_utils.cutile_kernels_dir() / self.device.type / suite
         elif self.backend == ai_hc.Backend.HELION:
-            self.kernels = (
-                ai_utils.helion_kernels_dir() / self.device.type / "KernelBench"
-            )
+            self.kernels = ai_utils.helion_kernels_dir() / self.device.type / suite
         elif self.backend == ai_hc.Backend.HELION_MLIR:
-            self.kernels = (
-                ai_utils.helion_mlir_kernels_dir() / self.device.type / "KernelBench"
-            )
+            self.kernels = ai_utils.helion_mlir_kernels_dir() / self.device.type / suite
         elif self.backend == ai_hc.Backend.MLIR:
-            self.kernels = (
-                ai_utils.mlir_kernels_dir() / self.device.type / "KernelBench"
-            )
+            self.kernels = ai_utils.mlir_kernels_dir() / self.device.type / suite
         elif self.backend == ai_hc.Backend.GLUON:
-            self.kernels = (
-                ai_utils.gluon_kernels_dir() / self.device.type / "KernelBench"
-            )
+            self.kernels = ai_utils.gluon_kernels_dir() / self.device.type / suite
         elif self.backend == ai_hc.Backend.SYCL:
-            self.kernels = (
-                ai_utils.sycl_kernels_dir() / self.device.type / "KernelBench"
-            )
+            self.kernels = ai_utils.sycl_kernels_dir() / self.device.type / suite
         else:
             raise ValueError(f"Unsupported backend: {self.backend}")
 
@@ -127,7 +120,7 @@ class KernelBenchRunner(KernelRunner):
             )
 
     def get_spec_dirs(self) -> list[Path]:
-        """Get KernelBench level dirs.
+        """Get the suite's problem group dirs (KernelBench levels).
         Returns:
             Paths to spec directories
         """
@@ -140,7 +133,7 @@ class KernelBenchRunner(KernelRunner):
         return _NATIVE_EXTENSIONS.get(self.backend, ".py")
 
     def run_kernels(self):
-        """Run all KernelBench kernels."""
+        """Run all kernels of the suite."""
         self.logger.info(f"Kernels: {self.kernels}")
         self.print_info(self.logger.info)
 

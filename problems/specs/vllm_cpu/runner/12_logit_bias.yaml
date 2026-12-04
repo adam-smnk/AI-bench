@@ -1,0 +1,107 @@
+# Allowed tokens, logit bias and minimum length of every request, in place. vLLM
+# reserves 1024 allowed tokens, 1024 biased ones and 128 stop tokens per request;
+# most requests use few of them.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+    inplace: true
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  pos:
+    shape: [ROWS]
+    dtype: int64
+    range: [0, 4096]
+  num_allowed:
+    shape: [SLOTS]
+    dtype: int32
+    choices: [0, 0, 0, 5, 16]
+  allowed_ids:
+    shape: [SLOTS, IDS]
+    dtype: int32
+    range: [0, VOCAB]
+    distinct: true
+  num_bias:
+    shape: [SLOTS]
+    dtype: int32
+    choices: [0, 0, 1, 8]
+  bias_ids:
+    shape: [SLOTS, IDS]
+    dtype: int32
+    range: [0, VOCAB]
+    distinct: true
+  bias:
+    shape: [SLOTS, IDS]
+    dtype: float32
+  min_lens:
+    shape: [SLOTS]
+    dtype: int32
+    range: [1, 4096]
+  num_stop:
+    shape: [SLOTS]
+    dtype: int32
+    choices: [0, 1, 3]
+  stop_ids:
+    shape: [SLOTS, STOPS]
+    dtype: int32
+    range: [0, VOCAB]
+    distinct: true
+
+ci:
+  - params: [logits, idx_mapping, pos, num_allowed, allowed_ids, num_bias, bias_ids, bias, min_lens, num_stop, stop_ids]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        VOCAB: 1000
+        SLOTS: 32
+        IDS: 16
+        STOPS: 5
+      - ROWS: 1
+        VOCAB: 1500
+        SLOTS: 32
+        IDS: 16
+        STOPS: 5
+      - ROWS: 17
+        VOCAB: 2048
+        SLOTS: 32
+        IDS: 16
+        STOPS: 5
+
+bench-cpu:
+  - params: [logits, idx_mapping, pos, num_allowed, allowed_ids, num_bias, bias_ids, bias, min_lens, num_stop, stop_ids]
+    dtype: float32
+    dims:
+      - ROWS: 12
+        VOCAB: 128256
+        SLOTS: 256
+        IDS: 1024
+        STOPS: 128
+      - ROWS: 64
+        VOCAB: 128256
+        SLOTS: 256
+        IDS: 1024
+        STOPS: 128
+      - ROWS: 64
+        VOCAB: 151936
+        SLOTS: 256
+        IDS: 1024
+        STOPS: 128
+      - ROWS: 200
+        VOCAB: 151936
+        SLOTS: 256
+        IDS: 1024
+        STOPS: 128
+      - ROWS: 12
+        VOCAB: 262208
+        SLOTS: 256
+        IDS: 1024
+        STOPS: 128
+      - ROWS: 200
+        VOCAB: 262208
+        SLOTS: 256
+        IDS: 1024
+        STOPS: 128
+    mem_bytes: "ROWS * VOCAB * 4"
