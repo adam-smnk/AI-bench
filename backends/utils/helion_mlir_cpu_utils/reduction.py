@@ -323,7 +323,8 @@ def _reduce_middle_kernel(
     hl.specialize(n)
     partial = torch.empty([b, parts, n], dtype=torch.float64, device=x.device)
     out = output_pool.empty([b, n], dtype=x.dtype, device=x.device)
-    for tile_b, tile_p, tile_n in hl.tile([b, parts, n]):
+    block_n = hl.register_block_size(n)
+    for tile_b, tile_p, tile_n in hl.tile([b, parts, n], block_size=[1, 1, block_n]):
         acc = hl.full([tile_b, tile_n], unit, dtype=torch.float64)
         begin = tile_p.begin * rows
         end = min(begin + rows, m)
@@ -367,7 +368,8 @@ def _arg_middle_kernel(
     best_part = torch.empty([b, parts, n], dtype=torch.float32, device=x.device)
     row_part = torch.empty([b, parts, n], dtype=torch.int32, device=x.device)
     out = output_pool.empty([b, n], dtype=torch.int64, device=x.device)
-    for tile_b, tile_p, tile_n in hl.tile([b, parts, n]):
+    block_n = hl.register_block_size(n)
+    for tile_b, tile_p, tile_n in hl.tile([b, parts, n], block_size=[1, 1, block_n]):
         begin = tile_p.begin * rows
         best = hl.full([tile_b, tile_n], unit, dtype=torch.float32)
         row = hl.zeros([tile_b, tile_n], dtype=torch.int32)
@@ -438,7 +440,7 @@ def reduce_dim(x: Tensor, dim: int, kind: str, *, keepdim: bool = False) -> Tens
     columns = min(n, _REDUCE_COLUMNS)
     x3 = x.contiguous().view(b, m, n)
     split = (hl.constexpr(parts), hl.constexpr(rows))
-    block_sizes = (1, 1, columns, 1, columns)
+    block_sizes = (columns, 1, columns)
     if kind in _ARG_REDUCTIONS:
         better, unit = _ARG_REDUCTIONS[kind]
         kernel = _arg_middle_kernel(block_sizes)
