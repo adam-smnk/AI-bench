@@ -94,8 +94,9 @@ _HERE = object()
 
 def _parameter_key(parameter: Tensor | None) -> object:
     """Changes with the parameter's storage, also when a replacement gets the freed
-    data's address, and with in-place ops. The cache holds :func:`_storage_refs`. The
-    key of an inference tensor equals no other: its in-place ops can't be seen."""
+    data's address, with its view of it (a square weight may be transposed) and with
+    in-place ops. The cache holds :func:`_storage_refs`. The key of an inference tensor
+    equals no other: its in-place ops can't be seen."""
     if parameter is None:
         return None
     if parameter.is_inference():
@@ -106,6 +107,7 @@ def _parameter_key(parameter: Tensor | None) -> object:
         parameter.data_ptr(),
         parameter._version,
         parameter.shape,
+        parameter.stride(),
         parameter.dtype,
     )
 
