@@ -236,6 +236,8 @@ def _run_kernel(
     ):
         if td.begin % stride_d == phase_d:
             if th.begin % stride_h == phase_h:
+                # (The last run may read past the input. It's only for outputs past the
+                # end of the row, which the store cuts.)
                 j = to.begin // len(phases)
                 for tj in hl.tile(j, j + run, block_size=run):
                     tiles = _tiles(
