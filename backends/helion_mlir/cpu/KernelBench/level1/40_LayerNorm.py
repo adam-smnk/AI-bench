@@ -83,6 +83,8 @@ class Model(nn.Module):
         if ln.weight is None or ln.bias is None:
             raise ValueError("only LayerNorm with affine parameters")
         n = ln.weight.numel()
+        if n == 1:
+            return ln(x)
         chunk = _chunk(n)
         chunks = (n // chunk, chunk)
         x3 = x.contiguous().view(-1, *chunks)

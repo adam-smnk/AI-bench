@@ -80,6 +80,8 @@ class Model(nn.Module):
         channels = (groups, c // groups)
         x4 = x.contiguous().view(b, *channels, -1)
         hw = x4.shape[-1]
+        if hw == 1:
+            return gn(x)
         # Stats chunks 256 wide (swept best), output tiles up to 4096 wide.
         return _kernel(min(hw, 256), min(hw, 4096))(
             x4, gn.weight.view(channels), gn.bias.view(channels), hl.constexpr(gn.eps)

@@ -50,10 +50,8 @@ class Model(nn.Module):
         self.dim = dim
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.dim not in (1, -1) or x.dim() != 2:
-            raise ValueError(
-                f"expected a row log-softmax of a 2-D tensor, got dim={self.dim}"
-            )
+        if self.dim not in (1, -1) or x.dim() != 2 or x.shape[1] == 1:
+            return torch.log_softmax(x, dim=self.dim)
         m, n = x.shape
         # Rows per tile: few enough to stay in L2 between passes (<= 1 MiB of f32),
         # at most 16, and every thread gets a tile; 1024-wide chunks swept best.

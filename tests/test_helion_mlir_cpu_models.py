@@ -232,6 +232,25 @@ def test_small_results_are_accurate(key, inits, x):
     ).all()
 
 
+@pytest.mark.parametrize(
+    ("key", "inits", "shape"),
+    [
+        ("level1/23_Softmax", (), (3, 1)),
+        ("level1/23_Softmax", (), (2, 5, 3)),
+        ("level1/24_LogSoftmax", (), (3, 1)),
+        ("level1/24_LogSoftmax", (0,), (5, 3)),
+        ("level1/35_GroupNorm_", (4, 2), (2, 4, 1, 1)),
+        ("level1/40_LayerNorm", ((1, 1, 1),), (2, 1, 1, 1)),
+    ],
+)
+def test_shapes_without_a_kernel(key, inits, shape):
+    """Rows of one element, other ranks and dims: the models fall back to torch."""
+    ref, model = _pair(key, inits, torch.float32)
+    x = torch.rand(shape)
+    with torch.no_grad():
+        assert torch.equal(model(x), ref(x))
+
+
 def test_matmul_dropout_softmax_needs_eval_mode():
     """AI-bench runs models in eval mode, where dropout is the identity;
     random training masks cannot match the reference, so they are refused."""

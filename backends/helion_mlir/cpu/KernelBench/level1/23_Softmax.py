@@ -45,6 +45,8 @@ class Model(nn.Module):
         super().__init__()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() != 2 or x.shape[1] == 1:
+            return torch.softmax(x, dim=1)
         m, n = x.shape
         # Rows per tile: few enough to stay in L2 between passes (<= 1 MiB of f32),
         # at most 16, and every thread gets a tile; 1024-wide chunks swept best.
