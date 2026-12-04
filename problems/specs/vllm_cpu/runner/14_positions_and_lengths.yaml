@@ -1,0 +1,63 @@
+# Positions of a step's tokens and the length of every sequence after it. A step
+# holds one token per request, or parts of prompts up to a budget of about 2048.
+inputs:
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  query_start_loc: # first token of every request in the step
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_QUERY + 1]
+    inits: [offsets]
+  num_computed:
+    shape: [SLOTS]
+    dtype: int32
+    range: [0, 4096]
+  pos:
+    shape: ["ROWS * MAX_QUERY"]
+    dtype: int64
+    range: [0, 4096]
+    inplace: true
+  seq_lens:
+    shape: [SLOTS]
+    dtype: int32
+    range: [0, 4096]
+    inplace: true
+
+ci:
+  - params: [idx_mapping, query_start_loc, num_computed, pos, seq_lens]
+    dims:
+      - ROWS: 5
+        MAX_QUERY: 4
+        SLOTS: 32
+      - ROWS: 1
+        MAX_QUERY: 40
+        SLOTS: 32
+      - ROWS: 17
+        MAX_QUERY: 30
+        SLOTS: 32
+
+bench-cpu:
+  - params: [idx_mapping, query_start_loc, num_computed, pos, seq_lens]
+    dims:
+      - ROWS: 12
+        MAX_QUERY: 1
+        SLOTS: 256
+      - ROWS: 64
+        MAX_QUERY: 1
+        SLOTS: 256
+      - ROWS: 200
+        MAX_QUERY: 1
+        SLOTS: 256
+      - ROWS: 4
+        MAX_QUERY: 1024
+        SLOTS: 256
+      - ROWS: 12
+        MAX_QUERY: 341
+        SLOTS: 256
+      - ROWS: 64
+        MAX_QUERY: 64
+        SLOTS: 256
+    mem_bytes: "ROWS * MAX_QUERY * 8 + (ROWS * 4 + SLOTS) * 4"

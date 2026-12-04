@@ -193,6 +193,59 @@ def _gumbel(logits, idx, temperature, seeds, pos):
     return (torch.tensor(best),)
 
 
+def _positions(idx, starts, num_computed, pos, seq_lens):
+    pos, lengths = pos.clone(), torch.zeros_like(seq_lens)
+    for i, slot in enumerate(idx.tolist()):
+        before = num_computed[slot].item()
+        tokens = range(starts[i], starts[i + 1])
+        lengths[i] = before + len(tokens)
+        for k, t in enumerate(tokens):
+            pos[t] = before + k
+    return pos, lengths
+
+
+def _prefill(input_ids, next_tokens, idx, starts, ids, prefill_len, num_computed):
+    input_ids, next_tokens = input_ids.clone(), next_tokens.clone()
+    for i, slot in enumerate(idx.tolist()):
+        at, end = num_computed[slot].item(), prefill_len[slot].item()
+        if at >= end:
+            continue
+        for t in range(starts[i], starts[i + 1]):
+            input_ids[t] = ids[slot, at]
+            at += 1
+        for k in range(len(next_tokens)):
+            next_tokens[k, slot] = ids[slot, at + k] if at + k < end else 0
+    return input_ids, next_tokens
+
+
+def _slots(idx, starts, pos, table, slots):
+    out = torch.full_like(slots, -1)
+    for i, slot in enumerate(idx.tolist()):
+        for t in range(starts[i], starts[i + 1]):
+            block, offset = divmod(pos[t].item(), 128)
+            if slot >= 0:
+                out[t] = table[slot, block].item() * 128 + offset
+    return (out,)
+
+
+def _prompt_ids(starts, idx, num_computed, ids):
+    out = []
+    for i, slot in enumerate(idx.tolist()):
+        first = num_computed[slot].item() + 1
+        out += ids[slot, first : first + (starts[i + 1] - starts[i]).item()].tolist()
+    return (torch.tensor(out),)
+
+
+def _grammar(logits, requests, cu, bitmask):
+    out = logits.clone()
+    for words, request in zip(bitmask.tolist(), requests.tolist()):
+        for row in range(cu[request], cu[request + 1]):
+            for token in range(logits.shape[1]):
+                if not words[token // 32] >> token % 32 & 1:
+                    out[row, token] = -INF
+    return (out,)
+
+
 DEFINITIONS = {
     "01_greedy_sample": _greedy,
     "02_sampled_and_rejected": _counts,
@@ -206,6 +259,11 @@ DEFINITIONS = {
     "11_post_update": _post_update,
     "12_logit_bias": _logit_bias,
     "13_gumbel_sample": _gumbel,
+    "14_positions_and_lengths": _positions,
+    "15_prefill_tokens": _prefill,
+    "16_slot_mapping": _slots,
+    "17_prompt_token_ids": _prompt_ids,
+    "18_grammar_bitmask": _grammar,
 }
 
 

@@ -57,3 +57,8 @@ its changes:
   11_post_update.py               input_batch.py
   12_logit_bias.py                sample/logit_bias.py
   13_gumbel_sample.py             as 01_greedy_sample.py
+  14_positions_and_lengths.py     input_batch.py
+  15_prefill_tokens.py            input_batch.py
+  16_slot_mapping.py              block_table.py, buffer_utils.py
+  17_prompt_token_ids.py          sample/prompt_logprob.py
+  18_grammar_bitmask.py           structured_outputs.py

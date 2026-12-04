@@ -1,0 +1,80 @@
+# Slot in the KV cache of every token of a step, for one KV cache group with
+# blocks of 128 tokens. A request holds up to BLOCKS of them.
+inputs:
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  query_start_loc: # first token of every request in the step
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_QUERY + 1]
+    inits: [offsets]
+  pos:
+    shape: ["ROWS * MAX_QUERY"]
+    dtype: int64
+    range: [0, "BLOCKS * 128"]
+  table:
+    shape: [SLOTS, BLOCKS]
+    dtype: int32
+    range: [1, 100000]
+  slots:
+    shape: [TOKENS]
+    dtype: int64
+    range: [0, 1000]
+    inplace: true
+
+ci:
+  - params: [idx_mapping, query_start_loc, pos, table, slots]
+    dims:
+      - ROWS: 5
+        MAX_QUERY: 4
+        SLOTS: 32
+        BLOCKS: 8
+        TOKENS: 600
+      - ROWS: 1
+        MAX_QUERY: 40
+        SLOTS: 32
+        BLOCKS: 8
+        TOKENS: 600
+      - ROWS: 17
+        MAX_QUERY: 30
+        SLOTS: 32
+        BLOCKS: 8
+        TOKENS: 600
+
+bench-cpu:
+  - params: [idx_mapping, query_start_loc, pos, table, slots]
+    dims:
+      - ROWS: 12
+        MAX_QUERY: 1
+        SLOTS: 256
+        BLOCKS: 1024
+        TOKENS: 4096
+      - ROWS: 64
+        MAX_QUERY: 1
+        SLOTS: 256
+        BLOCKS: 1024
+        TOKENS: 4096
+      - ROWS: 200
+        MAX_QUERY: 1
+        SLOTS: 256
+        BLOCKS: 1024
+        TOKENS: 4096
+      - ROWS: 4
+        MAX_QUERY: 1024
+        SLOTS: 256
+        BLOCKS: 1024
+        TOKENS: 4096
+      - ROWS: 12
+        MAX_QUERY: 341
+        SLOTS: 256
+        BLOCKS: 1024
+        TOKENS: 4096
+      - ROWS: 64
+        MAX_QUERY: 64
+        SLOTS: 256
+        BLOCKS: 1024
+        TOKENS: 4096
+    mem_bytes: "ROWS*MAX_QUERY * 12 + TOKENS * 8"
