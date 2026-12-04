@@ -21,8 +21,8 @@ which splits them into runs and packs the input tile of every tap.
 Interface of :func:`correlation` and its parts, in index order:
 
 - input: a contiguous ``[N, G * ICg, D, H, W]`` (or fewer spatial dims), padded: no
-  tap reads past its end, except along the last dim, where missing elements are
-  zeros;
+  tap reads past its end, except along the last dim, where :func:`correlation` adds
+  the zeros that are missing;
 - ``taps``: one offset per spatial dim and tap, all static and at least 0, with
   the dilation multiplied in, in any order and spacing;
 - tap weights: ``[G, T, OCg, ICg]``, in the order of the taps; :func:`pack_taps`
@@ -497,14 +497,17 @@ def correlation(
         values, w = _row_values(split, out3[2], width, stride, last_pad, m_pad)
         return _correlate_rows, w, tuple(values.values())
 
+    # Elements along the last dim that the taps read, the padding before it included.
+    read = (out3[2] - 1) * stride[2] + max(w for _, _, w in offsets) + 1
     plans: dict[int, tuple[object, Tensor, tuple[object, ...]]] = {}
 
     def call(x: Tensor) -> Tensor:
         if split is None:
             # Runs are read in place: the padding, and whole strides, as a copy.
-            high = -(int(x.shape[-1]) + last_pad) % stride[2]
+            width = int(x.shape[-1]) + last_pad
+            whole = -(-max(width, read) // stride[2]) * stride[2]
             zeros = (0,) * (spatial - 1)
-            x = pad_nd(x, (*zeros, last_pad), (*zeros, high))
+            x = pad_nd(x, (*zeros, last_pad), (*zeros, whole - width))
         n, width = int(x.shape[0]), int(x.shape[-1])
         x6 = x.contiguous().view(n, g, ic, *unit, *x.shape[2:])
         if split is None and stride[2] > 1:
