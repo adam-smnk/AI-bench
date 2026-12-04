@@ -613,9 +613,7 @@ class ConvTransposedCache(NamedTuple):
 
 def _is_correlation(weight: Tensor, axes: Sequence[AxisPlan], groups: int) -> bool:
     """Whether :func:`~.conv.correlation` makes the long rows of one phase."""
-    # (In f32, its long padded rows may abort LLVM: "too many operands to fit into
-    # SDNode".)
-    plain = all(a.stride == 1 for a in axes) and weight.dtype == torch.bfloat16
+    plain = all(a.stride == 1 for a in axes)
     return plain and not row_run(axes[-1].phases[0].count, weight, groups)
 
 
