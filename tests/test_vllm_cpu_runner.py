@@ -285,7 +285,7 @@ def _write_rows(output, indices, starts, contents, offsets):
 def _top_k_top_p(logits, k, p):
     out = logits.clone()
     for i, row in enumerate(logits.double().tolist()):
-        order = sorted(range(len(row)), key=lambda j: (row[j], j))
+        order = sorted(range(len(row)), key=lambda j: (row[j], -j))
         kth = row[order[len(row) - min(max(k[i].item(), 1), len(row))]]
         kept = [j for j in order if row[j] >= kth]
         mass = [math.exp(row[j] - row[kept[-1]]) for j in kept]

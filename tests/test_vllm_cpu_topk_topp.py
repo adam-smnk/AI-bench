@@ -29,10 +29,12 @@ def _op():
 
 
 def _definition(logits, k, p):
-    """Kept mask: vLLM's sort-based reference in f64 with a stable sort."""
+    """Kept mask: vLLM's sort-based reference in f64, ties ordered so that
+    the first ones by position stay (as vLLM's kernel keeps them)."""
     x = logits.double()
     vocab = x.shape[1]
-    srt, idx = x.sort(dim=-1, stable=True)
+    srt, idx = x.flip(-1).sort(dim=-1, stable=True)
+    idx = vocab - 1 - idx
     if k is not None:
         kth = srt.gather(1, (vocab - k.clamp(1, vocab).long())[:, None])
         srt = srt.masked_fill(srt < kth, -INF)
@@ -119,6 +121,175 @@ def test_ties_at_the_top_p_boundary(which):
         # Same counts per row; positions too, unless an f32 sum lands on
         # the other side of a boundary.
         assert (mask.sum(-1) - ref.sum(-1)).abs().max() <= 1
+
+
+def test_ties_keep_the_first_by_position():
+    """As vLLM's kernel (test_topp_tie_break_deterministic): of a tie at the
+    top-p boundary, the first copies by position stay."""
+    op = _op()
+    x = torch.full((4, 4096), -INF)
+    x[:, :1000] = 1.0
+    x[:, 1000:2000] = 0.0
+    p = torch.full((4,), 0.5)
+    kept = (op(x.clone(), None, p) != -INF).nonzero()[:, 1].view(4, -1)
+    assert torch.equal(kept, torch.arange(kept.shape[1]).expand_as(kept))
+    assert kept.shape[1] == _definition(x, None, p).sum(-1)[0]
+
+
+@pytest.mark.parametrize("p_value", [1e-9, 0.0, -0.5])
+def test_tiny_p_on_a_tied_maximum_keeps_one(p_value):
+    """p below the mass of one logit, 0 or negative, with the maximum tied:
+    one logit stays, the first, as the reference keeps one."""
+    op = _op()
+    x = torch.zeros(3, 512)
+    x[1, 100:] = -1.0
+    x[2] = torch.randn(512, generator=torch.Generator().manual_seed(7))
+    x[2, 5] = x[2, 9] = x[2].max() + 1
+    p = torch.full((3,), p_value)
+    out = op(x.clone(), None, p)
+    assert (out != -INF).sum(-1).tolist() == [1, 1, 1]
+    assert out[0, 0] == 0 and out[1, 0] == 0 and out[2, 5] == x[2, 5]
+
+
+@pytest.mark.parametrize("value", [float("nan"), INF])
+def test_nan_and_plus_inf_rows_raise(value):
+    """A row with a NaN or +inf stays as it is and the call raises; the
+    other rows are masked."""
+    op = _op()
+    x, k, p = _inputs(4, 1024, seed=8)
+    x[2, 17] = value
+    out = x.clone()
+    with pytest.raises(ValueError, match="NaN or \\+inf"):
+        op(out, torch.full([4], 5), p)
+    assert torch.equal(out[2].nan_to_num(), x[2].nan_to_num())
+    assert ((out[[0, 1, 3]] != -INF).sum(-1) <= 5).all()
+
+
+def test_top_k_over_the_float_range():
+    """Logits near +-FLT_MAX: the bisection's midpoint doesn't overflow."""
+    op = _op()
+    x = torch.randn(2, 1024, generator=torch.Generator().manual_seed(9)) * 3e37
+    x[:, 0] = 3.3e38
+    x[:, 1] = -3.3e38
+    k = torch.tensor([5, 1])
+    out = op(x.clone(), k, None)
+    assert torch.equal(out != -INF, _definition(x, k, None))
+
+
+def test_p_one_is_off():
+    """p = 1 masks nothing, as vLLM's kernel (its sort-based reference also
+    drops logits whose probability underflows to 0)."""
+    op = _op()
+    x = torch.zeros(2, 256)
+    x[:, 1:] = -200.0
+    out = op(x.clone(), None, torch.ones(2))
+    assert torch.equal(out, x)
+
+
+def test_forced_huge_logit_stays():
+    """A forced 1e9 logit (thinking budget) survives top-p and top-k."""
+    op = _op()
+    x, k, p = _inputs(4, 4096, seed=10)
+    x[:, 13] = 1e9 / 0.6
+    for kk in (None, k):
+        out = op(x.clone(), kk, torch.full((4,), 0.95))
+        assert (out[:, 13] == x[:, 13]).all()
+        assert ((out != -INF).sum(-1) == 1).all()
+
+
+@pytest.mark.parametrize("vocab", [151936, 262144])
+def test_large_vocab(vocab):
+    op = _op()
+    x, k, p = _inputs(8, vocab, seed=11)
+    for kk, pp in ((k, None), (None, p), (k, p)):
+        out = op(x.clone(), kk, pp)
+        _check(out != -INF, _definition(x, kk, pp), pp is not None)
+
+
+def test_all_equal_rows_with_top_p():
+    op = _op()
+    x = torch.full((4, 2048), 0.5)
+    p = torch.tensor([0.1, 0.5, 0.9, 0.999])
+    for kk in (None, torch.tensor([7, 2048, 100, 1])):
+        out = op(x.clone(), kk, p)
+        assert torch.equal(out != -INF, _definition(x, kk, p))
+
+
+def test_k_below_one_acts_as_one():
+    op = _op()
+    x, _, _ = _inputs(3, 1024, seed=12)
+    out = op(x.clone(), torch.tensor([0, -5, 1]), None)
+    assert ((out != -INF).sum(-1) == 1).all()
+
+
+def test_row_strided_logits_masked_in_place():
+    """As vLLM (test_noncontiguous_logits_match_contiguous): rows with a
+    stride are masked in place and the view is returned."""
+    op = _op()
+    backing = torch.full((16, 4104), -1000.0)
+    logits = backing[:, :4096]
+    logits.copy_(torch.linspace(10.0, -10.0, 4096)[None, :] + torch.arange(16.0)[:, None] / 1000)
+    source = logits.clone()
+    k = torch.full((16,), 154, dtype=torch.int32)
+    p = torch.full((16,), 0.95)
+    out = op(logits, k, p)
+    assert out.data_ptr() == logits.data_ptr() and not out.is_contiguous()
+    assert torch.equal(torch.isfinite(out), torch.isfinite(op(source.clone(), k, p)))
+    assert (backing[:, 4096:] == -1000.0).all()
+
+
+def test_interface_arguments():
+    op = _op()
+    x, k, p = _inputs(4, 1024, seed=13)
+    assert torch.equal(op(x.clone(), k, p, has_topp_only_rows=False), op(x.clone(), k, p))
+    assert torch.equal(op(x.clone(), k, p, mask_value=float("-inf")), op(x.clone(), k, p))
+    with pytest.raises(ValueError, match="mask_value"):
+        op(x.clone(), k, p, mask_value=-1e9)
+
+
+def test_threads_follow_torch(monkeypatch):
+    """Workers are torch's thread count, not OMP_NUM_THREADS."""
+    from helion_mlir_cpu_utils import vllm_topk_topp as M
+
+    op = _op()
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    before = torch.get_num_threads()
+    torch.set_num_threads(4)
+    try:
+        x, k, p = _inputs(16, 1024, seed=14)
+        op(x.clone(), k, p)
+        assert any(key[:3] == (4, 4, 1024) for key in M._ENTRIES)
+    finally:
+        torch.set_num_threads(before)
+
+
+def test_cache_is_bounded(monkeypatch):
+    from helion_mlir_cpu_utils import vllm_topk_topp as M
+
+    op = _op()
+    monkeypatch.setattr(M, "_MAX_ENTRIES", 2, raising=False)
+    for vocab in (64, 80, 96):
+        op(torch.randn(1, vocab), torch.tensor([3]), None)
+    assert len(M._ENTRIES) <= 2
+
+
+def test_threads_with_different_shapes():
+    op = _op()
+    inputs = [_inputs(rows, 2048, seed=20 + rows) for rows in (3, 16, 70)]
+    expected = [op(x.clone(), k, p) for x, k, p in inputs]
+    results = {}
+
+    def work(i):
+        x, k, p = inputs[i % 3]
+        for _ in range(5):
+            results[i] = op(x.clone(), k, p)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert all(torch.equal(results[i], expected[i % 3]) for i in range(6))
 
 
 def test_k_and_p_disabled():
