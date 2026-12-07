@@ -89,6 +89,11 @@ class TestSuiteHarness:
             "motif/06_gelu_and_mul",
             "motif/06_silu_and_mul",
             "motif/11_lm_head",
+            "ops/01_gelu_and_mul",
+            "ops/02_gelu_new",
+            "ops/03_gelu_fast",
+            "ops/04_gelu_quick",
+            "ops/05_fused_gdn_gating",
             "runner/01_greedy_sample",
             "runner/02_sampled_and_rejected",
             "runner/03_temperature",
@@ -117,7 +122,12 @@ class TestSuiteHarness:
         runner = ai_hr.KernelBenchRunner(suite=SUITE)
         assert runner.specs == finder.specs() / SUITE
         assert runner.kernels == finder.references_dir() / SUITE
-        assert [p.name for p in runner.get_spec_dirs()] == ["fused", "motif", "runner"]
+        assert [p.name for p in runner.get_spec_dirs()] == [
+            "fused",
+            "motif",
+            "ops",
+            "runner",
+        ]
 
         (tmp_path / "KernelBench").mkdir()
         finder.configure(kernels_dir=tmp_path)
@@ -294,6 +304,33 @@ def _gelu64(model, x):
     return 0.5 * a * (1 + torch.tanh(inner)) * b
 
 
+def _gelu_erf64(model, x):
+    a, b = x.double().chunk(2, dim=-1)
+    return 0.5 * a * (1 + torch.special.erf(a / math.sqrt(2))) * b
+
+
+def _gelu_new64(model, x):
+    x = x.double()
+    return 0.5 * x * (1 + torch.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
+
+
+def _gelu_fast64(model, x):
+    x = x.double()
+    return 0.5 * x * (1 + torch.tanh(x * 0.7978845608 * (1 + 0.044715 * x * x)))
+
+
+def _gelu_quick64(model, x):
+    x = x.double()
+    return x / (1 + torch.exp(-1.702 * x))
+
+
+def _gdn_gating64(model, A_log, a, b, dt_bias):
+    x = a.double() + dt_bias.double()
+    softplus = torch.where(x > 20, x, torch.log(1 + torch.exp(x)))
+    g = -torch.exp(A_log.double()) * softplus
+    return g.unsqueeze(0), (1 / (1 + torch.exp(-b.double()))).unsqueeze(0)
+
+
 def _mlp64(model, x):
     gate, up = (x.double() @ model.gate_up_proj.weight.double().T).chunk(2, dim=-1)
     return (gate / (1 + torch.exp(-gate)) * up) @ model.down_proj.weight.double().T
@@ -306,8 +343,17 @@ SECOND_FORMULATIONS = {
     "motif/06_gelu_and_mul": _gelu64,
     "motif/06_silu_and_mul": _silu64,
     "motif/11_lm_head": _linear64,
+    "ops/01_gelu_and_mul": _gelu_erf64,
+    "ops/02_gelu_new": _gelu_new64,
+    "ops/03_gelu_fast": _gelu_fast64,
+    "ops/04_gelu_quick": _gelu_quick64,
+    "ops/05_fused_gdn_gating": _gdn_gating64,
     "fused/mlp_swiglu": _mlp64,
 }
+
+
+# Outputs in f32 whatever the inputs' dtype (by output index).
+F32_OUTPUTS = {"ops/05_fused_gdn_gating": {0: torch.float32}}
 
 
 class TestAgainstF64:
@@ -344,9 +390,10 @@ class TestAgainstF64:
         expected = SECOND_FORMULATIONS[problem](model, *inputs)
         outs = out if isinstance(out, tuple) else (out,)
         exps = expected if isinstance(expected, tuple) else (expected,)
-        for got, exp in zip(outs, exps):
-            assert got.dtype == torch.bfloat16
-            exp = exp.to(torch.bfloat16)
+        for index, (got, exp) in enumerate(zip(outs, exps)):
+            dtype = F32_OUTPUTS.get(problem, {}).get(index, torch.bfloat16)
+            assert got.dtype == dtype
+            exp = exp.to(dtype)
             assert torch.allclose(
                 got, exp, rtol=ai_hc.get_rtol(bench), atol=ai_hc.get_atol(bench)
             )

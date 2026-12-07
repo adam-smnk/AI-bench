@@ -1,0 +1,35 @@
+# GeGLU with the exact (erf) GELU on the output of the fused gate+up linear:
+# WIDTH = 2 * intermediate size, the output has WIDTH / 2 columns. vLLM's
+# CPU kernel test (test_cpu_activation.py) uses 7 and 83 tokens, d 512 and 2048.
+inputs:
+  x:
+    shape: [ROWS, WIDTH]
+    dtype: inherit
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        WIDTH: 80
+      - ROWS: 3
+        WIDTH: 150
+      - ROWS: 9
+        WIDTH: 1100
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # vLLM's CPU kernel test shapes.
+      - ROWS: 7
+        WIDTH: 1024
+      - ROWS: 83
+        WIDTH: 4096
+      # Gemma-style decode and prefill, intermediate size 16384.
+      - ROWS: 12
+        WIDTH: 32768
+      - ROWS: 2048
+        WIDTH: 32768
+    atol: 2.e-2 # products of two unit-scale inputs; two bf16 roundings
+    mem_bytes: "(ROWS*WIDTH + ROWS*WIDTH/2) * 2" # bf16

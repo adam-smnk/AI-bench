@@ -1,0 +1,33 @@
+# Elementwise activation: the quick (sigmoid) GELU. vLLM's CPU kernel test
+# (test_cpu_activation.py) uses 7 and 83 tokens, d 512 and 2048.
+inputs:
+  x:
+    shape: [ROWS, WIDTH]
+    dtype: inherit
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        WIDTH: 40
+      - ROWS: 3
+        WIDTH: 75
+      - ROWS: 9
+        WIDTH: 550
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # vLLM's CPU kernel test shapes.
+      - ROWS: 7
+        WIDTH: 512
+      - ROWS: 83
+        WIDTH: 2048
+      - ROWS: 12
+        WIDTH: 16384
+      - ROWS: 2048
+        WIDTH: 16384
+    atol: 1.e-2 # unit-scale inputs; one bf16 rounding
+    mem_bytes: "2 * ROWS*WIDTH * 2" # bf16
