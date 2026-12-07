@@ -16,6 +16,7 @@ from .matmul import matmul
 from .matmul import matmul_prepacked_b
 from .matmul import pack_b_blocked_t
 from .matmul import pack_b_vnni_t
+from .matmul import pad_2d
 from .matmul import prepacked_b_call
 from .matmul import vnni_panel
 from .matmul import whole_row_tiles
@@ -123,11 +124,16 @@ def _combine_biases(biases: tuple[Tensor, ...], x: Tensor) -> Tensor | None:
 
 def _pack_weight(weight: Tensor, rows: int, panel: int | None = None) -> Tensor:
     """``[N, K]`` weight packed for :func:`matmul_prepacked_b` of ``rows`` rows:
-    AMX's VNNI panels for bf16 with an even K (``panel`` columns wide, else
+    AMX's VNNI panels for bf16, an odd K with a zero column (``panel`` columns wide, else
     :func:`vnni_panel`'s choice), else 32x32 blocks."""
-    if weight.dtype == torch.bfloat16 and not weight.shape[1] % 2:
+    if weight.dtype == torch.bfloat16:
+        n, k = map(int, weight.shape)
+        if k % 2:
+            # A zero K column: the activation gets one too (copied per call
+            # by the prepared call), so AMX takes whole K pairs.
+            weight = pad_2d(weight.contiguous(), n, k + 1)
+            k += 1
         if panel is None:
-            n, k = map(int, weight.shape)
             panel = vnni_panel(rows, n, k)
         return pack_b_vnni_t(weight, panel)
     return pack_b_blocked_t(weight)

@@ -1,0 +1,53 @@
+# Dense linear layer with bias: vLLM's onednn_mm, at the shapes of its test
+# (tests/kernels/test_onednn.py: N x K from 256 x 128 to 64128 x 4096, the
+# ragged 1023 x 491 and 1001 x 15; rows 1 to 128).
+inputs:
+  x:
+    shape: [ROWS, IN_FEATURES]
+    dtype: inherit
+
+inits:
+  - dim: IN_FEATURES
+  - dim: OUT_FEATURES
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 17
+        IN_FEATURES: 491
+        OUT_FEATURES: 1023
+      - ROWS: 1
+        IN_FEATURES: 15
+        OUT_FEATURES: 1001
+      - ROWS: 31
+        IN_FEATURES: 128
+        OUT_FEATURES: 256
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # Decode-sized rows on the test's largest weight (an LM head).
+      - ROWS: 1
+        IN_FEATURES: 4096
+        OUT_FEATURES: 64128
+      - ROWS: 17
+        IN_FEATURES: 4096
+        OUT_FEATURES: 16384
+      - ROWS: 128
+        IN_FEATURES: 4096
+        OUT_FEATURES: 64128
+      - ROWS: 32
+        IN_FEATURES: 4096
+        OUT_FEATURES: 4096
+      # The test's ragged shapes.
+      - ROWS: 31
+        IN_FEATURES: 491
+        OUT_FEATURES: 1023
+      - ROWS: 16
+        IN_FEATURES: 15
+        OUT_FEATURES: 1001
+    atol: 2.e-2 # outputs have std 0.6; fp32 accumulation, one bf16 rounding
+    flop: "2*ROWS*IN_FEATURES*OUT_FEATURES"
+    mem_bytes: "(ROWS*IN_FEATURES + IN_FEATURES*OUT_FEATURES + ROWS*OUT_FEATURES + OUT_FEATURES) * 2" # bf16

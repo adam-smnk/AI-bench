@@ -90,6 +90,32 @@ def pad_2d(x: Tensor, rows: int, cols: int) -> Tensor:
     return _pad_kernel(x, hl.constexpr(rows), hl.constexpr(cols))
 
 
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[32, 32]))
+def _stage_kernel(x: Tensor, stage: Tensor) -> Tensor:
+    """``x`` copied into the top-left corner of ``stage``; the rest of
+    ``stage`` is left as it is (zeros, as :func:`prepacked_b_call` allocates
+    it)."""
+    rows, cols = x.shape
+    for tr, tc in hl.tile([rows, cols]):
+        stage[tr, tc] = x[tr, tc]
+    return stage
+
+
+def _stage_call(x: Tensor, stage: Tensor) -> Callable[[Tensor], Tensor]:
+    """``lambda v: _stage_kernel(v, stage)`` for activations like ``x``,
+    natively where the backend allows it."""
+    bound = _stage_kernel.bind((x, stage))
+
+    def call(v: Tensor) -> Tensor:
+        return bound(v, stage)
+
+    if _prepared_call is None:
+        return call
+    bound(x, stage)  # the native run is recorded by a first call
+    prepared = _prepared_call(bound, (x, stage), [0], call)
+    return call if prepared is None else prepared
+
+
 @helion.kernel(backend="mlir", config=_PACK_CONFIG)
 def _pack_a_kernel(a: Tensor, m_pad: hl.constexpr, k_pad: hl.constexpr) -> Tensor:
     """Pack row-major ``[M, K]`` into ``[M_pad/BM, K_pad/BK, BM, BK]``."""
@@ -740,6 +766,10 @@ def _matmul_prepacked_vnni_call(
     panels, pairs_b, panel, vnni = map(int, b4.shape)
     m, k = map(int, a.shape)
     n_pad = panels * panel
+    if k % 2 and a.dtype == torch.bfloat16:
+        # A weight packed with a zero K column (linear's _pack_weight).
+        a = pad_2d(a.contiguous(), m, k + 1)
+        k += 1
     if (
         a.dtype != torch.bfloat16
         or b4.dtype != a.dtype
@@ -1816,19 +1846,35 @@ def prepacked_b_call(
     m, k = map(int, a.shape)
     shape, dtype = a.shape, a.dtype
     a = a.contiguous()
+    stage = None
     if b4.shape[-1] == 2:
         panels, pairs_b, panel, _ = map(int, b4.shape)
         n_pad = panels * panel
         if tile_m is None:
             tile_m = _prepacked_tile_m(m, panels, panel)
+            if m % tile_m or k % 2:
+                # Rows short of a whole tile, or an odd K (a weight packed
+                # with a zero K column, see linear's _pack_weight): each call
+                # copies x into a zeroed buffer of whole 32-row register
+                # tiles and even K, kept with the call, and runs on that. A
+                # partial row tile would lower to per-element code; the
+                # general path pads and splits the rows on every call.
+                m_stage = _round_up(m, BLOCK_M)
+                tile_m = _prepacked_tile_m(m_stage, panels, panel)
+                if m_stage % tile_m == 0 and dtype == torch.bfloat16:
+                    stage = torch.zeros(
+                        (m_stage, k + k % 2), dtype=dtype, device=a.device
+                    )
         elif tile_m <= 0 or tile_m % BLOCK_M:
             raise ValueError(f"tile_m must be a positive multiple of {BLOCK_M}")
+        k_even = k + k % 2 if stage is not None else k
+        m_run = int(stage.shape[0]) if stage is not None else m
         if (
             dtype != torch.bfloat16
-            or k % 2
+            or k_even % 2
             or panel % BLOCK_N
-            or m % tile_m
-            or 2 * pairs_b != _round_up(k, 2 * _PANEL_PAIRS)
+            or m_run % tile_m
+            or 2 * pairs_b != _round_up(k_even, 2 * _PANEL_PAIRS)
             or _round_up(n, panel) != n_pad
         ):
             return general
@@ -1843,6 +1889,27 @@ def prepacked_b_call(
         bias2 = panels2(bias)
         scale2 = panels2(_affine_vector(scale, n, n, a))
         shift2 = panels2(_affine_vector(shift, n, n, a))
+        if stage is not None:
+            stage3 = stage.view(m_run, k_even // 2, 2)
+            bound, consts = _prepacked_bound(
+                stage3, b4, bias2, scale2, shift2, epilogue, tile_m
+            )
+            args = (stage3, b4, bias2, scale2, shift2, epilogue, *consts)
+            def gemm() -> Tensor:
+                return bound(*args)
+
+            if _prepared_call is not None:
+                gemm()  # the native run is recorded by a first call
+                gemm = _prepared_call(bound, args, [], gemm) or gemm
+            copy_in = _stage_call(a, stage)
+
+            def staged(x: Tensor) -> Tensor:
+                if x.shape != shape or x.dtype is not dtype or not x.is_contiguous():
+                    return general(x)
+                copy_in(x)
+                return gemm().view(m_run, n_pad)[:m, :n]
+
+            return staged
         pairs = (m, k // 2, 2)
         bound, consts = _prepacked_bound(
             a.view(pairs), b4, bias2, scale2, shift2, epilogue, tile_m
