@@ -282,6 +282,25 @@ def _write_rows(output, indices, starts, contents, offsets):
     return (out,)
 
 
+def _top_k_top_p(logits, k, p):
+    out = logits.clone()
+    for i, row in enumerate(logits.double().tolist()):
+        desc = sorted(row, reverse=True)
+        kth = desc[min(max(k[i].item(), 1), len(row)) - 1]
+        kept = [x for x in desc if x >= kth]
+        mass = [math.exp(x - kept[0]) for x in kept]
+        total = sum(mass)
+        above, acc, cut = {}, 0.0, p[i].item()
+        for j, x in enumerate(kept):  # mass strictly above x: before its tie
+            if x not in above:
+                above[x] = acc / total
+            acc += mass[j]
+        for j, x in enumerate(row):
+            if x < kth or not above[x] < cut:
+                out[i, j] = -INF
+    return (out,)
+
+
 DEFINITIONS = {
     "01_greedy_sample": _greedy,
     "02_sampled_and_rejected": _counts,
@@ -303,6 +322,7 @@ DEFINITIONS = {
     "19_penalties": _penalties,
     "20_bad_words": _bad_words,
     "21_write_rows": _write_rows,
+    "22_top_k_top_p": _top_k_top_p,
 }
 
 
@@ -336,6 +356,12 @@ class TestReferences:
 BACKENDS = [ai_hc.Backend.TRITON, ai_hc.Backend.HELION_MLIR]
 
 
+# Kernels only some backends have.
+ONLY = {"22_top_k_top_p": [ai_hc.Backend.HELION_MLIR]}
+# Logits must be finite or -inf.
+NO_EDGE_ROWS = ["22_top_k_top_p"]
+
+
 def _edge_rows(logits):
     """Rows with special values and ties in place of the first ones."""
     n = logits.shape[1]
@@ -356,12 +382,18 @@ def test_kernels_match_reference(problem, backend):
     pytest.importorskip(
         "triton.backends.cpu" if backend == "triton" else "helion_mlir_backend"
     )
+    if backend not in ONLY.get(problem, BACKENDS):
+        pytest.skip(f"no {backend} kernel")
     cases = zip(_cases(problem), _cases(problem, backend))
     for (ref, inputs), (model, _) in cases:
         expected = _run(ref, inputs)
         _assert_same(_run(model, inputs), expected)
         _assert_same(_run(model, inputs), expected)
-        if inputs[0].is_floating_point() and len(inputs[0]) >= 4:
+        if (
+            inputs[0].is_floating_point()
+            and len(inputs[0]) >= 4
+            and problem not in NO_EDGE_ROWS
+        ):
             edge = [_edge_rows(inputs[0]), *inputs[1:]]
             _assert_same(_run(model, edge), _run(ref, edge))
 
