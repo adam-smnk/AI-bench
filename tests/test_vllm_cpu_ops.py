@@ -133,6 +133,11 @@ def _exp(v):
 
 
 def _gumbel_row(row, seed):
+    return _gumbel_state(row, seed)[0]
+
+
+def _gumbel_state(row, seed):
+    """vLLM's loop (sampling_kernels.cpp:39-71): (token, best_x, best_g)."""
     key = _splitmix64(seed & _MASK)
     best_x = best_g = 0.0
     best, have = 0, False
@@ -149,7 +154,7 @@ def _gumbel_row(row, seed):
         g = math.inf if u == 1.0 else -math.log(-math.log(u))
         if not have or (x - best_x) + g > best_g:
             have, best_x, best_g, best = True, x, g, i
-    return best
+    return best, best_x, best_g
 
 
 @kernel_test
@@ -330,9 +335,29 @@ def test_odd_first_call_keeps_native_path():
 
 
 @kernel_test
-def test_gumbel_unsure_rows_take_exact_kernel(monkeypatch):
-    """Test rows the f32 screen can't decide (result -1) are redone by the
-    exact kernel, on the prepared and on the checked path."""
+def test_greedy_argmax_out_of_vocab_raises(monkeypatch):
+    """Test a token outside the vocabulary (the kernel's sentinel) raises,
+    on the prepared and on the checked path, rather than being returned."""
+    ops = _vllm_ops()
+    logits = torch.randn(2, 3000)
+    assert ops.greedy_argmax(logits).tolist() == torch.argmax(logits, dim=-1).tolist()
+    entry = ops._PREPARED[("greedy", logits.dtype, logits.shape)]
+
+    def sentinel(*args):
+        return torch.full((2,), 2**31 - 1, dtype=torch.int64)
+
+    monkeypatch.setattr(entry, "call", sentinel)
+    with pytest.raises(RuntimeError, match="outside the vocabulary"):
+        ops.greedy_argmax(logits)
+    monkeypatch.setattr(ops, "_greedy_argmax_kernel", sentinel)
+    with pytest.raises(RuntimeError, match="outside the vocabulary"):
+        ops._greedy_checked(logits)
+
+
+@kernel_test
+def test_gumbel_unsure_rows_take_vllms_loop(monkeypatch):
+    """Test rows the kernel leaves undecided (unsure, or flagged for vLLM's
+    skip) are redone by vLLM's loop, on the prepared and the checked path."""
     ops = _vllm_ops()
     torch.manual_seed(3)
     logits, seeds = torch.randn(3, 3000), torch.tensor([5, -7, 2**62])
@@ -340,14 +365,18 @@ def test_gumbel_unsure_rows_take_exact_kernel(monkeypatch):
     assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
     entry = ops._PREPARED[("gumbel", logits.dtype, logits.shape)]
 
-    def unsure(*args):  # a wrong result, with every row flagged unsure
-        entry.scratch[3].fill_(-1)
-        return torch.zeros(3, dtype=torch.int64)
+    for flag, value in ((ops._UNSURE, -1), (ops._SKIPPED, 1)):
+        def undecided(*args):  # a wrong result, with every row flagged
+            entry.scratch[ops._UNSURE].zero_()
+            entry.scratch[ops._SKIPPED].zero_()
+            entry.scratch[flag].fill_(value)
+            return torch.zeros(3, dtype=torch.int64)
 
-    monkeypatch.setattr(entry, "call", unsure)
-    assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
-    monkeypatch.setattr(ops, "_gumbel_argmax_fast_kernel", unsure)
-    assert ops._gumbel_checked(logits, seeds).tolist() == want
+        monkeypatch.setattr(entry, "call", undecided)
+        assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
+        monkeypatch.setattr(ops, "_gumbel_argmax_fast_kernel", undecided)
+        assert ops._gumbel_checked(logits, seeds).tolist() == want
+        monkeypatch.undo()
 
 
 # Edges of the f32 screen, forced with chosen seeds: SplitMix64 is a bijection,
@@ -425,6 +454,37 @@ def test_gumbel_screen_edges(kind):
     assert ops._gumbel_checked(logits, seeds, exact=True).tolist() == want
 
 
+# vLLM skips token t without its noise if the running best B reaches t's
+# skip score x_t - log((k + 0.5) / 2**53), k = 2**53 - 1 - bits, but its noise
+# uses the rounded u: for odd bits >= 2**52, 1 - u = k / 2**53 and the noise
+# is above the skip score. t's logit puts x_t + noise_t - B in the middle of
+# that gap: t wins without the skips, vLLM skips it. (t, k, B's token): k = 2,
+# 4, 6, B in another chunk than t or in t's; t first is not skipped.
+_SKIP_ROWS = [(2999, 2, 100), (2999, 4, 2100), (2999, 6, 100), (0, 2, 100)]
+
+
+@kernel_test
+def test_gumbel_skip_window():
+    """Test winners in vLLM's skip window take vLLM's token, not the
+    no-skip argmax, and the token first in its row still wins."""
+    ops = _vllm_ops()
+    torch.manual_seed(1)
+    logits, seeds = torch.randn(len(_SKIP_ROWS), 3000), []
+    for r, (t, k, src) in enumerate(_SKIP_ROWS):
+        seeds.append(_seed_for(t, _TOP - k))
+        logits[r, src], logits[r, t] = 25.0, -_INF
+        _, best_x, best_g = _gumbel_state(logits[r], seeds[-1])
+        g = -math.log(-math.log((_TOP - k + 0.5) * 2.0**-53))
+        logits[r, t] = (best_x + best_g) - (g - math.log((k + 0.5) * 2.0**-53)) / 2
+    seeds = torch.tensor(seeds)
+    want = [_gumbel_row(logits[r], int(seeds[r])) for r in range(len(seeds))]
+    noskip = [int(torch.argmax(logits[r].double() + torch.tensor(_gumbel_row_noise(int(seeds[r]), 3000))))
+              for r in range(len(seeds))]
+    assert want == [100, 2100, 100, 0] and noskip == [2999, 2999, 2999, 0]  # the edges are live
+    assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
+    assert ops._gumbel_checked(logits, seeds, exact=True).tolist() == want
+
+
 def _gumbel_row_noise(seed, vocab):
     key = _splitmix64(seed & _MASK)
     out = []
@@ -432,3 +492,35 @@ def _gumbel_row_noise(seed, vocab):
         u = ((_splitmix64((key + (i + 1) * _GAMMA) & _MASK) >> 11) + 0.5) * 2.0**-53
         out.append(math.inf if u == 1.0 else -math.log(-math.log(u)))
     return out
+
+
+# The f32 screen alone, as a kernel (at module level: Helion takes no
+# closures), defined only where kernel tests run.
+if os.environ.get("AI_BENCH_HELION_MLIR_KERNEL_TESTS") == "1":
+    import helion
+    import helion.language as hl
+    from helion_mlir_cpu_utils.vllm_ops import _gumbel_f32
+
+    @helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1024]))
+    def _screen(bits: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(bits.shape, dtype=torch.float32, device=bits.device)
+        for t in hl.tile(bits.shape[0]):
+            out[t] = _gumbel_f32(bits[t])
+        return out
+
+
+@kernel_test
+def test_gumbel_f32_screen_bound():
+    """Test the f32 screen's noise is within 1e-5 of vLLM's f64 noise (the
+    margin 1e-4 needs < 5e-5) over 16398 chosen bit patterns: both ends, u
+    around 1/2, and points between; +inf exactly at bits 2**53 - 1."""
+    m = 1 << 53
+    fractions = (1e-12, 1e-9, 1e-6, 1e-3, 0.1, 0.3, 0.49, 0.51, 0.7, 0.9, 0.999, 1 - 1e-6, 1 - 1e-9, 1 - 1e-12)
+    bits = sorted({*range(4096), *range(m - 4096, m), *range(m // 2 - 4096, m // 2 + 4096),
+                   *(int(m * f) for f in fractions)})
+    assert len(bits) == 16398
+    got = _screen(torch.tensor(bits)).double().tolist()
+    for b, g in zip(bits, got):
+        u = (b + 0.5) * 2.0**-53  # rounds as C's double
+        want = math.inf if u == 1.0 else -math.log(-math.log(u))
+        assert (g == want) if b == m - 1 else abs(g - want) <= 1e-5, (b, g, want)
