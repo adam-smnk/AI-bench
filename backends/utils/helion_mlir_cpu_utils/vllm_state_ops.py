@@ -47,9 +47,11 @@ def _conv_update_kernel(
     pad: hl.constexpr,
     sd: hl.constexpr,
     multi: hl.constexpr,
+    packed: hl.constexpr,
 ) -> Tensor:
     """Decode steps of a depthwise causal conv. ``x [batch, tokens, dim]``;
-    ``weight [width, dim]`` (packed); ``state [slots, dim, L]``, or with ``sd``
+    ``weight [width, dim]`` if ``packed`` (a tap's weights are one load), else
+    ``[dim, width]`` (vLLM's layout, read in place); ``state [slots, dim, L]``, or with ``sd``
     ``[slots, L, dim]``; row ``b`` uses slot ``idx[b]``, and a row whose slot is
     ``pad`` leaves it alone and outputs x.
 
@@ -59,58 +61,66 @@ def _conv_update_kernel(
     ``multi``, ``w0 = 0`` and ``k0 = tokens`` (the state shifts by the tokens:
     vLLM's update ops, ``keep = width - 1``); with ``multi``, ``w0 =
     accepted[b] - 1`` and ``k0 = accepted[b]`` (vLLM's speculative decode:
-    the history starts at the last accepted token).
+    the history starts at the last accepted token). With ``multi``, the state
+    is slot-major and flat, ``[slots * L', dim]``, and ``accepted [batch,
+    width - 1 + 2 * keep]`` holds the rows of it each row reads and writes:
+    its history, the ``keep`` sources, the ``keep`` destinations (Helion's
+    Triton code takes a position read from a tensor as an index, not a sum
+    of one).
 
     Channels are the outer loop: each tile of them owns its part of every
     slot, so those tiles run in parallel; rows (which may share a slot) run
     in order. All outputs are computed before the state is written, and the
     state is written in order of its columns, each reading only later ones."""
     batch, tokens, dim = x.shape
-    out = torch.empty_like(x)
-    for d, rows in hl.tile([dim, batch]):
-        r = rows.begin
-        slot = idx[r]
-        live = slot != pad
-        lanes = live & (d.index >= 0)
-        if multi:
-            first = accepted[r] - 1
-        for t in hl.static_range(tokens):
-            acc = hl.zeros([d], dtype=torch.float32)
-            if has_bias:
-                acc = acc + bias[d].to(torch.float32)
-            for k in hl.static_range(width):
-                if t + k < width - 1:
+    # Contiguous whatever x's layout (e.g. vLLM's [batch, dim, 1] read as
+    # [batch, 1, dim]): a fresh contiguous result keeps the native call.
+    out = torch.empty([batch, tokens, dim], dtype=x.dtype, device=x.device)
+    for d in hl.tile(dim):
+        for r in hl.grid(batch):
+            slot = idx[r]
+            live = slot != pad
+            lanes = live & (d.index >= 0)
+            for t in hl.static_range(tokens):
+                acc = hl.zeros([d], dtype=torch.float32)
+                if has_bias:
+                    acc = acc + bias[d].to(torch.float32)
+                for k in hl.static_range(width):
+                    if t + k < width - 1:
+                        if multi:
+                            tap = state[accepted[r, t + k], d].to(torch.float32)
+                        elif sd:
+                            tap = state[slot, t + k, d].to(torch.float32)
+                        else:
+                            tap = state[slot, d, t + k].to(torch.float32)
+                    else:
+                        tap = x[r, t + k - (width - 1), d].to(torch.float32)
+                    if packed:
+                        wk = weight[k, d].to(torch.float32)
+                    else:
+                        wk = weight[d, k].to(torch.float32)
+                    acc = acc + wk * tap
+                if silu:
+                    acc = acc * torch.sigmoid(acc)
+                xv = x[r, t, d]
+                out[r, t, d] = torch.where(lanes, acc.to(out.dtype), xv)
+            for j in hl.static_range(keep):
+                if j + tokens < keep:
                     if multi:
-                        col = first + (t + k)
+                        value = state[accepted[r, width - 1 + j], d]
+                    elif sd:
+                        value = state[slot, tokens + j, d]
                     else:
-                        col = t + k
-                    if sd:
-                        tap = state[slot, col, d].to(torch.float32)
-                    else:
-                        tap = state[slot, d, col].to(torch.float32)
+                        value = state[slot, d, tokens + j]
                 else:
-                    tap = x[r, t + k - (width - 1), d].to(torch.float32)
-                acc = acc + weight[k, d].to(torch.float32) * tap
-            if silu:
-                acc = acc * torch.sigmoid(acc)
-            xv = x[r, t, d]
-            out[r, t, d] = torch.where(lanes, acc.to(out.dtype), xv)
-        for j in hl.static_range(keep):
-            if j + tokens < keep:
+                    value = x[r, j + tokens - keep, d]
+                # A row at the pad slot writes back what the column holds.
                 if multi:
-                    src = accepted[r] + j
+                    state[accepted[r, width - 1 + keep + j], d] = value
+                elif sd:
+                    state[slot, j, d] = torch.where(lanes, value, state[slot, j, d])
                 else:
-                    src = tokens + j
-                if sd:
-                    value = state[slot, src, d]
-                else:
-                    value = state[slot, d, src]
-            else:
-                value = x[r, j + tokens - keep, d]
-            if sd:
-                hl.store(state, [slot, j, d], value, extra_mask=lanes)
-            else:
-                hl.store(state, [slot, d, j], value, extra_mask=lanes)
+                    state[slot, d, j] = torch.where(lanes, value, state[slot, d, j])
     return out
 
 
@@ -119,14 +129,13 @@ def _conv_update_kernel(
 _ONE_TILE_ELEMENTS = 2048
 
 
-def _conv_update_tiles(batch: int, dim: int) -> tuple[int, int]:
-    """(channels, rows) a tile. Small steps as one tile of channels; else
-    dim / 64 channels (32 to 512, a power of 2), so that 64 threads get a
-    tile each, as vLLM's 64-channel blocks do. One row a tile: its slot is
-    one position, and the rows of a tile run in order."""
+def _conv_update_tiles(batch: int, dim: int) -> tuple[int]:
+    """Channels a tile. Small steps as one tile; else dim / 64 channels (32
+    to 512, a power of 2), so that 64 threads get a tile each, as vLLM's
+    64-channel blocks do. The rows of a tile run in order."""
     if batch * dim <= _ONE_TILE_ELEMENTS:
-        return (_next_power_of_2(dim), 1)
-    return (min(512, max(32, _next_power_of_2(-(-dim // 64)))), 1)
+        return (_next_power_of_2(dim),)
+    return (min(512, max(32, _next_power_of_2(-(-dim // 64)))),)
 
 
 # --- prefill of a causal conv1d over sequences from query_start_loc -------------------
@@ -134,8 +143,8 @@ def _conv_update_tiles(batch: int, dim: int) -> tuple[int, int]:
 
 def _final_state(x, old, d, start, end, init, j, width):
     """Column ``j`` of a sequence's last ``width - 1`` inputs, the initial
-    state's column ``end - start + j`` (``old``, clamped to the state) or
-    zeros shifted in where the sequence is shorter."""
+    state's column ``end - start + j`` (``old``, if there is one) or zeros
+    shifted in where the sequence is shorter."""
     tokens = x.size(0)
     src = end - (width - 1) + j
     new = x[torch.clamp(src, min=0, max=tokens - 1), d]
@@ -157,8 +166,10 @@ def _conv_fwd_kernel(
     has_bias: hl.constexpr,
     silu: hl.constexpr,
     sd: hl.constexpr,
+    packed: hl.constexpr,
 ) -> Tensor:
-    """``x [tokens, dim]``; ``weight [width, dim]`` (packed); sequence ``s``
+    """``x [tokens, dim]``; ``weight [width, dim]`` if ``packed``, else
+    ``[dim, width]``; sequence ``s``
     is ``x[starts[s]:starts[s + 1]]``, convolved after ``state[slots[s]]`` if
     ``has_initial_state[s]``, else after zeros; its last ``width - 1`` inputs
     become that state. The state layout is as in ``_conv_update_kernel``.
@@ -180,12 +191,20 @@ def _conv_fwd_kernel(
                     at = t.index + (k - (width - 1))
                     inside = (at >= start)[:, None]
                     xv = hl.load(x, [at, d], extra_mask=inside).to(torch.float32)
-                    acc = acc + weight[k, d].to(torch.float32)[None, :] * xv
+                    if packed:
+                        wk = weight[k, d].to(torch.float32)
+                    else:
+                        wk = weight[d, k].to(torch.float32)
+                    acc = acc + wk[None, :] * xv
                 if init:
                     # Before the sequence: tap k of token i reads column
                     # i - start + k of the state, for the first width - 1 tokens.
                     for k in hl.static_range(width - 1):
                         at = t.index + (k - (width - 1))
+                        if packed:
+                            wk = weight[k, d].to(torch.float32)
+                        else:
+                            wk = weight[d, k].to(torch.float32)
                         for j in hl.static_range(width - 1):
                             if sd:
                                 col = state[slot, j, d].to(torch.float32)
@@ -193,19 +212,26 @@ def _conv_fwd_kernel(
                                 col = state[slot, d, j].to(torch.float32)
                             hit = ((at - start) == (j - (width - 1)))[:, None]
                             acc = acc + torch.where(
-                                hit, weight[k, d].to(torch.float32)[None, :] * col[None, :], 0.0
+                                hit, wk[None, :] * col[None, :], 0.0
                             )
                 if silu:
                     acc = acc * torch.sigmoid(acc)
                 out[t, d] = acc.to(out.dtype)
             # In order of j: column j reads old columns from j + 1 on.
             for j in hl.static_range(width - 1):
-                at = torch.clamp(end - start + j, max=width - 2)
+                # The state's column end - start + j, if it is one: a choice
+                # among the columns from j on, not written yet by this loop.
+                at = end - start + j
+                old = hl.zeros([d], dtype=x.dtype)
+                for m in hl.static_range(width - 1):
+                    if m >= j:
+                        if sd:
+                            old = torch.where(at == m, state[slot, m, d], old)
+                        else:
+                            old = torch.where(at == m, state[slot, d, m], old)
                 if sd:
-                    old = state[slot, at, d]
                     state[slot, j, d] = _final_state(x, old, d, start, end, init, j, width)
                 else:
-                    old = state[slot, d, at]
                     state[slot, d, j] = _final_state(x, old, d, start, end, init, j, width)
     return out
 
@@ -332,14 +358,14 @@ _CALLS = _Calls()
 _NO_BIAS: dict[tuple, Tensor] = {}
 
 
-def _no_bias(weight: Tensor) -> Tensor:
+def _no_bias(dim: int, dtype: torch.dtype) -> Tensor:
     """A stand-in for a missing bias, which the kernel doesn't read: a tensor
     of its own (an argument sharing memory with another one takes the slow
     path), one per dim and dtype."""
-    key = (weight.size(1), weight.dtype)
+    key = (dim, dtype)
     if key not in _NO_BIAS:
         with torch.inference_mode(False):
-            _NO_BIAS[key] = torch.zeros(weight.size(1), dtype=weight.dtype)
+            _NO_BIAS[key] = torch.zeros(dim, dtype=dtype)
     return _NO_BIAS[key]
 
 
@@ -369,14 +395,17 @@ def _state_view(state: Tensor) -> tuple[Tensor, bool]:
 
 
 def _check_conv_args(
-    op: str, x: Tensor, state: Tensor, weight: Tensor, bias, idx, batch: int, wide: bool
+    op: str, x: Tensor, state: Tensor, weight: Tensor, bias, idx, batch: int, wide: bool,
+    packed: bool,
 ) -> None:
-    """``weight`` packed, ``[width, dim]``; ``wide``: the state may have more
+    """``weight`` ``[width, dim]`` if ``packed``, else ``[dim, width]``; ``wide``: the state may have more
     than ``width - 1`` columns, if its layout is slot-major (contiguous on
     dim), as vLLM requires."""
     dim = x.size(-1)
-    width = weight.size(0)
-    _check(weight.dim() == 2 and weight.size(1) == dim and width >= 2, op, "weight must be [dim, width >= 2]")
+    _check(weight.dim() == 2, op, "weight must be [dim, width]")
+    width, wdim = (weight.size(0), weight.size(1)) if packed else (weight.size(1), weight.size(0))
+    _check(wdim == dim and width >= 2, op, "weight must be [dim, width >= 2]")
+    _check(weight.is_contiguous(), op, "weight must be contiguous")
     _check(x.dtype == weight.dtype == state.dtype, op, "x, weight and state must share a dtype")
     _check(state.dim() == 3 and state.size(1) == dim, op, "state must be [slots, dim, state_len]")
     if wide and state.size(2) > width - 1:
@@ -412,25 +441,27 @@ def _no_accepted() -> Tensor:
     return _NOT_ACCEPTED[0]
 
 
-def _conv_update_call(x, state, weight, bias, silu, idx, pad, op, accepted=None, wide=False):
+def _conv_update_call(x, state, weight, bias, silu, idx, pad, op, accepted=None, wide=False,
+                      packed=False):
     """Shared by the decode-step ops: ``x [batch, tokens, dim]``, ``weight``
     packed. ``accepted``: vLLM's ``num_accepted_tokens`` (speculative decode)."""
     multi = accepted is not None
     key = (op, x.shape, x.dtype, x.stride(), state.shape, state.stride(), state.dtype,
            weight.shape, weight.dtype, None if bias is None else bias.shape, bool(silu),
-           idx.shape, idx.dtype, pad, None if accepted is None else (accepted.shape, accepted.dtype))
+           idx.shape, idx.dtype, pad, None if accepted is None else (accepted.shape, accepted.dtype),
+           packed)
     entry = _CALLS.get(key)
     if entry is not None and not multi:
         lock, call = entry
         view, _ = _state_view(state)
         with lock:
-            return call(x, view, weight, _no_bias(weight) if bias is None else bias, idx,
-                        _no_accepted())
+            return call(x, view, weight, _no_bias(x.size(2), x.dtype) if bias is None else bias,
+                        idx, _no_accepted())
     _check(x.dim() == 3, op, "x must be [batch, tokens, dim]")
     batch, tokens, dim = x.shape
     _check(tokens >= 1, op, "expect non-empty sequence")
-    _check_conv_args(op, x, state, weight, bias, idx, batch, wide)
-    width = weight.size(0)
+    _check_conv_args(op, x, state, weight, bias, idx, batch, wide, packed)
+    width = weight.size(0) if packed else weight.size(1)
     if multi:
         _check(tuple(accepted.shape) == (batch,) and accepted.dtype == torch.int32, op,
                "num_accepted_tokens must be int32 [batch]")
@@ -449,16 +480,27 @@ def _conv_update_call(x, state, weight, bias, silu, idx, pad, op, accepted=None,
             if high - 1 + width - 1 > state.size(2):
                 raise RuntimeError(f"{op}: history window exceeds conv_states.")
         keep = state.size(2)
+        # The rows of the flat slot-major state each row reads and writes.
+        view, _ = _state_view(state)
+        rows_per_slot = view.size(1)
+        first = idx.long()[:, None] * rows_per_slot
+        history = first + accepted.long()[:, None] - 1 + torch.arange(width - 1)
+        sources = first + accepted.long()[:, None] + torch.arange(keep)
+        accepted = torch.cat([history, sources, first + torch.arange(keep)], dim=1).to(torch.int32)
     else:
         keep = width - 1
     view, sd = _state_view(state)
+    if multi:
+        _check(sd, op, "3D x requires SD conv_states layout")
+        view = view.view(-1, dim)
     if entry is not None:
         lock, call = entry
         with lock:
-            return call(x, view, weight, _no_bias(weight) if bias is None else bias, idx, accepted)
-    flags = (width, keep, bias is not None, bool(silu), int(pad), sd, multi)
+            return call(x, view, weight, _no_bias(dim, x.dtype) if bias is None else bias, idx,
+                        accepted)
+    flags = (width, keep, bias is not None, bool(silu), int(pad), sd, multi, packed)
     kernel = _conv_update_kernel(_conv_update_tiles(batch * tokens, dim))
-    args = (x, view, weight, _no_bias(weight) if bias is None else bias, idx,
+    args = (x, view, weight, _no_bias(dim, x.dtype) if bias is None else bias, idx,
             accepted if multi else _no_accepted())
     return _CALLS.add(kernel, key, args, flags)
 
@@ -483,21 +525,20 @@ def causal_conv1d_update(
     x only its first ``width - 1`` columns. ``weight`` is ``[dim, width]``,
     or from ``causal_conv1d_weight_pack`` if ``is_weight_packed``."""
     op = "causal_conv1d_update"
-    if not is_weight_packed:
-        weight = causal_conv1d_weight_pack(weight)
+    packed = bool(is_weight_packed)
     if x.dim() == 3:
         if num_accepted_tokens is None:
             raise RuntimeError(f"{op}: num_accepted_tokens is required for 3D x.")
         return _conv_update_call(
             x, conv_states, weight, bias, silu_activation, conv_state_indices,
-            int(pad_slot_id), op, num_accepted_tokens, wide=True,
+            int(pad_slot_id), op, num_accepted_tokens, wide=True, packed=packed,
         )
     if num_accepted_tokens is not None:
         raise RuntimeError(f"{op}: num_accepted_tokens is only supported for 3D x.")
     _check(x.dim() == 2 and x.is_contiguous(), op, "x must be a contiguous [batch, dim]")
     out = _conv_update_call(
         x.unsqueeze(1), conv_states, weight, bias, silu_activation, conv_state_indices,
-        int(pad_slot_id), op, wide=True,
+        int(pad_slot_id), op, wide=True, packed=packed,
     )
     return out.squeeze(1)
 
@@ -524,7 +565,7 @@ def causal_conv1d_update_vec(
         conv_state_indices = _arange(x.size(0))
     rows = x.unsqueeze(1) if x.dim() == 2 else x.transpose(1, 2)
     out = _conv_update_call(
-        rows, conv_state, causal_conv1d_weight_pack(weight), bias, activation is not None,
+        rows, conv_state, weight, bias, activation is not None,
         conv_state_indices, int(pad_slot_id), op,
     )
     if x.dim() == 2:
@@ -559,34 +600,34 @@ def causal_conv1d_fwd(
     each sequence's last inputs at ``cache_indices``. ``weight`` as in
     ``causal_conv1d_update``."""
     op = "causal_conv1d_fwd"
-    if not is_weight_packed:
-        weight = causal_conv1d_weight_pack(weight)
+    packed = bool(is_weight_packed)
     rows = x.t()
     key = (op, x.shape, x.stride(), x.dtype, weight.shape, weight.dtype,
            None if bias is None else bias.shape, conv_states.shape, conv_states.stride(),
            conv_states.dtype, query_start_loc.shape, query_start_loc.dtype,
            cache_indices.shape, cache_indices.dtype, has_initial_state.shape,
-           has_initial_state.dtype, bool(silu_activation))
+           has_initial_state.dtype, bool(silu_activation), packed)
     entry = _CALLS.get(key)
     if entry is not None:
         lock, call = entry
         view, _ = _state_view(conv_states)
         with lock:
-            out = call(rows, weight, _no_bias(weight) if bias is None else bias, view,
+            out = call(rows, weight, _no_bias(rows.size(1), rows.dtype) if bias is None else bias, view,
                        query_start_loc, cache_indices, has_initial_state)
         return out.t()
     _check(x.dim() == 2 and x.stride(0) == 1 and x.stride(1) == x.size(0), op,
            "x must be the transposed view of a contiguous [tokens, dim]")
     _check(rows.size(0) > 0, op, "no tokens")
     seqs = cache_indices.size(0)
-    _check_conv_args(op, rows, conv_states, weight, bias, cache_indices, seqs, True)
+    _check_conv_args(op, rows, conv_states, weight, bias, cache_indices, seqs, True, packed)
     _check(tuple(query_start_loc.shape) == (seqs + 1,) and query_start_loc.dtype == torch.int32,
            op, "query_start_loc must be int32 [batch + 1]")
     _check(tuple(has_initial_state.shape) == (seqs,) and has_initial_state.dtype == torch.bool,
            op, "has_initial_state must be bool [batch]")
     view, sd = _state_view(conv_states)
-    flags = (weight.size(0), bias is not None, bool(silu_activation), sd)
-    args = (rows, weight, _no_bias(weight) if bias is None else bias, view, query_start_loc,
+    flags = (weight.size(0) if packed else weight.size(1), bias is not None,
+             bool(silu_activation), sd, packed)
+    args = (rows, weight, _no_bias(rows.size(1), rows.dtype) if bias is None else bias, view, query_start_loc,
             cache_indices, has_initial_state)
     out = _CALLS.add(_conv_fwd_kernel(_conv_fwd_tiles(rows.size(0), rows.size(1))), key, args, flags)
     return out.t()
