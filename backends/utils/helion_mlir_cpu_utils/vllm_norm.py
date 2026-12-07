@@ -10,25 +10,24 @@ rounds the normalized row to the weight's dtype before the multiply when the
 weight is bf16; one rounding is closer to fp64). ``fused_add_rms_norm`` returns
 the sum ``x + x_residual`` rounded to the input dtype, as vLLM's native, and new
 tensors (the IR op's default overload is functional). Inputs: rank >= 1, the
-last dim normalized; other shapes and strides go through a contiguous 2-D copy.
+last dim normalized; dtypes bf16, f16 and f32 (the weight in any of them);
+other strides go through a dense copy.
 
-Calls: the first call of an (op, dtype, rows, hidden, eps, Gemma) form runs the
-Helion kernel and records a native prepared call of it; later calls of that
-form take it (x, residual, weight and the outputs are its varying arguments,
-checked natively; anything it refuses takes the checked path). One lock per
-prepared call; outputs are fresh tensors per call."""
+Calls (``vllm_prepared``): the first call of an (op, dtype, shape, weight dtype,
+eps, Gemma) form with dense tensors records a native prepared call; later
+calls of the form take it, with x, residual, weight and the outputs varying,
+and anything it refuses takes the checked path. One lock per prepared call;
+outputs are fresh tensors per call."""
 
 from __future__ import annotations
 
-import threading
-from typing import Callable
-
 import helion.language as hl
-import helion_mlir_backend
+import helion_mlir_backend  # noqa: F401
 import torch
 from torch import Tensor
 
 from .kernels import per_config
+from .vllm_prepared import REFUSED, Registry, as_dense, is_dense
 
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -73,7 +72,7 @@ def _add_rms_norm_kernel(
 # Rows per tile: about this many f32 elements (a tile's rows stay in L1).
 _TILE_ELEMENTS = 4096
 # Up to this many elements in all, one tile: no parallel region, whose start
-# and join on 64 threads cost more than such work (k1: 7 x 512 SiLU).
+# and join cost more than such small work.
 _ONE_TILE_ELEMENTS = 16384
 
 
@@ -87,20 +86,7 @@ def _rows_per_tile(rows: int, hidden: int) -> int:
     return per
 
 
-class _Entry:
-    __slots__ = ("call", "lock")
-
-    def __init__(self, call: Callable[..., object] | None) -> None:
-        self.call, self.lock = call, threading.Lock()
-
-
-_REFUSED = object()
-_PREPARED: dict[tuple, _Entry] = {}
-_PREPARE_LOCK = threading.Lock()
-
-
-def _refused(*_: object) -> object:
-    return _REFUSED
+_CALLS = Registry()
 
 
 def _check(x: Tensor, weight: Tensor | None, variance_size: int | None) -> None:
@@ -111,7 +97,7 @@ def _check(x: Tensor, weight: Tensor | None, variance_size: int | None) -> None:
     if x.dtype not in _DTYPES:
         raise TypeError(f"dtype {x.dtype} not supported ({_DTYPES})")
     if weight is not None:
-        if weight.dim() != 1 or weight.shape[0] != x.shape[-1]:
+        if not isinstance(weight, Tensor) or weight.dim() != 1 or weight.shape[0] != x.shape[-1]:
             raise ValueError(f"weight shape {tuple(weight.shape)} vs hidden {x.shape[-1]}")
         if weight.dtype not in _DTYPES or weight.device.type != "cpu":
             raise TypeError(f"weight dtype {weight.dtype} not supported")
@@ -142,14 +128,10 @@ def fused_add_rms_norm_supports_args(
     )
 
 
-def _plain(t: Tensor) -> bool:
-    return t.dim() == 2 and t.is_contiguous()
-
-
 def _weight(weight: Tensor | None, hidden: int) -> Tensor:
     if weight is None:
         return torch.ones(hidden, dtype=torch.float32)
-    return weight if weight.is_contiguous() else weight.contiguous()
+    return as_dense(weight)
 
 
 def rms_norm(
@@ -160,12 +142,12 @@ def rms_norm(
 
 
 def _rms(x, weight, epsilon, variance_size, plus_one) -> Tensor:
-    if variance_size is None and weight is not None and isinstance(x, Tensor) and x.dim() == 2:
-        entry = _PREPARED.get(("rms", x.dtype, x.shape, weight.dtype, epsilon, plus_one))
+    if variance_size is None and weight is not None and isinstance(x, Tensor):
+        entry = _CALLS.get(("rms", x.dtype, x.shape, weight.dtype, epsilon, plus_one))
         if entry is not None and entry.call is not None:
-            out = torch.empty_like(x)
+            out = torch.empty(x.shape, dtype=x.dtype)
             with entry.lock:
-                if entry.call(x, weight, out) is not _REFUSED:
+                if entry.call(x, weight, out) is not REFUSED:
                     return out
     return _rms_checked(x, weight, epsilon, variance_size, plus_one)
 
@@ -173,23 +155,22 @@ def _rms(x, weight, epsilon, variance_size, plus_one) -> Tensor:
 def _rms_checked(x, weight, epsilon, variance_size, plus_one) -> Tensor:
     _check(x, weight, variance_size)
     shape, hidden = x.shape, x.shape[-1]
-    x2 = x.reshape(-1, hidden)
-    if not x2.is_contiguous():
-        x2 = x2.contiguous()
+    out = torch.empty(shape, dtype=x.dtype)
+    if out.numel() == 0:
+        return out
+    x2 = as_dense(x).view(-1, hidden)
     rows = x2.shape[0]
-    out = torch.empty((rows, hidden), dtype=x.dtype)
-    if rows == 0 or hidden == 0:
-        return out.view(shape)
     w = _weight(weight, hidden)
     kernel = _rms_norm_kernel((_rows_per_tile(rows, hidden),))
     bound = (hl.constexpr(float(epsilon)), hl.constexpr(bool(plus_one)))
-    key = ("rms", x.dtype, x.shape, weight.dtype if weight is not None else None,
+    key = ("rms", x.dtype, shape, weight.dtype if weight is not None else None,
            epsilon, plus_one)
-    if weight is None or not _plain(x) or key in _PREPARED:
-        kernel(x2, w, out, *bound)
-    else:
-        _prepare(key, kernel, (x2, w, out), bound)
-    return out.view(shape)
+    # Planned only from dense caller tensors: later calls pass them as they
+    # are, standing for the kernel's 2-D views.
+    plannable = weight is not None and is_dense(x) and is_dense(weight)
+    _CALLS.run(key, kernel, (x2, w, out.view(rows, hidden)), bound, plannable=plannable,
+               views=[tuple(shape), None, tuple(shape)])
+    return out
 
 
 def fused_add_rms_norm(
@@ -205,13 +186,13 @@ def fused_add_rms_norm(
 
 
 def _add(x, x_residual, weight, epsilon, variance_size, plus_one):
-    if variance_size is None and weight is not None and isinstance(x, Tensor) and x.dim() == 2:
-        entry = _PREPARED.get(("add", x.dtype, x.shape, weight.dtype, epsilon, plus_one))
+    if variance_size is None and weight is not None and isinstance(x, Tensor):
+        entry = _CALLS.get(("add", x.dtype, x.shape, weight.dtype, epsilon, plus_one))
         if entry is not None and entry.call is not None:
-            out = torch.empty_like(x)
-            total = torch.empty_like(x)
+            out = torch.empty(x.shape, dtype=x.dtype)
+            total = torch.empty(x.shape, dtype=x.dtype)
             with entry.lock:
-                if entry.call(x, x_residual, weight, out, total) is not _REFUSED:
+                if entry.call(x, x_residual, weight, out, total) is not REFUSED:
                     return out, total
     return _add_checked(x, x_residual, weight, epsilon, variance_size, plus_one)
 
@@ -222,39 +203,27 @@ def _add_checked(x, x_residual, weight, epsilon, variance_size, plus_one):
             or x_residual.dtype != x.dtype or x_residual.device.type != "cpu"):
         raise ValueError("x_residual must match x in shape, dtype and device")
     shape, hidden = x.shape, x.shape[-1]
-    x2, r2 = x.reshape(-1, hidden), x_residual.reshape(-1, hidden)
-    x2 = x2 if x2.is_contiguous() else x2.contiguous()
-    r2 = r2 if r2.is_contiguous() else r2.contiguous()
-    rows = x2.shape[0]
-    out = torch.empty((rows, hidden), dtype=x.dtype)
-    total = torch.empty((rows, hidden), dtype=x.dtype)
-    if rows == 0 or hidden == 0:
-        return out.view(shape), total.view(shape)
+    out = torch.empty(shape, dtype=x.dtype)
+    total = torch.empty(shape, dtype=x.dtype)
+    if out.numel() == 0:
+        return out, total
+    x2 = as_dense(x).view(-1, hidden)
+    r2 = as_dense(x_residual).view(-1, hidden)
     if x2.untyped_storage().data_ptr() == r2.untyped_storage().data_ptr():
-        r2 = r2.clone()  # the same memory twice: a plan for distinct tensors only
+        r2 = r2.clone()  # the same memory twice: plan for distinct tensors only
+    rows = x2.shape[0]
     w = _weight(weight, hidden)
     kernel = _add_rms_norm_kernel((_rows_per_tile(rows, hidden),))
     bound = (hl.constexpr(float(epsilon)), hl.constexpr(bool(plus_one)))
-    key = ("add", x.dtype, x.shape, weight.dtype if weight is not None else None,
+    key = ("add", x.dtype, shape, weight.dtype if weight is not None else None,
            epsilon, plus_one)
-    if weight is None or not (_plain(x) and _plain(x_residual)) or key in _PREPARED:
-        kernel(x2, r2, w, out, total, *bound)
-    else:
-        _prepare(key, kernel, (x2, r2, w, out, total), bound)
-    return out.view(shape), total.view(shape)
-
-
-def _prepare(key: tuple, kernel, args: tuple, bound: tuple) -> None:
-    """Run ``kernel(*args, *bound)`` and keep a native prepared call of it for
-    ``key`` (the ``args`` vary per call, the ``bound`` constants stay)."""
-    with _PREPARE_LOCK:
-        kernel(*args, *bound)
-        if key not in _PREPARED:
-            everything = (*args, *bound)
-            call = helion_mlir_backend.prepared_call(
-                kernel.bind(everything), everything, range(len(args)), _refused
-            )
-            _PREPARED[key] = _Entry(call)
+    plannable = (weight is not None and is_dense(x) and is_dense(x_residual)
+                 and is_dense(weight)
+                 and x.untyped_storage().data_ptr() != x_residual.untyped_storage().data_ptr())
+    view = tuple(shape)
+    _CALLS.run(key, kernel, (x2, r2, w, out.view(rows, hidden), total.view(rows, hidden)),
+               bound, plannable=plannable, views=[view, view, None, view, view])
+    return out, total
 
 
 def gemma_rms_norm(x: Tensor, weight: Tensor, epsilon: float) -> Tensor:

@@ -108,14 +108,30 @@ def test_norm_wrappers_refuse_mismatches():
 
 @kernel_test
 @pytest.mark.parametrize("first_inference", [False, True])
-def test_norm_inference_mode_both_orders(first_inference):
-    """Test the norm inside and outside torch.inference_mode, in both orders."""
+def test_inference_mode_both_orders(first_inference):
+    """Test each wrapper prepared inside or outside torch.inference_mode, then
+    called in the other mode, with inputs made in the calling mode (a shape
+    of its own per order, so each order prepares afresh)."""
+    from helion_mlir_cpu_utils.vllm_embed import embedding
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
     vn = _vn()
-    x = torch.randn(6, 192, dtype=torch.bfloat16)
-    w = torch.randn(192, dtype=torch.bfloat16)
-    for inference in (first_inference, not first_inference):
+    rows = 6 if first_inference else 10
+    for inference in (first_inference, not first_inference, first_inference):
         with torch.inference_mode(inference):
+            x = torch.randn(rows, 192, dtype=torch.bfloat16)
+            w = torch.randn(192, dtype=torch.bfloat16)
             _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
+            qkv = torch.randn(rows, 6 * 64, dtype=torch.bfloat16)
+            cache = torch.randn(32, 64, dtype=torch.bfloat16)
+            pos = torch.randint(0, 32, (rows,))
+            q, k = qk_norm_rope(qkv, pos, cache, 4, 1, 64)
+            rq, rk = _rope64(qkv, pos, cache, 4, 1, 64, None, None, 1e-6)
+            _close(q, rq)
+            _close(k, rk)
+            table = torch.randn(50, 96, dtype=torch.bfloat16)
+            ids = torch.randint(0, 50, (rows,))
+            assert torch.equal(embedding(ids, table), table[ids])
 
 
 @kernel_test
@@ -160,7 +176,10 @@ def test_norm_odd_first_call_keeps_native_path():
     x = xs.contiguous()
     _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
     key = ("rms", x.dtype, x.shape, w.dtype, 1e-6, False)
-    assert key in vn._PREPARED and vn._PREPARED[key].call is not None
+    e = vn._CALLS.get(key)
+    assert e is not None and e.call is not None
+    vn.rms_norm(x, w, 1e-6)
+    assert e.call.native_calls >= 1
 
 
 def _rope64(qkv, pos, cache, hq, hkv, d, qw, kw, eps):
@@ -258,8 +277,9 @@ def test_qk_norm_rope_prepared_and_refused_paths():
     wide[:, : 48 * 128] = qkv
     q3, k3 = vr.qk_norm_rope(wide[:, : 48 * 128], pos, cache, 32, 8, 128, qw, kw)
     assert torch.equal(q1, q3) and torch.equal(k1, k3)
-    key = (qkv.dtype, tuple(qkv.shape), 32, 8, 128, tuple(cache.shape), pos.dtype, True, 1e-6)
-    assert vr._PREPARED[key].call.native_calls >= 1
+    key = (qkv.dtype, tuple(qkv.shape), 32, 8, 128, tuple(cache.shape), cache.dtype,
+           pos.dtype, True, 1e-6)
+    assert vr._CALLS.get(key).call.native_calls >= 1
 
 
 @kernel_test
@@ -276,3 +296,191 @@ def test_embedding_scale_forms_and_refusals():
         embedding(ids.view(1, -1), w)
     with pytest.raises(ValueError):
         embedding(ids, w, torch.ones(2, dtype=torch.bfloat16))
+
+
+@kernel_test
+def test_out_of_range_indices_raise():
+    """Test that ids and positions out of range raise, on the first call and
+    after a prepared call exists (vLLM's paths raise too)."""
+    from helion_mlir_cpu_utils.vllm_embed import embedding
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
+    w = torch.randn(40, 32, dtype=torch.bfloat16)
+    for _ in range(2):
+        embedding(torch.tensor([0, 39, 5]), w)
+    for bad in ([0, 40, 5], [-1, 3, 5]):
+        with pytest.raises(IndexError):
+            embedding(torch.tensor(bad), w)
+    qkv = torch.randn(3, 6 * 64, dtype=torch.bfloat16)
+    cache = torch.randn(16, 64, dtype=torch.bfloat16)
+    for _ in range(2):
+        qk_norm_rope(qkv, torch.tensor([0, 15, 3]), cache, 4, 1, 64)
+    for bad in ([0, 16, 3], [-2, 1, 3]):
+        with pytest.raises(IndexError):
+            qk_norm_rope(qkv, torch.tensor(bad), cache, 4, 1, 64)
+
+
+@kernel_test
+def test_one_token_odd_strides_keep_native_path():
+    """Test that a first call at T = 1 with a size-1 dim of another stride
+    (torch calls it contiguous) doesn't fix the slow path: later dense calls
+    run natively."""
+    from helion_mlir_cpu_utils import vllm_embed as ve
+    from helion_mlir_cpu_utils import vllm_rope as vr
+
+    vn = _vn()
+    w = torch.randn(256, dtype=torch.bfloat16)
+    wide = torch.randn(1, 512, dtype=torch.bfloat16)
+    odd = wide[:, :256]
+    assert odd.is_contiguous() and odd.stride() != (256, 1)
+    _close(vn.rms_norm(odd, w, 1e-6), _rms64(odd.double(), w, 1e-6))
+    _close(vn.fused_add_rms_norm(odd, odd, w, 1e-6)[0], _rms64(2 * odd.double(), w, 1e-6))
+    x = torch.empty(odd.shape, dtype=odd.dtype).copy_(odd)  # dense strides
+    assert x.stride() == (256, 1)
+    for _ in range(2):
+        _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
+        vn.fused_add_rms_norm(x, x.clone(), w, 1e-6)
+    assert vn._CALLS.get(("rms", x.dtype, x.shape, w.dtype, 1e-6, False)).call.native_calls >= 1
+    assert vn._CALLS.get(("add", x.dtype, x.shape, w.dtype, 1e-6, False)).call.native_calls >= 1
+    qkv_wide = torch.randn(1, 2 * 6 * 64, dtype=torch.bfloat16)
+    qkv_odd = qkv_wide[:, : 6 * 64]
+    cache = torch.randn(16, 64, dtype=torch.bfloat16)
+    pos_odd = torch.tensor([[3, 7]])[:, 0]
+    assert pos_odd.is_contiguous() and pos_odd.stride() != (1,)
+    vr.qk_norm_rope(qkv_odd, pos_odd, cache, 4, 1, 64)
+    qkv = torch.empty(qkv_odd.shape, dtype=qkv_odd.dtype).copy_(qkv_odd)
+    pos = torch.empty(pos_odd.shape, dtype=pos_odd.dtype).copy_(pos_odd)
+    for _ in range(2):
+        q, k = vr.qk_norm_rope(qkv, pos, cache, 4, 1, 64)
+    rq, rk = _rope64(qkv, pos, cache, 4, 1, 64, None, None, 1e-6)
+    _close(q, rq)
+    key = (qkv.dtype, (1, 384), 4, 1, 64, (16, 64), cache.dtype, pos.dtype, False, 1e-6)
+    assert vr._CALLS.get(key).call.native_calls >= 1
+    table = torch.randn(30, 64, dtype=torch.bfloat16)
+    ve.embedding(torch.tensor([[4, 5]])[:, 0], table)
+    ids = torch.tensor([4])
+    for _ in range(2):
+        assert torch.equal(ve.embedding(ids, table), table[ids])
+    key = (ids.dtype, (1,), table.dtype, (30, 64), None)
+    assert ve._CALLS.get(key).call.native_calls >= 1
+
+
+@kernel_test
+def test_refusals_after_preparation():
+    """Test that mismatched arguments still raise once a prepared call of the
+    form exists (the native call refuses them, the checked path raises)."""
+    from helion_mlir_cpu_utils.vllm_embed import embedding
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
+    vn = _vn()
+    x = torch.randn(9, 128, dtype=torch.bfloat16)
+    w = torch.randn(128, dtype=torch.bfloat16)
+    for _ in range(2):
+        vn.rms_norm(x, w, 1e-6)
+        vn.fused_add_rms_norm(x, x.clone(), w, 1e-6)
+    with pytest.raises(ValueError):
+        vn.rms_norm(x, w[:64], 1e-6)
+    with pytest.raises(ValueError):
+        vn.fused_add_rms_norm(x, x.float(), w, 1e-6)
+    with pytest.raises(ValueError):
+        vn.fused_add_rms_norm(x, x[:4].clone(), w, 1e-6)
+    qkv = torch.randn(5, 6 * 64, dtype=torch.bfloat16)
+    cache = torch.randn(16, 64, dtype=torch.bfloat16)
+    pos = torch.randint(0, 16, (5,))
+    qw = torch.randn(64, dtype=torch.bfloat16)
+    for _ in range(2):
+        qk_norm_rope(qkv, pos, cache, 4, 1, 64, qw, qw.clone())
+        qk_norm_rope(qkv, pos, cache, 4, 1, 64)
+    with pytest.raises(ValueError):  # k weight alone, after a prepared call without norm
+        qk_norm_rope(qkv, pos, cache, 4, 1, 64, None, qw)
+    with pytest.raises(ValueError):
+        qk_norm_rope(qkv, pos, cache, 4, 1, 64, qw, qw[:32].clone())
+    with pytest.raises(TypeError):
+        qk_norm_rope(qkv, pos.double(), cache, 4, 1, 64, qw, qw.clone())
+    table = torch.randn(30, 64, dtype=torch.bfloat16)
+    ids = torch.tensor([1, 2, 3])
+    for _ in range(2):
+        embedding(ids, table)
+    with pytest.raises(ValueError):
+        embedding(ids.float(), table)
+
+
+@kernel_test
+def test_same_tensor_twice_after_preparation():
+    """Test x and residual as one tensor once the form is prepared."""
+    vn = _vn()
+    x = torch.randn(70, 512, dtype=torch.bfloat16)
+    w = torch.randn(512, dtype=torch.bfloat16)
+    for _ in range(2):
+        vn.fused_add_rms_norm(x.clone(), x.clone(), w, 1e-6)
+    o, t = vn.fused_add_rms_norm(x, x, w, 1e-6)
+    _close(t, 2 * x.double())
+    _close(o, _rms64(2 * x.double(), w, 1e-6))
+
+
+@kernel_test
+def test_rank3_and_empty_hidden():
+    """Test the per-head form [T, H, d] (prepared like 2-D) and hidden 0."""
+    vn = _vn()
+    x = torch.randn(7, 16, 128, dtype=torch.bfloat16)
+    w = torch.randn(128, dtype=torch.bfloat16)
+    for _ in range(2):
+        _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
+    assert vn._CALLS.get(("rms", x.dtype, x.shape, w.dtype, 1e-6, False)).call.native_calls >= 1
+    assert vn.rms_norm(torch.empty(3, 0, dtype=torch.bfloat16),
+                       torch.empty(0, dtype=torch.bfloat16), 1e-6).shape == (3, 0)
+
+
+@kernel_test
+def test_two_threads_rope_and_embedding():
+    """Test two threads on one prepared RoPE call and one embedding call, at
+    shapes with parallel regions."""
+    from helion_mlir_cpu_utils.vllm_embed import embedding
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
+    cache = torch.randn(256, 128, dtype=torch.bfloat16)
+    table = torch.randn(1000, 1024, dtype=torch.bfloat16)
+    qkv0 = torch.randn(96, 48 * 128, dtype=torch.bfloat16)
+    qk_norm_rope(qkv0, torch.randint(0, 256, (96,)), cache, 32, 8, 128)
+    embedding(torch.randint(0, 1000, (96,)), table)
+    errors = []
+
+    def work(seed):
+        g = torch.Generator().manual_seed(seed)
+        try:
+            for _ in range(10):
+                qkv = torch.randn(96, 48 * 128, generator=g).bfloat16()
+                pos = torch.randint(0, 256, (96,), generator=g)
+                q, k = qk_norm_rope(qkv, pos, cache, 32, 8, 128)
+                rq, rk = _rope64(qkv, pos, cache, 32, 8, 128, None, None, 1e-6)
+                _close(q, rq)
+                _close(k, rk)
+                ids = torch.randint(0, 1000, (96,), generator=g)
+                assert torch.equal(embedding(ids, table), table[ids])
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=work, args=(s,)) for s in (1, 2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors, errors
+
+
+@kernel_test
+def test_int32_indices():
+    """Test int32 positions and ids against f64 / exact."""
+    from helion_mlir_cpu_utils.vllm_embed import embedding
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
+    qkv = torch.randn(9, 48 * 64, dtype=torch.bfloat16)
+    cache = torch.randn(100, 64, dtype=torch.bfloat16)
+    pos = torch.randint(0, 100, (9,), dtype=torch.int32)
+    q, k = qk_norm_rope(qkv, pos, cache, 32, 8, 64)
+    rq, rk = _rope64(qkv, pos, cache, 32, 8, 64, None, None, 1e-6)
+    _close(q, rq)
+    _close(k, rk)
+    table = torch.randn(70, 64, dtype=torch.bfloat16)
+    ids = torch.randint(0, 70, (9,), dtype=torch.int32)
+    assert torch.equal(embedding(ids, table), table[ids.long()])
