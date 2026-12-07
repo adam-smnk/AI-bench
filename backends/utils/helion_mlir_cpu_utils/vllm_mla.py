@@ -21,7 +21,7 @@ import helion_mlir_backend  # noqa: F401
 import torch
 from torch import Tensor
 
-_RESCALE_THRESHOLD = 8.0
+_RESCALE_THRESHOLD = 8.0  # (written as a literal in the kernels)
 
 
 def _scores(qt: Tensor, keys: Tensor, valid: Tensor, scale: float, logit_cap: float) -> Tensor:
@@ -91,7 +91,9 @@ def _mla_attention(
             values = vb[slots, 0, v_col : v_col + Dv]
             s = _scores(qt, keys, pos_n < cached, scale, logit_cap)
             maxima = torch.amax(s, dim=-1)
-            if torch.logical_not(torch.amax(maxima - top) <= _RESCALE_THRESHOLD):
+            # _RESCALE_THRESHOLD as a literal: a module float is a run-time scalar
+            # argument, which keeps the call off the native path.
+            if torch.logical_not(torch.amax(maxima - top) <= 8.0):
                 new_top = torch.maximum(top, maxima)
                 alpha = torch.exp(top - new_top)
                 total = total * alpha
@@ -111,7 +113,9 @@ def _mla_attention(
                 values = ve[erows, 0, ve_col : ve_col + Dv]
                 se = _scores(qt, keys, pos_e <= local, scale, logit_cap)
                 maxima = torch.amax(se, dim=-1)
-                if torch.logical_not(torch.amax(maxima - top) <= _RESCALE_THRESHOLD):
+                # _RESCALE_THRESHOLD as a literal: a module float is a run-time scalar
+                # argument, which keeps the call off the native path.
+                if torch.logical_not(torch.amax(maxima - top) <= 8.0):
                     new_top = torch.maximum(top, maxima)
                     alpha = torch.exp(top - new_top)
                     total = total * alpha

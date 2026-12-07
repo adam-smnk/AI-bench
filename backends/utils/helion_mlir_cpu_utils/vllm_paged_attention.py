@@ -35,7 +35,7 @@ from torch import Tensor
 
 # Growth of a row maximum (in scaled logits) below which the stale maximum is
 # kept: exponentials stay below e^8, well within f32 and bf16 range.
-_RESCALE_THRESHOLD = 8.0
+_RESCALE_THRESHOLD = 8.0  # (written as a literal in the kernels)
 # Bounds of a row's KV window relative to its position: "unbounded".
 _FAR = 1 << 30
 # Work item fields (int32): request, query tokens [begin, end), KV length, KV
@@ -243,7 +243,9 @@ def _paged_attention(
             s = torch.where(ok, s, -3.4028234663852886e38)
             maxima = torch.amax(s, dim=-1)
             # Not "> threshold": a NaN row must open this too.
-            if torch.logical_not(torch.amax(maxima - top) <= _RESCALE_THRESHOLD):
+            # _RESCALE_THRESHOLD as a literal: a module float is a run-time scalar
+            # argument, which keeps the call off the native path.
+            if torch.logical_not(torch.amax(maxima - top) <= 8.0):
                 new_top = torch.maximum(top, maxima)
                 alpha = torch.exp(top - new_top)
                 total = total * alpha
