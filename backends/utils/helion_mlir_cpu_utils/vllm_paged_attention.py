@@ -79,6 +79,9 @@ def _exp_bf16(x: Tensor) -> Tensor:
 
 
 ROWS_TARGET = 64  # rows per prefill work item (swept 32/64/128 on EMR: 64 best overall)
+SPLIT_BALANCED = True  # dev switch (probe A/B): KV split chunks by the total work
+SPLIT_MIN_BLOCKS = 2
+SPLIT_MAX = 32
 AMX_MIN_ROWS = 2  # dev switch (probe A/B): fewest rows per item for AMX dots
 _FP8_KINDS = {"auto": 0, "fp8": 1, "fp8_e4m3": 1, "fp8_e5m2": 2}
 
@@ -575,11 +578,18 @@ def _plan_items(plan: AttentionPlan, block_size: int) -> None:
             tiles.append((r, qsl[r] + b, qsl[r] + qe, kl, p_first, kb0, kb1, lo_off, hi_off))
     nsplit = 1
     if split and tiles:
-        items = len(tiles) * plan.num_kv_heads
         longest = max(t[_KB1] - t[_KB0] for t in tiles)
-        # Enough items for two per thread, chunks of at least 4 blocks.
-        want = -(-2 * _threads() // items)
-        nsplit = max(1, min(want, longest // 4, 16))
+        if SPLIT_BALANCED:
+            # Chunks of about (all blocks of all items) / threads, at least
+            # SPLIT_MIN_BLOCKS: the longest item then takes about one share.
+            total = sum(t[_KB1] - t[_KB0] for t in tiles) * plan.num_kv_heads
+            chunk = max(SPLIT_MIN_BLOCKS, -(-total // _threads()))
+            nsplit = max(1, min(-(-longest // chunk), SPLIT_MAX))
+        else:
+            # Enough items for two per thread, chunks of at least 4 blocks.
+            items = len(tiles) * plan.num_kv_heads
+            want = -(-2 * _threads() // items)
+            nsplit = max(1, min(want, longest // 4, 16))
     work, tok = [], []
     for t in tiles:
         first = len(work)
