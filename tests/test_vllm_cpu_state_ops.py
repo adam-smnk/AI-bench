@@ -435,6 +435,32 @@ def test_missing_indices_mean_row_order():
 
 
 @kernel_test
+def test_empty_inputs_as_vllms():
+    """No rows (GDN) or no tokens (prefill) give empty outputs as vLLM's ops;
+    an empty prefill zeroes the states of sequences without an initial state
+    and keeps the others."""
+    ops = _ops()
+    q = torch.rand(1, 0, 2, 32, dtype=torch.bfloat16)
+    state = torch.rand(3, 4, 32, 32)
+    before = state.clone()
+    out = ops.fused_sigmoid_gating_delta_rule_update(
+        torch.rand(4), torch.rand(4), q, q, torch.rand(1, 0, 4, 32, dtype=torch.bfloat16),
+        torch.rand(0, 4, dtype=torch.bfloat16), torch.rand(0, 4, dtype=torch.bfloat16), state,
+        torch.zeros(0, dtype=torch.int32), torch.zeros(1, dtype=torch.int32), True)
+    assert out.shape == (0, 1, 4, 32) and torch.equal(state, before)
+    _, weight, _ = _conv_case()
+    conv = torch.randn(4, 96, 3, dtype=torch.bfloat16)
+    kept = conv.clone()
+    x = torch.randn(0, 96, dtype=torch.bfloat16)
+    out = ops.causal_conv1d_fwd(x.t(), weight, None, conv, torch.zeros(3, dtype=torch.int32),
+                                torch.tensor([3, 1], dtype=torch.int32),
+                                torch.tensor([True, False]), True)
+    assert out.shape == (96, 0)
+    assert torch.equal(conv[3], kept[3]) and not conv[1].any()
+    assert torch.equal(conv[[0, 2]], kept[[0, 2]])
+
+
+@kernel_test
 def test_conv_update_vec_converts_as_vllms():
     """vLLM's argument order (``query_start_loc`` before ``pad_slot_id``,
     unused); a state or weight of another dtype is converted and the state's

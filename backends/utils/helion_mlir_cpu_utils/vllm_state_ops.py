@@ -650,7 +650,9 @@ def causal_conv1d_fwd(
         return out.t()
     _check(x.dim() == 2 and x.stride(0) == 1 and x.stride(1) == x.size(0), op,
            "x must be the transposed view of a contiguous [tokens, dim]")
-    _check(rows.size(0) > 0, op, "no tokens")
+    if rows.size(0) == 0:
+        return _empty_prefill(op, rows, conv_states, weight, bias, query_start_loc, cache_indices,
+                              has_initial_state, packed)
     seqs = cache_indices.size(0)
     _check_conv_args(op, rows, conv_states, weight, bias, cache_indices, seqs, True, packed)
     _check(tuple(query_start_loc.shape) == (seqs + 1,) and query_start_loc.dtype == torch.int32,
@@ -664,6 +666,25 @@ def causal_conv1d_fwd(
             cache_indices, has_initial_state)
     out = _CALLS.add(_conv_fwd_kernel(_conv_fwd_tiles(rows.size(0), rows.size(1))), key, args, flags)
     return out.t()
+
+
+def _empty_prefill(op, rows, conv_states, weight, bias, query_start_loc, cache_indices,
+                   has_initial_state, packed):
+    """No tokens, as vLLM's op: every sequence is empty, so a sequence without
+    an initial state gets a zero state and one with an initial state keeps it;
+    the output is empty, in x's layout (not cached)."""
+    seqs = cache_indices.size(0)
+    _check_conv_args(op, rows, conv_states, weight, bias, cache_indices, seqs, True, packed)
+    _check(tuple(query_start_loc.shape) == (seqs + 1,) and query_start_loc.dtype == torch.int32,
+           op, "query_start_loc must be int32 [batch + 1]")
+    _check(tuple(has_initial_state.shape) == (seqs,) and has_initial_state.dtype == torch.bool,
+           op, "has_initial_state must be bool [batch]")
+    _check(not bool(query_start_loc.any()), op, "no tokens, but query_start_loc names some")
+    width = weight.size(0) if packed else weight.size(1)
+    for s in range(seqs):
+        if not bool(has_initial_state[s]):
+            conv_states[int(cache_indices[s]), :, : width - 1] = 0
+    return rows.new_empty(rows.shape).t()
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -718,6 +739,8 @@ def fused_sigmoid_gating_delta_rule_update(
     _check(tuple(idx.shape) == (batch,) and idx.dtype == torch.int32,
            op, "initial_state_indices must be int32 [batch]")
     _check(tuple(cu_seqlens.shape) == (batch + 1,), op, "cu_seqlens must be [batch + 1]")
+    if batch == 0:  # as vLLM's op: an empty result, no state touched (not cached)
+        return torch.empty([0, 1, heads, vdim], dtype=v.dtype)
     flags = (heads // qk_heads, bool(use_qk_l2norm_in_kernel), float(softplus_threshold))
     args = (q, k, v, a, b, A_log, dt_bias, state, idx)
     return _CALLS.add(_gdn_decode_kernel(_gdn_tiles(batch, heads, kdim, vdim)), key, args, flags)
