@@ -237,8 +237,8 @@ def _conv_fwd_kernel(
 
 
 def _conv_fwd_tiles(tokens: int, dim: int) -> tuple[int, int]:
-    """(channels, tokens) a tile. A small prefill (vLLM's tests: up to 257
-    tokens of 128 channels) as one tile of channels: no parallel region,
+    """(channels, tokens) a tile. A small prefill (up to 16K elements, e.g.
+    65 tokens of 128 channels) as one tile of channels: no parallel region,
     whose start and join cost more than its work. Else dim / 64 channels (32
     to 256), a tile each for 64 threads. 32 tokens a tile: a tile's f32
     accumulator is at most 32 KiB."""
@@ -247,7 +247,7 @@ def _conv_fwd_tiles(tokens: int, dim: int) -> tuple[int, int]:
     return (min(256, max(32, _next_power_of_2(-(-dim // 64)))), 32)
 
 
-_FWD_ONE_TILE_ELEMENTS = 1 << 16
+_FWD_ONE_TILE_ELEMENTS = 1 << 14
 
 
 # --- one decode step of Gated DeltaNet ----------------------------------------------------
@@ -305,12 +305,12 @@ def _gdn_decode_kernel(
 
 # Up to this many state elements of a step, one tile: no parallel region (64
 # threads' start and join cost more than this much work).
-_GDN_ONE_TILE_ELEMENTS = 1 << 16
+_GDN_ONE_TILE_ELEMENTS = 1 << 15
 
 
 def _gdn_tiles(batch: int, heads: int, kdim: int, vdim: int) -> tuple[int, int]:
-    """(value heads, V) a tile. A small step (vLLM's tests: up to 5 rows of 4
-    heads of 64 x 32) as one tile; else one head and all of V a tile, so a
+    """(value heads, V) a tile. A small step (up to 32K state elements, e.g.
+    3 rows of 4 heads of 64 x 32) as one tile; else one head and all of V a tile, so a
     row's K x V f32 state (at most 64 x 128 = 32 KiB) stays in L1 between its
     three passes, and the heads run in parallel."""
     if batch * heads * kdim * vdim <= _GDN_ONE_TILE_ELEMENTS:
