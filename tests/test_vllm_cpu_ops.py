@@ -132,7 +132,8 @@ def _gumbel_row(row, seed):
         if x == -math.inf:
             continue
         bits = _splitmix64((key + (i + 1) * _GAMMA) & _MASK) >> 11
-        g = -math.log(-math.log((bits + 0.5) * 2.0**-53))
+        u = (bits + 0.5) * 2.0**-53  # rounds as C's double: 1.0 for bits = 2**53 - 1
+        g = math.inf if u == 1.0 else -math.log(-math.log(u))
         if not have or (x - best_x) + g > best_g:
             have, best_x, best_g, best = True, x, g, i
     return best
@@ -325,8 +326,93 @@ def test_gumbel_unsure_rows_take_exact_kernel(monkeypatch):
     want = [_gumbel_row(logits[r], int(seeds[r])) for r in range(3)]
     assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
     entry = ops._PREPARED[("gumbel", logits.dtype, logits.shape)]
-    unsure = lambda *a: torch.full((3,), -1, dtype=torch.int64)  # noqa: E731
+
+    def unsure(*args):  # a wrong result, with every row flagged unsure
+        entry.scratch[3].fill_(-1)
+        return torch.zeros(3, dtype=torch.int64)
+
     monkeypatch.setattr(entry, "call", unsure)
     assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
     monkeypatch.setattr(ops, "_gumbel_argmax_fast_kernel", unsure)
     assert ops._gumbel_checked(logits, seeds).tolist() == want
+
+
+# Edges of the f32 screen, forced with chosen seeds: SplitMix64 is a bijection,
+# so a seed that gives a token chosen noise bits follows by inverting it twice.
+def _unxorshift(y, s):
+    x = y
+    for _ in range(64 // s + 1):
+        x = y ^ (x >> s)
+    return x
+
+
+def _splitmix64_inv(z):
+    z = _unxorshift(z, 31)
+    z = (z * pow(0x94D049BB133111EB, -1, 1 << 64)) & _MASK
+    z = _unxorshift(z, 27)
+    z = (z * pow(0xBF58476D1CE4E5B9, -1, 1 << 64)) & _MASK
+    return _unxorshift(z, 30)
+
+
+def _seed_for(token, bits):
+    key = (_splitmix64_inv(bits << 11) - (token + 1) * _GAMMA) & _MASK
+    seed = _splitmix64_inv(key)
+    assert _splitmix64((_splitmix64(seed) + (token + 1) * _GAMMA) & _MASK) >> 11 == bits
+    return seed - (1 << 64) if seed >= 1 << 63 else seed
+
+
+_TOP = (1 << 53) - 1
+_INF = math.inf
+_EDGES = {
+    # the smallest noise (-3.62) on a token 40 logits up: it wins
+    "u_near_0_wins": [((1234, 0), {1234: 40.0}), ((5, 1), {5: 40.0}), ((2999, 7), {2999: 40.0})],
+    # u around 1/2, where the screen switches formulas
+    "u_branch_boundary": [((77, (1 << 52) - 1), {77: 30.0}), ((77, 1 << 52), {77: 30.0}),
+                          ((2048, (1 << 52) + 1), {2048: 30.0})],
+    # bits 2**53 - 1: u rounds to 1, noise +inf, wins from a low logit
+    "noise_inf": [((700, _TOP), {700: -30.0}), ((0, _TOP), {0: -30.0}), ((2999, _TOP), {2999: -30.0})],
+    # +inf noise and +inf logits: the first of them wins
+    "inf_order": [((50, _TOP), {100: _INF}), ((1024, _TOP), {1023: _INF}), ((5, _TOP), {5: _INF}),
+                  ((9, _TOP), {8: _INF, 10: _INF})],
+    "logits_inf": [(None, {10: _INF, 20: _INF, 30: _INF}), (None, {2000: _INF, 1500: _INF}),
+                   (None, {0: _INF, 1024: _INF, 2048: _INF})],
+    # +inf noise on a -inf logit never wins
+    "masked_noise_inf": [((700, _TOP), {700: -_INF}), ((1, _TOP), {i: -_INF for i in range(3000) if i != 2500})],
+}
+
+
+@kernel_test
+@pytest.mark.parametrize("kind", [*_EDGES, "near_ties"])
+def test_gumbel_screen_edges(kind):
+    """Test the f32 screen's edges, forced by chosen seeds: the extreme
+    noises, +inf noise, +inf logits and their order, masked +inf noise, and
+    scores that tie to ~4e-6 (where the exact winner may be outside the f32
+    top two and the exact kernel must take over). Against vLLM's loop and the
+    exact kernel, bit for bit."""
+    ops = _vllm_ops()
+    torch.manual_seed(1)
+    if kind == "near_ties":
+        seeds = [21, 22, 23]
+        logits = torch.stack([torch.tensor([5.0 - _gumbel_row_noise(s, 3000)[i] for i in range(3000)])
+                              for s in seeds]).float()
+    else:
+        rows = _EDGES[kind]
+        logits = torch.randn(len(rows), 3000)
+        seeds = []
+        for r, (force, fix) in enumerate(rows):
+            seeds.append(_seed_for(*force) if force else r + 1)
+            for t, val in fix.items():
+                logits[r, t] = val
+    seeds = torch.tensor(seeds)
+    want = [_gumbel_row(logits[r], int(seeds[r])) for r in range(len(seeds))]
+    assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
+    assert ops._gumbel_checked(logits, seeds, exact=True).tolist() == want
+
+
+def _gumbel_row_noise(seed, vocab):
+    key = _splitmix64(seed & _MASK)
+    out = []
+    for i in range(vocab):
+        u = ((_splitmix64((key + (i + 1) * _GAMMA) & _MASK) >> 11) + 0.5) * 2.0**-53
+        out.append(math.inf if u == 1.0 else -math.log(-math.log(u)))
+    return out
