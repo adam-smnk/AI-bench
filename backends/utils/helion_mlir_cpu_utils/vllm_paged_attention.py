@@ -78,6 +78,42 @@ def _exp_bf16(x: Tensor) -> Tensor:
     return p * p
 
 
+_FP8_KINDS = {"auto": 0, "fp8": 1, "fp8_e4m3": 1, "fp8_e5m2": 2}
+
+
+def _fp8_decode(b: Tensor, kind: int) -> Tensor:
+    """fp8 bytes (as int32) to f32: sign, exponent and mantissa moved into an f32's
+    bits, scaled by 2^(127 - bias); subnormal bytes land on f32 subnormals, which the
+    scale makes exact. e4m3fn's NaN bytes (0x7F, 0xFF) read as +-480."""
+    if kind == 1:  # e4m3fn: bias 7, 3 mantissa bits
+        bits = ((b & 0x80) << 24) | ((b & 0x7F) << 20)
+        return bits.view(torch.float32) * 1.329227995784916e36  # 2^120
+    bits = ((b & 0x80) << 24) | ((b & 0x7F) << 21)  # e5m2: bias 15, 2 mantissa bits
+    return bits.view(torch.float32) * 5.192296858534828e33  # 2^112
+
+
+def _fp8_encode(x: Tensor, kind: int) -> Tensor:
+    """f32 to fp8 bytes (int32 0..255), rounded to nearest even as torch's casts,
+    saturated at the largest finite value (vLLM's CPU quantization saturates; torch's
+    e4m3fn cast gives NaN past 448). Integer arithmetic only: the dropped mantissa
+    bits round up past half, and at half to even; a subnormal result is the full
+    mantissa shifted right by 141 - e (e4m3) or 134 - e (e5m2), rounded the same way."""
+    xi = x.view(torch.int32)
+    sign = (xi >> 24) & 0x80
+    ai = xi & 0x7FFFFFFF
+    e = ai >> 23
+    mant = (ai & 0x7FFFFF) | torch.where(e > 0, 0x800000, 0)
+    if kind == 1:
+        drop, rebias, min_e, top, sub_shift = 20, 120 << 3, 121, 0x7E, 141
+    else:
+        drop, rebias, min_e, top, sub_shift = 21, 112 << 2, 113, 0x7B, 134
+    normal = ((ai + ((1 << (drop - 1)) - 1) + ((ai >> drop) & 1)) >> drop) - rebias
+    shift = torch.clamp(sub_shift - e, min=1, max=31)
+    subnormal = (mant + ((1 << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift
+    q = torch.where(e < min_e, subnormal, normal)
+    return torch.clamp(q, max=top) | sign
+
+
 def _paged_attention(
     q: Tensor,
     kc: Tensor,
@@ -102,6 +138,9 @@ def _paged_attention(
     vnni: hl.constexpr,
     use_alibi: hl.constexpr,
     use_sink: hl.constexpr,
+    fp8: hl.constexpr,
+    k_scale: hl.constexpr,
+    v_scale: hl.constexpr,
 ) -> Tensor:
     """``q`` is the query viewed ``[T * H, D]``; ``kc`` ``[NB, HK, RK, BS]`` holds a
     block's K transposed in rows ``k_row0...+D``, ``vc`` ``[NB, HK, RV, D]`` its V in
@@ -144,7 +183,17 @@ def _paged_attention(
         acc = hl.zeros([rows, D], dtype=torch.float32)
         for j in hl.grid(kb0, kb1):
             blk = bt[req, j]
-            if vnni:
+            if fp8 > 0:
+                # fp8 bytes to f32 (times the scales), then the dots' type.
+                kf = _fp8_decode(kc[blk, hk, k_row0 : k_row0 + D, :].to(torch.int32), fp8) * k_scale
+                vf = _fp8_decode(vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.int32), fp8) * v_scale
+                if vnni:
+                    kt = kf.to(q.dtype)
+                    v = vf.to(q.dtype)
+                else:
+                    kt = kf
+                    v = vf
+            elif vnni:
                 kt = kc[blk, hk, k_row0 : k_row0 + D, :]
                 v = vc[blk, hk, v_row0 : v_row0 + BS, :]
             else:
@@ -211,7 +260,13 @@ def _paged_attention(
 
 
 def _write_rows(
-    x: Tensor, cache: Tensor, slots: Tensor, block: hl.constexpr, row0: hl.constexpr
+    x: Tensor,
+    cache: Tensor,
+    slots: Tensor,
+    block: hl.constexpr,
+    row0: hl.constexpr,
+    fp8: hl.constexpr,
+    inv_scale: hl.constexpr,
 ) -> Tensor:
     """``cache[s // block, h, row0 + s % block, :] = x[t, h, :]`` for each token
     ``t`` with slot ``s = slots[t] >= 0``; tokens with a negative slot are
@@ -221,12 +276,22 @@ def _write_rows(
     for h, t in hl.grid([HK, T]):
         s = slots[t]
         if s >= 0:
-            cache[s // block, h, row0 + s % block, :] = x[t, h, :].to(cache.dtype)
+            if fp8 > 0:
+                q8 = _fp8_encode(x[t, h, :].to(torch.float32) * inv_scale, fp8)
+                cache[s // block, h, row0 + s % block, :] = q8.to(cache.dtype)
+            else:
+                cache[s // block, h, row0 + s % block, :] = x[t, h, :].to(cache.dtype)
     return cache
 
 
 def _write_cols(
-    x: Tensor, cache_t: Tensor, slots: Tensor, block: hl.constexpr, row0: hl.constexpr
+    x: Tensor,
+    cache_t: Tensor,
+    slots: Tensor,
+    block: hl.constexpr,
+    row0: hl.constexpr,
+    fp8: hl.constexpr,
+    inv_scale: hl.constexpr,
 ) -> Tensor:
     """``cache_t[s // block, h, row0 + d, s % block] = x[t, h, d]``: ``x`` written
     transposed (column-major blocks), for each token with slot ``s = slots[t] >= 0``."""
@@ -235,7 +300,11 @@ def _write_cols(
     for h, t in hl.grid([HK, T]):
         s = slots[t]
         if s >= 0:
-            cache_t[s // block, h, row0 : row0 + D, s % block] = x[t, h, :].to(cache_t.dtype)
+            if fp8 > 0:
+                q8 = _fp8_encode(x[t, h, :].to(torch.float32) * inv_scale, fp8)
+                cache_t[s // block, h, row0 : row0 + D, s % block] = q8.to(cache_t.dtype)
+            else:
+                cache_t[s // block, h, row0 : row0 + D, s % block] = x[t, h, :].to(cache_t.dtype)
     return cache_t
 
 
@@ -322,32 +391,40 @@ def reshape_and_cache(
     """Writes ``key``/``value`` ``[T, HK, D]`` into the caches ``[NB, HK, BS, D]``
     at ``slot_mapping`` (vLLM's ``cpu_attn_reshape_and_cache``; ``isa`` doesn't
     change this module's layout)."""
-    if kv_cache_dtype != "auto":
+    if kv_cache_dtype not in _FP8_KINDS:
         raise NotImplementedError(f"kv_cache_dtype={kv_cache_dtype!r}")
+    fp8 = _FP8_KINDS[kv_cache_dtype]
     if key.dim() != 3 or value.dim() != 3 or key_cache.dim() != 4 or value_cache.dim() != 4:
         raise ValueError("key/value must be [T, HK, D], caches [NB, HK, BS, D]")
-    if key_cache.dtype != key.dtype or value_cache.dtype != value.dtype:
+    if fp8:
+        if key_cache.dtype != torch.uint8 or value_cache.dtype != torch.uint8:
+            raise ValueError("fp8 caches must be uint8")
+        if not (k_scale > 0 and v_scale > 0):
+            raise ValueError("k_scale and v_scale must be positive")
+    elif key_cache.dtype != key.dtype or value_cache.dtype != value.dtype:
         raise ValueError("cache dtype must equal the key/value dtype for kv_cache_dtype='auto'")
     nb, hk, bs, d = key_cache.shape
     if key.shape[1:] != (hk, d) or value.shape != key.shape or value_cache.shape != key_cache.shape:
         raise ValueError("shapes of key, value and the caches don't match")
     slots = slot_mapping.to(torch.int64).contiguous()
+    kq = (hl.constexpr(fp8), hl.constexpr(1.0 / float(k_scale) if fp8 else 1.0))
+    vq = (hl.constexpr(fp8), hl.constexpr(1.0 / float(v_scale) if fp8 else 1.0))
     # Row windows of contiguous tensors are written in place (a strided view would be
     # copied in and out whole); other views go through a contiguous copy.
     k = _rows_view(key_cache)
     kt = _transposed_view(*k, bs) if k is not None else None
     if kt is not None:
-        _write_cols_kernel()(key, kt[0], slots, hl.constexpr(bs), hl.constexpr(kt[1]))
+        _write_cols_kernel()(key, kt[0], slots, hl.constexpr(bs), hl.constexpr(kt[1]), *kq)
     else:
         tmp = key_cache.contiguous()
-        _write_cols_kernel()(key, tmp.view(nb, hk, d, bs), slots, hl.constexpr(bs), hl.constexpr(0))
+        _write_cols_kernel()(key, tmp.view(nb, hk, d, bs), slots, hl.constexpr(bs), hl.constexpr(0), *kq)
         key_cache.copy_(tmp)
     v = _rows_view(value_cache)
     if v is not None:
-        _write_kernel()(value, v[0], slots, hl.constexpr(bs), hl.constexpr(v[1]))
+        _write_kernel()(value, v[0], slots, hl.constexpr(bs), hl.constexpr(v[1]), *vq)
     else:
         tmp = value_cache.contiguous()
-        _write_kernel()(value, tmp, slots, hl.constexpr(bs), hl.constexpr(0))
+        _write_kernel()(value, tmp, slots, hl.constexpr(bs), hl.constexpr(0), *vq)
         value_cache.copy_(tmp)
 
 
@@ -525,8 +602,9 @@ def attention_with_kv_cache(
     plan = scheduler_metadata
     if not isinstance(plan, AttentionPlan):
         raise TypeError("scheduler_metadata must come from get_scheduler_metadata")
-    if kv_cache_dtype != "auto":
+    if kv_cache_dtype not in _FP8_KINDS:
         raise NotImplementedError(f"kv_cache_dtype={kv_cache_dtype!r}")
+    fp8 = _FP8_KINDS[kv_cache_dtype]
     t, h, d = query.shape
     nb, hk, bs, d2 = key_cache.shape
     if (h, hk, d, t) != (plan.num_heads, plan.num_kv_heads, plan.head_dim, plan.num_tokens):
@@ -535,8 +613,11 @@ def attention_with_kv_cache(
         raise ValueError("cache/output shapes don't match the query")
     if query.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise TypeError(f"unsupported query dtype {query.dtype}")
-    if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype or output.dtype != query.dtype:
-        raise TypeError("cache and output dtypes must equal the query's")
+    cache_dtype = torch.uint8 if fp8 else query.dtype
+    if key_cache.dtype != cache_dtype or value_cache.dtype != cache_dtype or output.dtype != query.dtype:
+        raise TypeError("cache dtypes must be the query's (uint8 for fp8) and the output's the query's")
+    if fp8 and not (k_scale > 0 and v_scale > 0):
+        raise ValueError("k_scale and v_scale must be positive")
     if query.stride(2) != 1:
         raise ValueError("query's last dim must be contiguous")
     if t == 0:
@@ -578,6 +659,9 @@ def attention_with_kv_cache(
             hl.constexpr(vnni),
             hl.constexpr(use_alibi),
             hl.constexpr(use_sink),
+            hl.constexpr(fp8),
+            hl.constexpr(float(k_scale) if fp8 else 1.0),
+            hl.constexpr(float(v_scale) if fp8 else 1.0),
         )
         if out is not output:
             output.copy_(out)
