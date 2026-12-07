@@ -109,3 +109,191 @@ def test_greedy_argmax(rows, vocab):
     got = _vllm_ops().greedy_argmax(logits)
     assert got.dtype == torch.int64
     assert torch.equal(got, logits.double().argmax(dim=-1))
+
+
+# fused_gumbel_argmax: vLLM's row loop (csrc/cpu/sampling_kernels.cpp,
+# fused_gumbel_argmax_row) in Python, without its two skips (they only drop
+# tokens that can't win): SplitMix64 noise in uint64, -log(-log u) in f64,
+# candidates compared as (x - best_x) + g > best_g, the first index on ties.
+_GAMMA, _MASK = 0x9E3779B97F4A7C15, (1 << 64) - 1
+
+
+def _splitmix64(z):
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK
+    return z ^ (z >> 31)
+
+
+def _gumbel_row(row, seed):
+    key = _splitmix64(seed & _MASK)
+    best_x = best_g = 0.0
+    best, have = 0, False
+    for i, x in enumerate(row.tolist()):
+        if x == -math.inf:
+            continue
+        bits = _splitmix64((key + (i + 1) * _GAMMA) & _MASK) >> 11
+        g = -math.log(-math.log((bits + 0.5) * 2.0**-53))
+        if not have or (x - best_x) + g > best_g:
+            have, best_x, best_g, best = True, x, g, i
+    return best
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    "rows, vocab, kind",
+    [(3, 5000, "randn"), (2, 9000, "randn"), (4, 4097, "masked"), (6, 2, "tied_huge"),
+     (2, 300, "all_inf"), (8, 64, "zeros")],
+)
+def test_gumbel_argmax_is_vllms(rows, vocab, kind):
+    """Test the same token as vLLM's algorithm, bit for bit: partial chunks,
+    -inf masks, ties at f32's maximum, rows of only -inf, extreme seeds."""
+    torch.manual_seed(0)
+    logits = {
+        "randn": lambda: torch.randn(rows, vocab),
+        "masked": lambda: torch.where(torch.rand(rows, vocab) < 0.9, -math.inf, torch.randn(rows, vocab)),
+        "tied_huge": lambda: torch.full((rows, vocab), torch.finfo(torch.float32).max),
+        "all_inf": lambda: torch.full((rows, vocab), -math.inf),
+        "zeros": lambda: torch.zeros(rows, vocab),
+    }[kind]()
+    seeds = torch.tensor([0, -1, -(2**63), 2**63 - 1, 42, 7, 99, 1000][:rows])
+    got = _vllm_ops().fused_gumbel_argmax(logits, seeds)
+    assert got.dtype == torch.int64
+    want = [_gumbel_row(logits[r], int(seeds[r])) for r in range(rows)]
+    assert got.tolist() == want
+
+
+@kernel_test
+def test_gumbel_argmax_strided_and_empty():
+    """Test strided inputs give the contiguous result, and an empty batch."""
+    torch.manual_seed(0)
+    logits = torch.randn(8, 1024)[:, ::2]
+    seeds = torch.arange(16)[::2]
+    ops = _vllm_ops()
+    assert torch.equal(ops.fused_gumbel_argmax(logits, seeds),
+                       ops.fused_gumbel_argmax(logits.contiguous(), seeds.contiguous()))
+    empty = ops.fused_gumbel_argmax(torch.empty(0, 7), torch.empty(0, dtype=torch.long))
+    assert empty.shape == (0,) and empty.dtype == torch.int64
+
+
+# The wrappers: refusals, inference mode, threads, fresh outputs, and a first
+# call of an odd form that must not keep later calls off the native path.
+def test_wrappers_refuse_mismatches():
+    """Test shapes, dtypes and ops that don't match are refused."""
+    ops = _vllm_ops()
+    x = torch.randn(3, 8)
+    with pytest.raises(ValueError):
+        ops.activation("silu_and_mul", torch.empty(3, 8), x)  # out must be [3, 4]
+    with pytest.raises(ValueError):
+        ops.activation("silu_and_mul", torch.empty(3, 4, dtype=torch.bfloat16), x)
+    with pytest.raises(ValueError):
+        ops.activation("relu_and_mul", torch.empty(3, 4), x)
+    with pytest.raises(ValueError):
+        ops.activation("silu_and_mul", torch.empty(3, 3), torch.randn(3, 7))
+    with pytest.raises(ValueError):
+        ops.activation("gelu_new", torch.empty(3, 8, dtype=torch.int32), x.int())
+    a = torch.rand(2, 4).bfloat16()
+    with pytest.raises(ValueError):
+        ops.fused_gdn_gating(torch.rand(3), a, a, torch.rand(4).bfloat16())
+    with pytest.raises(ValueError):
+        ops.fused_gdn_gating(torch.rand(4), a, a[:, :3], torch.rand(4).bfloat16())
+    with pytest.raises(ValueError):
+        ops.greedy_argmax(torch.randn(8))
+    with pytest.raises(ValueError):
+        ops.fused_gumbel_argmax(torch.randn(2, 8), torch.arange(3))
+    with pytest.raises(ValueError):
+        ops.fused_gumbel_argmax(torch.randn(2, 8), torch.arange(2, dtype=torch.int32))
+
+
+def _all_ops(seed):
+    """Each op once on fresh inputs of fixed shapes, with its f64 or exact
+    check."""
+    ops = _vllm_ops()
+    torch.manual_seed(seed)
+    x = torch.randn(5, 2 * 96)
+    got = ops.activation("silu_and_mul", torch.empty(5, 96), x)
+    torch.testing.assert_close(got.double(), _activation64("silu_and_mul", x), atol=1e-5, rtol=1.3e-6)
+    a, b = torch.rand(3, 8).bfloat16(), torch.rand(3, 8).bfloat16()
+    A_log, dt_bias = torch.rand(8), torch.rand(8).bfloat16()
+    g, beta = ops.fused_gdn_gating(A_log, a, b, dt_bias)
+    g64, beta64 = _gating64(A_log, a, b, dt_bias)
+    torch.testing.assert_close(g.double(), g64, atol=1e-4, rtol=1e-4)
+    logits = torch.randn(3, 5000)
+    assert torch.equal(ops.greedy_argmax(logits), logits.argmax(-1))
+    seeds = torch.arange(3)
+    want = [_gumbel_row(logits[r], r) for r in range(3)]
+    assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
+    return beta
+
+
+@kernel_test
+@pytest.mark.parametrize("first_inference", [False, True])
+def test_wrappers_inference_mode_both_orders(first_inference):
+    """Test every op inside and outside torch.inference_mode, in both orders."""
+    for inference in (first_inference, not first_inference, first_inference):
+        with torch.inference_mode(inference):
+            _all_ops(int(inference))
+
+
+@kernel_test
+def test_wrappers_two_threads():
+    """Test two threads calling the same ops on their own inputs."""
+    import threading
+
+    errors = []
+
+    def work(seed):
+        try:
+            for i in range(20):
+                _all_ops(seed * 100 + i)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=(s,)) for s in (1, 2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+
+
+@kernel_test
+def test_wrappers_return_fresh_outputs():
+    """Test no output of one call is the storage of the next call's."""
+    ops = _vllm_ops()
+    a, b = torch.rand(2, 4).bfloat16(), torch.rand(2, 4).bfloat16()
+    A_log, dt_bias = torch.rand(4), torch.rand(4).bfloat16()
+    first = ops.fused_gdn_gating(A_log, a, b, dt_bias)
+    second = ops.fused_gdn_gating(A_log, a, b, dt_bias)
+    for x, y in zip(first, second):
+        assert x.data_ptr() != y.data_ptr()
+    logits = torch.randn(2, 5000)
+    assert ops.greedy_argmax(logits).data_ptr() != ops.greedy_argmax(logits).data_ptr()
+    seeds = torch.arange(2)
+    assert (ops.fused_gumbel_argmax(logits, seeds).data_ptr()
+            != ops.fused_gumbel_argmax(logits, seeds).data_ptr())
+
+
+@kernel_test
+def test_odd_first_call_keeps_native_path():
+    """Test a first call in place (out is x) or on strided tensors still
+    gives right results, and later plain calls of that shape take the
+    native prepared call."""
+    from helion_mlir_backend._compiler import native
+
+    ops = _vllm_ops()
+    torch.manual_seed(0)
+    x = torch.randn(6, 136)
+    want = _activation64("gelu_quick", x)
+    inplace = x.clone()
+    ops.activation("gelu_quick", inplace, inplace)
+    torch.testing.assert_close(inplace.double(), want, atol=1e-5, rtol=1.3e-6)
+    strided = torch.randn(6, 272)[:, ::2]
+    out = torch.empty(6, 136)
+    ops.activation("gelu_quick", out, strided)
+    torch.testing.assert_close(out.double(), _activation64("gelu_quick", strided), atol=1e-5, rtol=1.3e-6)
+    out = torch.empty(6, 136)
+    ops.activation("gelu_quick", out, x)
+    torch.testing.assert_close(out.double(), want, atol=1e-5, rtol=1.3e-6)
+    if native.module() is not None:
+        _, call = ops._PREPARED[("gelu_quick", x.dtype, x.shape, out.dtype, out.shape)]
+        assert type(call).__name__ == "PreparedRun"
