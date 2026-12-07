@@ -342,7 +342,7 @@ def test_odd_first_call_keeps_native_path():
     ops.activation("gelu_quick", out, x)
     torch.testing.assert_close(out.double(), want, atol=1e-5, rtol=1.3e-6)
     if native.module() is not None:
-        entry = ops._PREPARED[("gelu_quick", x.dtype, x.shape)]
+        entry = ops._PREPARED[("gelu_quick", x.dtype, 136, True)]
         assert type(entry.call).__name__ == "PreparedRun"
 
 
@@ -353,7 +353,7 @@ def test_greedy_argmax_out_of_vocab_raises(monkeypatch):
     ops = _vllm_ops()
     logits = torch.randn(2, 3000)
     assert ops.greedy_argmax(logits).tolist() == torch.argmax(logits, dim=-1).tolist()
-    entry = ops._PREPARED[("greedy", logits.dtype, logits.shape)]
+    entry = ops._PREPARED[("greedy", logits.dtype, logits.shape[1])]
 
     def sentinel(*args):
         return torch.full((2,), 2**31 - 1, dtype=torch.int64)
@@ -375,13 +375,14 @@ def test_gumbel_unsure_rows_take_vllms_loop(monkeypatch):
     logits, seeds = torch.randn(3, 3000), torch.tensor([5, -7, 2**62])
     want = [_gumbel_row(logits[r], int(seeds[r])) for r in range(3)]
     assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
-    entry = ops._PREPARED[("gumbel", logits.dtype, logits.shape)]
+    entry = ops._PREPARED[("gumbel", logits.dtype, 3000)]
 
     for flag, value in ((ops._UNSURE, -1), (ops._SKIPPED, 1)):
         def undecided(*args):  # a wrong result, with every row flagged
-            entry.scratch[ops._UNSURE].zero_()
-            entry.scratch[ops._SKIPPED].zero_()
-            entry.scratch[flag].fill_(value)
+            # args: logits, seeds, then the call's rows of the buffers.
+            args[2 + ops._UNSURE].zero_()
+            args[2 + ops._SKIPPED].zero_()
+            args[2 + flag].fill_(value)
             return torch.zeros(3, dtype=torch.int64)
 
         monkeypatch.setattr(entry, "call", undecided)
@@ -532,6 +533,51 @@ def _gumbel_row_noise(seed, vocab):
         u = ((_splitmix64((key + (i + 1) * _GAMMA) & _MASK) >> 11) + 0.5) * 2.0**-53
         out.append(math.inf if u == 1.0 else -math.log(-math.log(u)))
     return out
+
+
+@kernel_test
+def test_any_token_count_one_compile_per_bucket():
+    """Test calls of many token counts share one prepared call per op, dtype,
+    width and tile choice (the token count is a runtime size), run natively,
+    and give right results."""
+    from helion_mlir_backend._compiler import native
+
+    ops = _vllm_ops()
+    torch.manual_seed(5)
+    width = 2 * 96
+    for rows in (1, 2, 3, 7, 16, 17, 31, 42, 43, 64, 83, 300):
+        x = torch.randn(rows, width)
+        out = torch.empty(rows, 96)
+        ops.activation("silu_and_mul", out, x)
+        torch.testing.assert_close(
+            out.double(), _activation64("silu_and_mul", x), atol=1e-5, rtol=1.3e-6
+        )
+    keys = [key for key in ops._PREPARED if key[:3] == ("silu_and_mul", torch.float32, width)]
+    assert sorted(key[3] for key in keys) == [False, True]
+    if native.module() is not None:
+        for key in keys:
+            assert ops._PREPARED[key].call.native_calls > 0
+
+
+@kernel_test
+def test_rows_that_disagree_are_refused():
+    """Test arguments whose token counts differ are refused (ValueError), also
+    after the prepared calls exist: each is a runtime size of its own in the
+    kernels, so the wrappers check them."""
+    ops = _vllm_ops()
+    x = torch.randn(5, 64)
+    ops.activation("silu_and_mul", torch.empty(5, 32), x)
+    with pytest.raises(ValueError):
+        ops.activation("silu_and_mul", torch.empty(4, 32), x)
+    a, b = torch.randn(5, 8), torch.randn(5, 8)
+    A_log, dt = torch.randn(8), torch.randn(8)
+    ops.fused_gdn_gating(A_log, a, b, dt)
+    with pytest.raises(ValueError):
+        ops.fused_gdn_gating(A_log, a, torch.randn(4, 8), dt)
+    logits = torch.randn(5, 3000)
+    ops.fused_gumbel_argmax(logits, torch.arange(5))
+    with pytest.raises(ValueError):
+        ops.fused_gumbel_argmax(logits, torch.arange(4))
 
 
 # The f32 screen alone, as a kernel (at module level: Helion takes no

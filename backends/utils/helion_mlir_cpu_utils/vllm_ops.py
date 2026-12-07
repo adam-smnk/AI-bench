@@ -49,38 +49,48 @@ ACTIVATIONS: dict[str, Callable[[Tensor], Tensor]] = {
 }
 
 
-@per_config(backend="mlir")
+# Kernels: the token count (rows) is a runtime size, so one compile serves
+# every batch; every other dim is fixed with hl.specialize (part of Helion's
+# key: another width compiles anew). Static, the specializations do nothing.
+@per_config(backend="mlir", static_shapes=False)
 def _act_and_mul_kernel(
     halves: Tensor, out: Tensor, activation: Callable[[Tensor], Tensor]
 ) -> None:
     rows, _, cols = halves.shape
+    cols = hl.specialize(cols)
+    hl.specialize(halves.size(1))
+    hl.specialize(out.size(1))
     for r, c in hl.tile([rows, cols]):
         gate = halves[r, 0, c].to(torch.float32)
         up = halves[r, 1, c].to(torch.float32)
         out[r, c] = (activation(gate) * up).to(out.dtype)
 
 
-@per_config(backend="mlir")
+@per_config(backend="mlir", static_shapes=False)
 def _act_kernel(
     x: Tensor, out: Tensor, activation: Callable[[Tensor], Tensor]
 ) -> None:
     rows, cols = x.shape
+    cols = hl.specialize(cols)
+    hl.specialize(out.size(1))
     for r, c in hl.tile([rows, cols]):
         out[r, c] = activation(x[r, c].to(torch.float32)).to(out.dtype)
 
 
 # Up to this many outputs, one tile on one thread: a grid of one tile runs
-# without a parallel region, whose start and join on many threads cost more
-# than the work at these sizes.
+# on the calling thread (with runtime rows, the backend's serial version of
+# the parallel region), whose start and join on many threads cost more than
+# the work at these sizes.
 _ONE_TILE_ELEMENTS = 4096
 
 
-def _act_tiles(rows: int, cols: int) -> tuple[int, int]:
+def _act_tiles(small: bool, cols: int) -> tuple[int, int]:
     """One row and 512 columns per tile: rows are few (decode steps), so
     columns give the threads work, and 512 f32 columns of gate and up stay in
-    L1. Small outputs: the whole of it as one tile."""
-    if rows * cols <= _ONE_TILE_ELEMENTS:
-        return (_next_power_of_2(rows), _next_power_of_2(cols))
+    L1. ``small`` (at most _ONE_TILE_ELEMENTS outputs): all of it as one
+    tile, the rows of a call a runtime part of it."""
+    if small:
+        return (_next_power_of_2(max(1, _ONE_TILE_ELEMENTS // cols)), _next_power_of_2(cols))
     return (1, 512)
 
 
@@ -90,13 +100,40 @@ def _next_power_of_2(n: int) -> int:
 
 
 class _Entry:
-    """A prepared native call of one op, dtypes and shapes, with its lock and
-    the buffers its kernel works in (bound to the call, never returned)."""
+    """A prepared native call of one op, dtypes and static dims (the token
+    count is a runtime size), with the buffers its kernel works in: bound
+    ones (``bound``), or per-row buffers grown to ``capacity`` rows and
+    passed as views of a call's rows (``rows``), never returned. ``lock``
+    serializes calls that use the per-row buffers."""
 
-    __slots__ = ("call", "lock", "scratch")
+    __slots__ = ("call", "lock", "bound", "make", "buffers", "capacity", "views")
 
-    def __init__(self, call: Callable[..., object] | None, scratch: tuple) -> None:
-        self.call, self.lock, self.scratch = call, threading.Lock(), scratch
+    def __init__(
+        self,
+        call: Callable[..., object] | None,
+        bound: tuple = (),
+        make: Callable[[int], tuple[Tensor, ...]] | None = None,
+    ) -> None:
+        self.call, self.lock, self.bound, self.make = call, threading.Lock(), bound, make
+        self.buffers: tuple[Tensor, ...] = ()
+        self.capacity = 0
+        # Views per row count (a batch's sizes repeat; slicing costs per call).
+        self.views: dict[int, tuple[Tensor, ...]] = {}
+
+    def rows(self, rows: int) -> tuple[Tensor, ...]:
+        """The per-row buffers' first ``rows`` rows (call under ``lock``)."""
+        views = self.views.get(rows)
+        if views is not None:
+            return views
+        if rows > self.capacity:
+            self.capacity = _next_power_of_2(rows)
+            with torch.inference_mode(False):  # written in and out of it
+                self.buffers = self.make(self.capacity)
+            self.views.clear()
+        if len(self.views) >= 256:
+            self.views.clear()
+        views = self.views[rows] = tuple(b[:rows] for b in self.buffers)
+        return views
 
 
 # A prepared call's answer when it refuses its arguments: the op then takes
@@ -104,6 +141,10 @@ class _Entry:
 _REFUSED = object()
 _PREPARED: dict[tuple, _Entry] = {}
 _PREPARE_LOCK = threading.Lock()
+# Rows of the call that compiles a kernel and records its native plan: a
+# first call of one row could fix that size in the compile (Helion's trace
+# may take a size of 1 as a constant).
+_PRIME_ROWS = 2
 
 
 def _refused(*_: object) -> object:
@@ -113,38 +154,37 @@ def _refused(*_: object) -> object:
 def _prepare(
     key: tuple,
     kernel: helion.Kernel,
-    args: tuple,
-    bound: tuple,
+    prime: tuple,
+    bound: tuple = (),
     *,
+    make: Callable[[int], tuple[Tensor, ...]] | None = None,
     views: list | None = None,
     result_shape: tuple | None = None,
-    after: Callable[[], object] | None = None,
-) -> object:
-    """Run ``kernel(*args, *bound)`` once and keep a native prepared call of
-    it for ``key``: later calls pass the ``args`` tensors (``views[k]``: the
-    caller's shape for argument k, a contiguous view of it), the ``bound``
-    ones stay. The per-call host work of a plain kernel call costs as much
-    as a small op itself. Callers pass contiguous tensors that share no
-    memory, so that this first call, which records the kernel's plan of
-    native calls, is one that can be planned. Returns the kernel's result,
-    or (result, ``after()``) with ``after`` run before the entry is
-    published, while no other call can use the ``bound`` tensors."""
+) -> _Entry:
+    """The entry of ``key``, made on first use: ``kernel(*prime, *bound)``
+    runs once on ``prime``, contiguous tensors of _PRIME_ROWS rows that
+    share no memory (it compiles the kernel and records its native plan),
+    then a native prepared call takes the ``prime`` positions per call
+    (``views[k]``: the caller's shape for argument k, -1 for its rows; a
+    ``result_shape`` likewise) and keeps ``bound``. ``make(rows)``: the
+    entry's per-row buffers (the last ``prime`` arguments are of them). The
+    per-call host work of a plain kernel call costs as much as a small op
+    itself."""
     with _PREPARE_LOCK:
-        result = kernel(*args, *bound)
-        if after is not None:
-            result = (result, after())
-        if key not in _PREPARED:
-            everything = (*args, *bound)
+        entry = _PREPARED.get(key)
+        if entry is None:
+            everything = (*prime, *bound)
+            kernel(*everything)
             call = helion_mlir_backend.prepared_call(
                 kernel.bind(everything),
                 everything,
-                range(len(args)),
+                range(len(prime)),
                 _refused,
                 views=views,
                 result_shape=result_shape,
             )
-            _PREPARED[key] = _Entry(call, bound)
-    return result
+            entry = _PREPARED[key] = _Entry(call, bound, make)
+    return entry
 
 
 def _require(ok: bool, message: str) -> None:
@@ -173,15 +213,20 @@ def activation(op: str, out: Tensor, x: Tensor) -> Tensor:
     ``act(x[..., :d]) * x[..., d:]`` into ``out [..., d]``; else ``act(x)``.
     Refuses (ValueError) an unknown op and shapes or dtypes that don't
     match."""
-    # Fast path: the prepared call that a checked call of this op, x dtype
-    # and x shape made. It checks every tensor natively (out's shape, dtype,
-    # strides, overlap with x) and refuses anything else, which then takes
-    # the checked path.
-    # A non-tensor x or out takes the checked path, which refuses it (ValueError).
+    # Fast path: the prepared call of this op, x dtype, width and tile choice,
+    # for any number of rows. It checks every tensor natively (dtypes, the
+    # static dims, contiguity, overlap of x and out) and refuses anything
+    # else, which then takes the checked path; out's rows, a runtime size of
+    # its own in the kernel, are checked here. A non-tensor x or out takes
+    # the checked path, which refuses it (ValueError).
     ok = isinstance(x, Tensor) and isinstance(out, Tensor)
-    entry = _PREPARED.get((op, x.dtype, x.shape)) if ok else None
-    if entry is not None and entry.call is not None:
-        with entry.lock:
+    shape = x.shape if ok else ()
+    if len(shape) == 2 and out.dim() == 2 and out.shape[0] == shape[0]:
+        width = shape[1]
+        cols = width // 2 if op in _GATED else width
+        small = shape[0] * cols <= _ONE_TILE_ELEMENTS
+        entry = _PREPARED.get((op, x.dtype, width, small))
+        if entry is not None and entry.call is not None:
             if entry.call(x, out) is not _REFUSED:
                 return out
     return _activation_checked(op, out, x)
@@ -204,31 +249,46 @@ def _activation_checked(op: str, out: Tensor, x: Tensor) -> Tensor:
     if (x.dim() != 2 or not x.is_contiguous() or not out.is_contiguous()
             or _shares_memory(out, x)):
         # Other ranks, strides, or out in place of x: as 2-D contiguous
-        # tensors with a fresh output, so that the kernel's first call (its
-        # plan) is one of the common form.
+        # tensors with a fresh output.
         fresh = torch.empty(rows, want[-1], dtype=out.dtype)
         _activation_checked(op, fresh, x.reshape(rows, width).contiguous())
         out.copy_(fresh.view(want))
         return out
-    src = x.unflatten(-1, (2, -1)) if gated else x
-    kernel = (_act_and_mul_kernel if gated else _act_kernel)(_act_tiles(rows, int(want[-1])))
-    key = (op, x.dtype, x.shape)
-    if key in _PREPARED:  # the prepared call refused: the kernel's general path
-        kernel(src, out, ACTIVATIONS[op])
-    else:  # x as it is passed: the kernel sees its [rows, 2, d] view
-        _prepare(key, kernel, (src, out), (ACTIVATIONS[op],),
-                 views=[tuple(x.shape), None] if gated else None)
+    cols = int(want[-1])
+    small = rows * cols <= _ONE_TILE_ELEMENTS
+    kernel = (_act_and_mul_kernel if gated else _act_kernel)(_act_tiles(small, cols))
+    key = (op, x.dtype, width, small)
+    fn = ACTIVATIONS[op]
+    if key not in _PREPARED:
+        prime_x = torch.zeros(_PRIME_ROWS, width, dtype=x.dtype)
+        prime = (
+            prime_x.unflatten(-1, (2, -1)) if gated else prime_x,
+            torch.empty(_PRIME_ROWS, cols, dtype=out.dtype),
+        )
+        # x as it is passed: the kernel sees its [rows, 2, d] view.
+        _prepare(key, kernel, prime, (fn,), views=[(-1, width), None] if gated else None)
+    call = _PREPARED[key].call
+    if call is None or call(x, out) is _REFUSED:
+        kernel(x.unflatten(-1, (2, -1)) if gated else x, out, fn)
     return out
 
 
 # One tile for a step's tokens and heads (decode: a few of each); no threads
 # are worth starting for that. g is the kernel's result, so the native call
 # allocates it; beta is passed in.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[16, 16]))
+@helion.kernel(
+    backend="mlir", static_shapes=False, config=helion.Config(block_sizes=[16, 16])
+)
 def _gdn_gating_kernel(
     A_log: Tensor, a: Tensor, b: Tensor, dt_bias: Tensor, beta: Tensor
 ) -> Tensor:
     tokens, heads = a.shape
+    heads = hl.specialize(heads)
+    hl.specialize(b.size(1))
+    hl.specialize(A_log.size(0))
+    hl.specialize(dt_bias.size(0))
+    hl.specialize(beta.size(0))
+    hl.specialize(beta.size(2))
     g = torch.empty([tokens, heads], dtype=torch.float32, device=a.device)
     for t, h in hl.tile([tokens, heads]):
         x = a[t, h].to(torch.float32) + dt_bias[h].to(torch.float32)[None, :]
@@ -245,13 +305,14 @@ def fused_gdn_gating(
     (f32) and ``beta = sigmoid(b)`` (b's dtype), both ``[1, tokens, heads]``."""
     # A non-tensor argument takes the checked path, which refuses it (ValueError).
     ok = all(isinstance(t, Tensor) for t in (A_log, a, b, dt_bias))
-    entry = _PREPARED.get(("gating", a.dtype, a.shape)) if ok else None
-    if entry is not None and entry.call is not None:
-        beta = torch.empty([1, *a.shape], dtype=b.dtype)
-        with entry.lock:
+    shape = a.shape if ok else ()
+    if len(shape) == 2 and b.shape == shape:  # b's rows: a runtime size of its own
+        entry = _PREPARED.get(("gating", a.dtype, b.dtype, shape[1]))
+        if entry is not None and entry.call is not None:
+            beta = torch.empty([1, *shape], dtype=b.dtype)
             g = entry.call(A_log, a, b, dt_bias, beta)
-        if g is not _REFUSED:
-            return g, beta
+            if g is not _REFUSED:
+                return g, beta
     return _gating_checked(A_log, a, b, dt_bias)
 
 
@@ -268,12 +329,21 @@ def _gating_checked(
     if tokens == 0 or heads == 0:
         return torch.empty([1, tokens, heads]), beta
     args = tuple(t.contiguous() for t in (A_log, a, b, dt_bias)) + (beta,)
-    key = ("gating", a.dtype, a.shape)
-    if key in _PREPARED:
-        g = _gdn_gating_kernel(*args)
-    else:
-        g = _prepare(key, _gdn_gating_kernel, args, (), result_shape=(1, tokens, heads))
-    return g.view(1, tokens, heads), beta
+    key = ("gating", a.dtype, b.dtype, heads)
+    if key not in _PREPARED:
+        prime = (
+            args[0],
+            torch.zeros(_PRIME_ROWS, heads, dtype=a.dtype),
+            torch.zeros(_PRIME_ROWS, heads, dtype=b.dtype),
+            args[3],
+            torch.empty([1, _PRIME_ROWS, heads], dtype=b.dtype),
+        )
+        _prepare(key, _gdn_gating_kernel, prime, result_shape=(1, -1, heads))
+    call = _PREPARED[key].call
+    g = _REFUSED if call is None else call(*args)
+    if g is _REFUSED:
+        g = _gdn_gating_kernel(*args).view(1, tokens, heads)
+    return g, beta
 
 
 def _first_max(x: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:
@@ -290,10 +360,14 @@ def _first_max(x: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:
 # different threads: a step may have fewer rows than there are threads.
 @helion.kernel(
     backend="mlir",
+    static_shapes=False,
     config=helion.Config(block_sizes=[4096], pid_type="persistent_blocked"),
 )
 def _greedy_argmax_kernel(logits: Tensor, top: Tensor, top_id: Tensor) -> Tensor:
     rows, vocab = logits.shape
+    vocab = hl.specialize(vocab)
+    hl.specialize(top.size(1))
+    hl.specialize(top_id.size(1))
     out = torch.empty([rows], dtype=torch.int64, device=logits.device)
     chunk = hl.register_block_size(vocab)
     for r, v in hl.tile([rows, vocab], block_size=[1, chunk]):
@@ -328,12 +402,13 @@ def _chunk_buffers(
 
 def greedy_argmax(logits: Tensor) -> Tensor:
     """vLLM's ``greedy_argmax``: the first index of every row's maximum, int64."""
-    entry = _PREPARED.get(("greedy", logits.dtype, logits.shape)) if isinstance(logits, Tensor) else None
-    if entry is not None and entry.call is not None:
-        with entry.lock:
-            out = entry.call(logits)
-        if out is not _REFUSED:
-            return _in_vocab(out, logits.shape[1])
+    if isinstance(logits, Tensor) and logits.dim() == 2:
+        entry = _PREPARED.get(("greedy", logits.dtype, logits.shape[1]))
+        if entry is not None and entry.call is not None:
+            with entry.lock:
+                out = entry.call(logits, *entry.rows(logits.shape[0]))
+            if out is not _REFUSED:
+                return _in_vocab(out, logits.shape[1])
     return _greedy_checked(logits)
 
 
@@ -354,13 +429,21 @@ def _greedy_checked(logits: Tensor) -> Tensor:
     rows, vocab = logits.shape
     if rows == 0:
         return torch.empty([0], dtype=torch.int64)
-    key = ("greedy", logits.dtype, logits.shape)
-    if key in _PREPARED:
-        entry = _PREPARED[key]
-        with entry.lock:
-            return _in_vocab(_greedy_argmax_kernel(logits, *entry.scratch), vocab)
-    scratch = _chunk_buffers(rows, vocab, torch.float32, torch.int32)
-    return _in_vocab(_prepare(key, _greedy_argmax_kernel, (logits,), scratch), vocab)
+    key = ("greedy", logits.dtype, vocab)
+
+    def make(capacity: int) -> tuple[Tensor, ...]:
+        return _chunk_buffers(capacity, vocab, torch.float32, torch.int32)
+
+    if key not in _PREPARED:
+        prime = (torch.zeros(_PRIME_ROWS, vocab, dtype=logits.dtype), *make(_PRIME_ROWS))
+        _prepare(key, _greedy_argmax_kernel, prime, make=make)
+    entry = _PREPARED[key]
+    with entry.lock:
+        scratch = entry.rows(rows)
+        out = _REFUSED if entry.call is None else entry.call(logits, *scratch)
+        if out is _REFUSED:
+            out = _greedy_argmax_kernel(logits, *scratch)
+    return _in_vocab(out, vocab)
 
 
 # fused_gumbel_argmax: vLLM's CPU noise (csrc/cpu/sampling_kernels.cpp),
@@ -436,12 +519,17 @@ _GUMBEL_CHUNK = 1024
 
 @helion.kernel(
     backend="mlir",
+    static_shapes=False,
     config=helion.Config(block_sizes=[_GUMBEL_CHUNK], pid_type="persistent_blocked"),
 )
 def _gumbel_argmax_kernel(
     logits: Tensor, seeds: Tensor, top_x: Tensor, top_score: Tensor, top_id: Tensor
 ) -> Tensor:
     rows, vocab = logits.shape
+    vocab = hl.specialize(vocab)
+    hl.specialize(top_x.size(1))
+    hl.specialize(top_score.size(1))
+    hl.specialize(top_id.size(1))
     out = torch.empty([rows], dtype=torch.int64, device=logits.device)
     chunk = hl.register_block_size(vocab)
     for r, v in hl.tile([rows, vocab], block_size=[1, chunk]):
@@ -528,6 +616,7 @@ def _candidate(x: Tensor, rel: Tensor, ids: Tensor, token: Tensor, key: Tensor) 
 
 @helion.kernel(
     backend="mlir",
+    static_shapes=False,
     config=helion.Config(block_sizes=[_GUMBEL_CHUNK], pid_type="persistent_blocked"),
 )
 def _gumbel_argmax_fast_kernel(
@@ -542,6 +631,12 @@ def _gumbel_argmax_fast_kernel(
     skipped: Tensor,
 ) -> Tensor:
     rows, vocab = logits.shape
+    vocab = hl.specialize(vocab)
+    hl.specialize(top_x.size(1))
+    hl.specialize(top_score.size(1))
+    hl.specialize(top_id.size(1))
+    hl.specialize(top_skip.size(1))
+    hl.specialize(top_next.size(1))
     out = torch.empty([rows], dtype=torch.int64, device=logits.device)
     chunk = hl.register_block_size(vocab)
     for r, v in hl.tile([rows, vocab], block_size=[1, chunk]):
@@ -624,15 +719,30 @@ def fused_gumbel_argmax(logits: Tensor, seeds: Tensor) -> Tensor:
     its skips), int64; a row of only -inf gives 0. Rows the kernel can't
     decide exactly (near ties of the f32 screen, +inf noise, a winner vLLM's
     skip test might skip) run vLLM's loop in Python (_vllm_gumbel_row)."""
-    entry = _PREPARED.get(("gumbel", logits.dtype, logits.shape)) if isinstance(logits, Tensor) else None
-    if entry is not None and entry.call is not None:
-        with entry.lock:
-            out = entry.call(logits, seeds)
+    # A non-tensor argument takes the checked path, which refuses it
+    # (ValueError). seeds' rows are a runtime size of their own in the
+    # kernel: checked here.
+    ok = isinstance(logits, Tensor) and isinstance(seeds, Tensor)
+    if ok and logits.dim() == 2 and seeds.shape == logits.shape[:1]:
+        entry = _PREPARED.get(("gumbel", logits.dtype, logits.shape[1]))
+        if entry is not None and entry.call is not None:
+            with entry.lock:
+                scratch = entry.rows(logits.shape[0])
+                out = entry.call(logits, seeds, *scratch)
+                if out is not _REFUSED:
+                    rows = _gumbel_undecided(scratch)
             if out is not _REFUSED:
-                rows = _gumbel_undecided(entry.scratch)
-        if out is not _REFUSED:
-            return _gumbel_resolve(logits, seeds, out, rows)
+                return _gumbel_resolve(logits, seeds, out, rows)
     return _gumbel_checked(logits, seeds)
+
+
+def _gumbel_buffers(vocab: int) -> Callable[[int], tuple[Tensor, ...]]:
+    def make(capacity: int) -> tuple[Tensor, ...]:
+        f64, i32 = torch.float64, torch.int32
+        chunks = _chunk_buffers(capacity, vocab, f64, f64, i32, f64, f64, chunk=_GUMBEL_CHUNK)
+        return (*chunks, torch.zeros([capacity], dtype=i32), torch.zeros([capacity], dtype=i32))
+
+    return make
 
 
 # The fast kernel's buffers: top_x, top_score, top_id, top_skip, top_next
@@ -703,19 +813,22 @@ def _gumbel_checked(logits: Tensor, seeds: Tensor, *, exact: bool = False) -> Te
     rows, vocab = logits.shape
     if rows == 0:
         return torch.empty([0], dtype=torch.int64)
-    key = ("gumbel", logits.dtype, logits.shape)
+    key = ("gumbel", logits.dtype, vocab)
     if key not in _PREPARED:
-        f64, i32 = torch.float64, torch.int32
-        scratch = _chunk_buffers(rows, vocab, f64, f64, i32, f64, f64, chunk=_GUMBEL_CHUNK)
-        scratch = (*scratch, torch.zeros([rows], dtype=i32), torch.zeros([rows], dtype=i32))
-        out, undecided = _prepare(key, _gumbel_argmax_fast_kernel, (logits, seeds), scratch,
-                                  after=lambda: _gumbel_undecided(scratch))
-        if not exact:  # the first call's result (no second run)
-            return _gumbel_resolve(logits, seeds, out, undecided)
+        make = _gumbel_buffers(vocab)
+        prime = (
+            torch.zeros(_PRIME_ROWS, vocab, dtype=logits.dtype),
+            torch.zeros(_PRIME_ROWS, dtype=torch.int64),
+            *make(_PRIME_ROWS),
+        )
+        _prepare(key, _gumbel_argmax_fast_kernel, prime, make=make)
     entry = _PREPARED[key]
     with entry.lock:
-        out = _gumbel_argmax_fast_kernel(logits, seeds, *entry.scratch)
-        undecided = _gumbel_undecided(entry.scratch)
+        scratch = entry.rows(rows)
+        out = _REFUSED if entry.call is None else entry.call(logits, seeds, *scratch)
+        if out is _REFUSED:
+            out = _gumbel_argmax_fast_kernel(logits, seeds, *scratch)
+        undecided = _gumbel_undecided(scratch)
         if exact:  # the exact kernel for every row (tests)
-            out = _gumbel_argmax_kernel(logits, seeds, *entry.scratch[:3])
+            out = _gumbel_argmax_kernel(logits, seeds, *scratch[:3])
     return _gumbel_resolve(logits, seeds, out, undecided)

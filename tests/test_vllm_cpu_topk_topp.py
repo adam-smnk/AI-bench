@@ -282,10 +282,18 @@ def test_threads_follow_torch(monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "64")
     before = torch.get_num_threads()
     torch.set_num_threads(4)
+    seen = []
+    run_block = M._run_block
+
+    def spy(logits, k, p, workers, per):
+        seen.append((workers, per))
+        return run_block(logits, k, p, workers, per)
+
+    monkeypatch.setattr(M, "_run_block", spy)
     try:
         x, k, p = _inputs(16, 1024, seed=14)
         op(x.clone(), k, p)
-        assert any(key[:3] == (4, 4, 1024) for key in M._ENTRIES)
+        assert seen == [(4, 4)]
     finally:
         torch.set_num_threads(before)
 
@@ -391,3 +399,24 @@ def test_a_bad_call_fixes_nothing():
     y, k2, p2 = _inputs(8, 3008, seed=6)
     op(y.clone(), k2, p2)
     assert torch.equal(op(x.clone(), k, p), expected)
+
+
+def test_any_batch_one_compile_per_vocab():
+    """The batch is a runtime size: many batch sizes of one vocab share one
+    kernel and its prepared native call, with right masks."""
+    from helion_mlir_cpu_utils import vllm_topk_topp as M
+
+    op = _op()
+    vocab = 2048
+    for rows in (1, 2, 3, 7, 16, 17, 70, 3):
+        x, k, p = _inputs(rows, vocab, seed=40 + rows)
+        out = op(x.clone(), k, p)
+        _check(out != -INF, _definition(x, k, p), True)
+        kept = out != -INF
+        assert torch.equal(out[kept], x[kept])
+    entries = {key[1]: e for key, e in M._ENTRIES.items() if key[0] == vocab}
+    # One compile for any batch, one for single-worker calls (one row).
+    assert set(entries) == {False, True}
+    for e in entries.values():
+        if e.call is not None:
+            assert e.call.native_calls > 0

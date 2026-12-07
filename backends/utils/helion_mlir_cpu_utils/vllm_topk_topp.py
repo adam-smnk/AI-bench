@@ -33,6 +33,7 @@ copied back.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import OrderedDict
 
@@ -66,6 +67,12 @@ def topk_topp_body(
     multiple of both block sizes. A row with a NaN or +inf stays as it is,
     with ``bad[w, r]`` 1 (else 0)."""
     workers, per, vocab = logits.shape
+    # The batch (workers, rows per worker) is a runtime size; the vocab and
+    # the workspace's widths are fixed (one compile per vocab).
+    vocab = hl.specialize(vocab)
+    hl.specialize(ws.size(1))
+    hl.specialize(cmx.size(1))
+    hl.specialize(emx.size(1))
     blk = hl.register_block_size(vocab)
     pair = hl.register_block_size(vocab)
     for w in hl.grid(workers):
@@ -216,30 +223,57 @@ def _chunk(vocab: int) -> int:
 
 
 class _Entry:
-    """A shape's kernel, its prepared native call and its workspace (and
-    the rows' NaN/+inf flags), used under ``lock``: two threads may call
-    with the same shape."""
+    """A vocab's kernel, its prepared native call, its workspace (rows for
+    up to ``capacity`` workers) and the rows' NaN/+inf flags (for up to
+    ``flag_capacity`` rows), used under ``lock``: two threads may call with
+    the same vocab."""
 
-    def __init__(self, kernel: helion.Kernel, ws: tuple[Tensor, ...]) -> None:
+    def __init__(self, kernel: helion.Kernel, vocab: int) -> None:
         self.kernel = kernel
-        self.ws = ws
+        self.vocab = vocab
+        self.ws: tuple[Tensor, ...] = ()
+        self.capacity = 0
+        self.flags = torch.zeros(0, dtype=torch.int32)
         self.lock = threading.Lock()
         self.call = None
         self.planned = False
+        self.one_worker = False
+
+    def workspace(self, workers: int) -> tuple[Tensor, ...]:
+        """The first ``workers`` rows of the workspace (call under ``lock``)."""
+        if workers > self.capacity:
+            self.capacity = max(workers, torch.get_num_threads())
+            chunks = self.vocab // _chunk(self.vocab)
+            self.ws = (torch.empty(self.capacity, self.vocab),
+                       torch.empty(self.capacity, chunks),
+                       torch.empty(self.capacity, chunks))
+        return tuple(w[:workers] for w in self.ws)
+
+    def bad(self, workers: int, per: int) -> Tensor:
+        """The flags of a block's rows, ``[workers, per]`` (call under
+        ``lock``)."""
+        rows = workers * per
+        if rows > self.flags.numel():
+            self.flags = torch.zeros(1 << max(0, rows - 1).bit_length(), dtype=torch.int32)
+        return self.flags[:rows].view(workers, per)
 
 
-# Kernels and workspaces of the most recent shapes (a workspace is
-# [workers, vocab] f32); older ones are dropped.
+# Kernels and workspaces per vocab (a workspace is [threads, vocab] f32);
+# the batch is a runtime size, so a new batch size compiles nothing.
 _MAX_ENTRIES = 16
 _ENTRIES: OrderedDict[tuple, _Entry] = OrderedDict()
 _ENTRIES_LOCK = threading.Lock()
 _REFUSED = object()
 
 
-def _entry(workers: int, per: int, vocab: int) -> _Entry:
+def _entry(vocab: int, one_worker: bool = False) -> _Entry:
+    """The entry of a vocab: one compile for any batch, and one for calls of
+    a single worker (one row, or one row left over), where the workers count
+    as a runtime size made the kernel 2.6x slower, single-threaded too
+    (32000 logits: 39 vs 15 us; temp/rtshape/s4/topk-m1*.jsonl)."""
     # helion.kernel in the key: tests swap it for reference mode and for
     # Helion's own code generation.
-    key = (workers, per, vocab, helion.kernel)
+    key = (vocab, one_worker, helion.kernel)
     with _ENTRIES_LOCK:
         entry = _ENTRIES.get(key)
         if entry is not None:
@@ -249,17 +283,11 @@ def _entry(workers: int, per: int, vocab: int) -> _Entry:
         kernel = helion.kernel(
             topk_topp_body,
             backend="mlir",
-            static_shapes=True,
+            static_shapes=False,
             config=helion.Config(block_sizes=[chunk, min(_PAIR_CHUNK, chunk)]),
         )
-        chunks = vocab // chunk
-        ws = (
-            torch.zeros(workers, per, dtype=torch.int32),  # bad
-            torch.empty(workers, vocab),
-            torch.empty(workers, chunks),
-            torch.empty(workers, chunks),
-        )
-        entry = _ENTRIES[key] = _Entry(kernel, ws)
+        entry = _ENTRIES[key] = _Entry(kernel, vocab)
+        entry.one_worker = one_worker
         while len(_ENTRIES) > _MAX_ENTRIES:
             _ENTRIES.popitem(last=False)
         return entry
@@ -281,24 +309,39 @@ def _run(logits: Tensor, k: Tensor, p: Tensor) -> list[int]:
     return bad
 
 
+# Batch shape of the call that compiles a vocab's kernel and records its
+# native plan: a first call of one worker or one row could fix that size.
+_PRIME = 2
+
+
 def _run_block(logits: Tensor, k: Tensor, p: Tensor, workers: int, per: int) -> list[int]:
     vocab = logits.shape[1]
-    entry = _entry(workers, per, vocab)
+    entry = _entry(vocab, workers == 1)
     args = (logits.view(workers, per, vocab), k.view(workers, per), p.view(workers, per))
     with entry.lock:
-        if entry.call is None or entry.call(logits, k, p) is _REFUSED:
-            entry.kernel(*args, *entry.ws)  # the first call compiles and records the plan
+        bad = entry.bad(workers, per)
+        ws = entry.workspace(workers)
+        if entry.call is None or entry.call(*args, bad, *ws) is _REFUSED:
             if not entry.planned:
                 entry.planned = True
-                everything = (*args, *entry.ws)
+                entry.workspace(max(workers, _PRIME))
+                # One worker: that count is static in this compile (marked).
+                pw = 1 if entry.one_worker else _PRIME
+                prime = (torch.full([pw, _PRIME, vocab], -math.inf),
+                         torch.ones(pw, _PRIME, dtype=torch.int32),
+                         torch.ones(pw, _PRIME),
+                         torch.empty(pw, _PRIME, dtype=torch.int32),
+                         *(w[:pw] for w in entry.ws))
+                if entry.one_worker:
+                    for t in prime:
+                        torch._dynamo.mark_static(t, 0)
+                entry.kernel(*prime)  # compiles and records the native plan
                 entry.call = helion_mlir_backend.prepared_call(
-                    entry.kernel.bind(everything),
-                    everything,
-                    range(3),
-                    lambda *v: _REFUSED,
-                    views=[tuple(logits.shape), tuple(k.shape), tuple(p.shape)],
+                    entry.kernel.bind(prime), prime, range(7), lambda *v: _REFUSED
                 )
-        bad = entry.ws[0]
+                ws = entry.workspace(workers)
+            if entry.call is None or entry.call(*args, bad, *ws) is _REFUSED:
+                entry.kernel(*args, bad, *ws)
         return bad.flatten().nonzero().flatten().tolist() if bad.numpy().any() else []
 
 

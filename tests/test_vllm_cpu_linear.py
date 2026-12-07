@@ -289,6 +289,24 @@ def test_strided_first_bias_keeps_in_place_path_open():
 
 
 @kernel_test
+@pytest.mark.parametrize("bias", [False, True])
+def test_zero_rows(bias):
+    """An empty batch (0 rows) gives an empty [0, N] result, as vLLM's
+    onednn_mm; the handle stays right for later row counts. Regression: a
+    row tile of 0 rows divided by zero (ZeroDivisionError in
+    matmul.prepacked_b_call)."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = torch.randn(64, 32).to(torch.bfloat16)
+    b = torch.randn(64).to(torch.bfloat16) if bias else None
+    handle = PrepackedLinear(weight)
+    out = handle(torch.empty(0, 32, dtype=torch.bfloat16), b)
+    assert out.shape == (0, 64) and out.dtype == torch.bfloat16
+    x = torch.randn(3, 32).to(torch.bfloat16)
+    want = x.float() @ weight.float().T + (b.float() if bias else 0)
+    torch.testing.assert_close(handle(x, b).float(), want, atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize(
     ("n", "k", "second_bias"), [(1023, 491, False), (256, 128, True)]
 )

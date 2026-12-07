@@ -31,6 +31,7 @@ costs one kernel instead of a matmul kernel followed by an elementwise one.
 from __future__ import annotations
 
 from collections import OrderedDict
+import functools
 import os
 import threading
 from typing import TYPE_CHECKING
@@ -795,6 +796,9 @@ def _matmul_prepacked_vnni_call(
             f"VNNI-packed RHS {tuple(b4.shape)} {b4.dtype} is incompatible with "
             f"a.shape={tuple(a.shape)} {a.dtype} and n={n}"
         )
+    if m == 0:
+        # No rows: no tile (a row tile of 0 rows divides by zero below).
+        return torch.empty((0, n), dtype=a.dtype, device=a.device)
     a3 = a.contiguous().view(m, k // 2, 2)
 
     def panels2(vector: Tensor | None) -> Tensor | None:
@@ -1875,6 +1879,8 @@ def prepacked_b_call(
     ):
         return general
     m, k = map(int, a.shape)
+    if m == 0:  # no rows: no tile to prepare; the general path returns [0, n]
+        return general
     shape, dtype = a.shape, a.dtype
     a = a.contiguous()
     stage = None
@@ -2226,3 +2232,92 @@ def bmm(a: Tensor, b: Tensor) -> Tensor:
         if out is not None:
             return out
     return torch.stack([matmul(a[i], b[i]) for i in range(a.shape[0])])
+
+
+def _matmul_prepacked_vnni_bias(
+    a3: Tensor,
+    b4: Tensor,
+    bias2: Tensor,
+    pairs_chunked: hl.constexpr,
+    pairs_even: hl.constexpr,
+) -> Tensor:
+    """:func:`_matmul_prepacked_vnni` with a bias (zeros for none) and the
+    row count a runtime size: every other dim fixed by hl.specialize, with
+    no branch in the host code (which keeps its call native)."""
+    m, pairs, _ = a3.shape
+    panels, _, panel, _ = b4.shape
+    pairs = hl.specialize(pairs)
+    panel = hl.specialize(panel)
+    hl.specialize(b4.size(1))
+    hl.specialize(a3.size(2))
+    hl.specialize(b4.size(3))
+    hl.specialize(bias2.size(0))
+    hl.specialize(bias2.size(1))
+    result = output_pool.empty((m, panels, panel), dtype=a3.dtype, device=a3.device)
+    for tile_m, tile_p in hl.tile([m, panels]):
+        acc = hl.zeros([tile_m, tile_p, panel], dtype=torch.float32)
+        if pairs_chunked > 0:
+            for tile_kp in hl.tile(pairs_chunked):
+                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_kp)
+        if pairs_even > pairs_chunked:
+            for tile_rest in hl.tile(pairs_chunked, pairs_even):
+                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_rest)
+        if pairs > pairs_even:
+            for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
+                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_tail)
+        acc = acc + bias2[tile_p, :]
+        result[tile_m, tile_p, :] = acc.to(a3.dtype)
+    return result
+
+
+# Its kernels per tile config (one compile serves every row count).
+@functools.cache
+def _matmul_prepacked_vnni_rows(tiles: tuple[int, ...]) -> helion.Kernel:
+    return helion.kernel(
+        _matmul_prepacked_vnni_bias,
+        backend="mlir",
+        static_shapes=False,
+        config=helion.Config(block_sizes=list(tiles)),
+        ignore_warnings=_OUT_CHECK_WARNINGS,
+    )
+
+
+def prepacked_rows_call(
+    b4: Tensor, n: int, k: int, bias: Tensor | None, tile_m: int
+) -> Callable[[Tensor], Tensor | None]:
+    """``x @ B + bias`` for bf16 ``x [M, k]`` of any row count M, ``b4`` a
+    RHS packed by :func:`pack_b_vnni_t` (k even), ``bias`` ``[n_pad]`` or
+    None (read in place, a constant of the call): a native prepared call of
+    one :func:`_matmul_prepacked_vnni` compile with M a runtime size, tiles of
+    ``tile_m`` rows (the last one partial: the backend pads AMX rests of
+    rows). Returns ``[M, n_pad]``, or None for an x it doesn't take
+    (another dtype or K, not contiguous, no rows); the caller then takes
+    :func:`matmul_prepacked_b`. Valid while ``OMP_NUM_THREADS`` stays the
+    same."""
+    panels, pairs_b, panel, _ = map(int, b4.shape)
+    n_pad = panels * panel
+    if k % 2 or 2 * pairs_b != _round_up(k, 2 * _PANEL_PAIRS) or _prepared_call is None:
+        raise ValueError(f"no rows call for K={k} and a packed RHS {tuple(b4.shape)}")
+    pairs = k // 2
+    pairs_even = pairs // BLOCK_K * BLOCK_K
+    chunk = _prepacked_k_chunk(pairs_even, panel, tile_m)
+    pairs_chunked = pairs_even // chunk * chunk
+    tiles = (tile_m, 1, chunk, max(pairs_even - pairs_chunked, BLOCK_K))
+    kernel = _matmul_prepacked_vnni_rows(tiles)
+    if bias is None:  # zeros: one kernel body for both, no branch in it
+        with torch.inference_mode(False):
+            bias = torch.zeros(n_pad, dtype=b4.dtype, device=b4.device)
+    bias2 = bias.view(panels, panel)
+    consts = (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even))
+    # Two rows: a first call of one row could fix that size in the compile.
+    with torch.inference_mode(False):
+        prime = torch.zeros(2, k, dtype=b4.dtype, device=b4.device).view(2, pairs, 2)
+    args = (prime, b4, bias2, *consts)
+    kernel(*args)  # compiles and records the native plan
+    call = _prepared_call(
+        kernel.bind(args), args, [0], lambda x: None, views=[(-1, k)],
+        result_shape=(-1, n_pad),
+    )
+    if call is None:
+        raise ValueError("the backend has no native prepared call for runtime rows")
+    return call
