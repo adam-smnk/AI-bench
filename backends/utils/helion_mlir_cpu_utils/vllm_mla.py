@@ -175,6 +175,17 @@ def _decode_starts(n: int) -> tuple[Tensor, Tensor]:
     return _ARANGE[n]
 
 
+def _distinct(*tensors: Tensor) -> list[Tensor]:
+    """The tensors, each a separate object (a view of a repeated one): the native call
+    path refuses one object passed for two arguments (it may share memory)."""
+    seen: set[int] = set()
+    out = []
+    for t in tensors:
+        out.append(t.view(t.shape) if id(t) in seen else t)
+        seen.add(id(t))
+    return out
+
+
 def _columns(k: Tensor, v: Tensor) -> tuple[Tensor, int]:
     """``v`` as a tensor and column offset to read values at: ``k`` itself if ``v``
     is a column window of it (MLA's aliasing), else ``v`` (contiguous)."""
@@ -243,12 +254,10 @@ def mla_decode(
     starts, ones = _decode_starts(n)
     vb, v_col = _columns(k_buffer, v_buffer)
     out = output if output.is_contiguous() else torch.empty_like(output)
+    kb = k_buffer.contiguous()
     _kernel("mla", _mla_attention)(
         query,
-        k_buffer.contiguous(),
-        vb,
-        k_buffer.contiguous(),
-        vb,
+        *_distinct(kb, vb, kb, vb),
         req_to_token,
         req_pool_indices,
         seq_lens,
@@ -308,10 +317,7 @@ def mla_extend(
     out = o_extend if o_extend.is_contiguous() else torch.empty_like(o_extend)
     _kernel("mla", _mla_attention)(
         q_extend,
-        k_buffer.contiguous(),
-        vb,
-        k_extend.contiguous(),
-        ve,
+        *_distinct(k_buffer.contiguous(), vb, k_extend.contiguous(), ve),
         req_to_token,
         req_pool_indices,
         seq_lens,
