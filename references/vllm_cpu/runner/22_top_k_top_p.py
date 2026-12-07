@@ -1,17 +1,18 @@
 """Top-k then top-p masks of the logits, in place.
 
 Per row, top-k keeps the logits at least the k-th largest one (all of a tie at
-it); k at least the vocab size keeps the row. Top-p then keeps, among those,
-every logit whose softmax mass (over the kept logits) strictly above it is less
-than p; p 1 keeps them all, and the largest logit always stays. The others
-become -inf. On a tie, every logit of it stays or goes together.
+it); k at least the vocab size keeps the row. Top-p then drops, among those,
+the logits whose cumulative softmax mass (over the kept logits) in ascending
+order is at most 1 - p, all but the largest; p 1 keeps them all. The others
+become -inf. The order is stable: of a tie at the top-p boundary, the first
+ones by position go.
 
 Adapted from vLLM's sort-based apply_top_k_top_p_pytorch
 (https://github.com/vllm-project/vllm), Apache-2.0, Copyright contributors to
 the vLLM project; see NOTICE and LICENSE-vllm:
   vllm/v1/sample/ops/topk_topp_sampler.py: apply_top_k_top_p_pytorch
-vLLM's keeps part of a tie at the top-p boundary (a cumulative sum in sort
-order); this one decides a tie as a whole, as a threshold does.
+with a stable sort, k at least the vocab size as no top-k, and the sums in
+f64.
 """
 
 import torch
@@ -21,15 +22,14 @@ import torch.nn as nn
 class Model(nn.Module):
     def forward(self, logits, k, p):
         vocab = logits.shape[1]
-        sorted_, _ = logits.double().sort(dim=-1)
-        kth = sorted_.gather(1, (vocab - k.clamp(1, vocab).long())[:, None])
-        keep = logits.double() >= kth
-        # Mass strictly above each logit, among the kept ones.
-        kept = torch.where(keep, logits.double(), float("-inf"))
-        values, order = kept.sort(dim=-1)
-        sorted_probs = kept.softmax(dim=-1).gather(1, order)
-        suffix = sorted_probs.flip(-1).cumsum(-1).flip(-1)
-        suffix = torch.cat([suffix, torch.zeros_like(suffix[:, :1])], dim=-1)
-        above = suffix.gather(1, torch.searchsorted(values, logits.double(), right=True))
-        keep &= above < p.double()[:, None]
+        logits_sort, logits_idx = logits.double().sort(dim=-1, stable=True)
+        kth = logits_sort.gather(1, (vocab - k.clamp(1, vocab).long())[:, None])
+        logits_sort.masked_fill_(logits_sort < kth, float("-inf"))
+        probs_sum = logits_sort.softmax(dim=-1).cumsum(dim=-1)
+        top_p_mask = probs_sum <= 1 - p.double()[:, None]
+        top_p_mask[:, -1] = False
+        logits_sort.masked_fill_(top_p_mask, float("-inf"))
+        keep = torch.empty_like(top_p_mask).scatter_(
+            1, logits_idx, logits_sort != float("-inf")
+        )
         return logits.masked_fill_(~keep, float("-inf"))

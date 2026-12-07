@@ -29,23 +29,18 @@ def _op():
 
 
 def _definition(logits, k, p):
-    """Kept mask: at least the k-th largest, then mass strictly above < p."""
+    """Kept mask: vLLM's sort-based reference in f64 with a stable sort."""
     x = logits.double()
     vocab = x.shape[1]
-    keep = torch.ones_like(x, dtype=torch.bool)
+    srt, idx = x.sort(dim=-1, stable=True)
     if k is not None:
-        kth = x.sort(dim=-1, descending=True).values.gather(
-            1, (k.clamp(1, vocab).long() - 1)[:, None]
-        )
-        keep &= x >= kth
+        kth = srt.gather(1, (vocab - k.clamp(1, vocab).long())[:, None])
+        srt = srt.masked_fill(srt < kth, -INF)
     if p is not None:
-        kept = torch.where(keep, x, -INF)
-        values, order = kept.sort(dim=-1)
-        suffix = kept.softmax(-1).gather(1, order).flip(-1).cumsum(-1).flip(-1)
-        suffix = torch.cat([suffix, torch.zeros_like(suffix[:, :1])], dim=-1)
-        above = suffix.gather(1, torch.searchsorted(values, x, right=True))
-        keep &= above < p.double()[:, None]
-    return keep
+        drop = srt.softmax(-1).cumsum(-1) <= 1 - p.double()[:, None]
+        drop[:, -1] = False
+        srt = srt.masked_fill(drop, -INF)
+    return torch.empty_like(x, dtype=torch.bool).scatter_(1, idx, srt != -INF)
 
 
 def _check(mask, ref, with_p):
@@ -104,6 +99,26 @@ def test_ties_at_kth_value_stay():
     k = torch.tensor([3, 10, 100, 1])
     out = op(x.clone(), k, None)
     assert torch.equal(out != -INF, _definition(x, k, None))
+
+
+@pytest.mark.parametrize("which", ["p", "kp"])
+def test_ties_at_the_top_p_boundary(which):
+    """A tie at the top-p boundary loses the logits a stable ascending
+    cumulative sum drops: integer logits, and logits rounded to bf16."""
+    op = _op()
+    g = torch.Generator().manual_seed(2)
+    for x in (
+        torch.randint(0, 5, (6, 512), generator=g).float(),
+        torch.randn(8, 32000, generator=g).bfloat16().float(),
+    ):
+        rows = x.shape[0]
+        p = torch.rand(rows, generator=g) * 0.8 + 0.1
+        k = torch.randint(1, 200, (rows,), generator=g) if which == "kp" else None
+        mask = op(x.clone(), k, p) != -INF
+        ref = _definition(x, k, p)
+        # Same counts per row; positions too, unless an f32 sum lands on
+        # the other side of a boundary.
+        assert (mask.sum(-1) - ref.sum(-1)).abs().max() <= 1
 
 
 def test_k_and_p_disabled():

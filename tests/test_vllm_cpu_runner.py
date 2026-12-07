@@ -285,19 +285,18 @@ def _write_rows(output, indices, starts, contents, offsets):
 def _top_k_top_p(logits, k, p):
     out = logits.clone()
     for i, row in enumerate(logits.double().tolist()):
-        desc = sorted(row, reverse=True)
-        kth = desc[min(max(k[i].item(), 1), len(row)) - 1]
-        kept = [x for x in desc if x >= kth]
-        mass = [math.exp(x - kept[0]) for x in kept]
-        total = sum(mass)
-        above, acc, cut = {}, 0.0, p[i].item()
-        for j, x in enumerate(kept):  # mass strictly above x: before its tie
-            if x not in above:
-                above[x] = acc / total
-            acc += mass[j]
-        for j, x in enumerate(row):
-            if x < kth or not above[x] < cut:
-                out[i, j] = -INF
+        order = sorted(range(len(row)), key=lambda j: (row[j], j))
+        kth = row[order[len(row) - min(max(k[i].item(), 1), len(row))]]
+        kept = [j for j in order if row[j] >= kth]
+        mass = [math.exp(row[j] - row[kept[-1]]) for j in kept]
+        total, acc, cut = sum(mass), 0.0, 1 - p[i].item()
+        dropped = {j for j in range(len(row)) if row[j] < kth}
+        for n, j in enumerate(kept[:-1]):  # ascending; the largest stays
+            acc += mass[n]
+            if acc / total <= cut:
+                dropped.add(j)
+        for j in dropped:
+            out[i, j] = -INF
     return (out,)
 
 

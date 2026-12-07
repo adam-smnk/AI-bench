@@ -3,9 +3,12 @@
 as a Helion MLIR CPU kernel.
 
 Per row, top-k keeps the logits at least the k-th largest one (ties at it
-included, as vLLM's sort-based reference does); then top-p keeps, among
-those, every logit whose softmax mass strictly above it is below p. The rest
-become -inf. k >= vocab disables top-k for a row, p >= 1 top-p.
+included, as vLLM's sort-based reference does); then top-p drops, among
+those, the logits whose cumulative softmax mass in ascending order (stable:
+ties by position) is at most 1 - p, all but the largest. That keeps every
+logit whose mass strictly above it is below p, and of a tie at the
+boundary, its last ones. The rest become -inf. k >= vocab disables top-k
+for a row, p >= 1 top-p.
 
 Both thresholds come from a bisection per row over passes of the row (it
 stays in L2 between passes), not from a sort. The first pass also keeps the
@@ -17,9 +20,12 @@ that can't hold a logit above the midpoint:
 - top-p on exp(x - max), written once per row to a workspace (0 for logits
   top-k dropped), on which a logit is above another if its exp is: the mass
   and the count above the midpoint, until one value is left between the
-  bracket's ends. Sums are f32 over 256 lanes, so rows whose masses
-  differ in the last bits from a sorted cumulative sum may keep a different
-  logit at the boundary; vLLM's test allows 3 per row.
+  bracket's ends. If that value is a tie, the logits of it that a
+  cumulative sum in ascending (stable) order drops go, the first ones by
+  position, as with vLLM's sort-based reference (logits from bf16 have
+  many ties). Sums are f32 over 256 lanes, so a row whose masses differ in
+  the last bits from a sorted cumulative sum may keep a different logit at
+  the boundary; vLLM's test allows 3 per row.
 Logits must be finite or -inf; rows of only -inf stay as they are. A vocab
 that isn't a multiple of 16 is masked in a copy padded with -inf.
 """
@@ -98,7 +104,8 @@ def topk_topp_body(
                     ws[w, v] = e
                     emx[w, v.id] = e.amax()
                     zs = zs + e
-                target = pr * zs.sum()
+                g_lo = zs.sum()
+                target = pr * g_lo
                 elo = hl.zeros([], dtype=torch.float32)
                 ehi = hl.zeros([], dtype=torch.float32) + 1.0
                 n_hi = hl.zeros([], dtype=torch.int64)
@@ -123,6 +130,7 @@ def topk_topp_body(
                                 g = g + torch.where(hit, e, 0.0).sum()
                                 n = n + hit.to(torch.int64).sum()
                         up = g >= target
+                        g_lo = torch.where(up, g, g_lo)
                         elo = torch.where(up, mid, elo)
                         n_lo = torch.where(up, n, n_lo)
                         ehi = torch.where(up, ehi, mid)
@@ -139,17 +147,39 @@ def topk_topp_body(
                             hit = e > mid
                             gm = gm + torch.where(hit, e, 0.0)
                             nm = nm + hit.to(torch.int32)
-                        up = gm.sum() >= target
+                        g = gm.sum()
+                        up = g >= target
                         n = nm.sum()
+                        g_lo = torch.where(up, g, g_lo)
                         elo = torch.where(up, mid, elo)
                         n_lo = torch.where(up, n, n_lo)
                         ehi = torch.where(up, ehi, mid)
                         n_hi = torch.where(up, n_hi, n)
                         nxt = elo + (ehi - elo) * 0.5
                         pgo = (n_lo - n_hi > 1) & (nxt > elo) & (nxt < ehi)
-                for v in hl.tile(vocab, block_size=blk):
-                    x = logits[w, r, v]
-                    logits[w, r, v] = torch.where(ws[w, v] > elo, x, float("-inf"))
+                # (elo, ehi] holds one value; if a tie, all of it equals ehi.
+                # A cumulative sum in ascending order drops the tie's first
+                # n_drop logits: drop the first n_drop by position, as a
+                # stable sort orders them (vLLM's kernel keeps as many).
+                m = n_lo - n_hi
+                n_drop = torch.floor((g_lo - target) / ehi)
+                if (m > 1) & (n_drop >= 1.0):
+                    n_first = n_drop.to(torch.int64)
+                    seen = hl.zeros([], dtype=torch.int64)
+                    for u in hl.tile(vocab, block_size=pair):
+                        et = ws[w, u]
+                        xt = logits[w, r, u]
+                        tie = (et > elo) & (et <= ehi)
+                        cnt = tie.to(torch.int64).sum()
+                        before = (u.index[None, :] < u.index[:, None]) & tie[None, :]
+                        pos = before.to(torch.int64).sum(dim=1)
+                        keep = (et > ehi) | (tie & (pos + seen >= n_first))
+                        logits[w, r, u] = torch.where(keep, xt, float("-inf"))
+                        seen = seen + cnt
+                else:
+                    for v in hl.tile(vocab, block_size=blk):
+                        x = logits[w, r, v]
+                        logits[w, r, v] = torch.where(ws[w, v] > elo, x, float("-inf"))
             else:
                 for v in hl.tile(vocab, block_size=blk):
                     x = logits[w, r, v]
