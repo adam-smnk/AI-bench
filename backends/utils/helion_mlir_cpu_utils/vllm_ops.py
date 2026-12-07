@@ -14,6 +14,8 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
+from .kernels import per_config
+
 _GELU_TANH_SCALE = math.sqrt(2.0 / math.pi)
 
 
@@ -45,9 +47,7 @@ ACTIVATIONS: dict[str, Callable[[Tensor], Tensor]] = {
 }
 
 
-# Tiles of one row and 512 columns: rows are few (decode steps), so columns
-# give the threads work; 512 f32 columns of gate and up stay in L1.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 512]))
+@per_config(backend="mlir")
 def _act_and_mul_kernel(
     halves: Tensor, out: Tensor, activation: Callable[[Tensor], Tensor]
 ) -> None:
@@ -58,14 +58,33 @@ def _act_and_mul_kernel(
         out[r, c] = (activation(gate) * up).to(out.dtype)
 
 
-# As above: one row, 512 columns per tile.
-@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 512]))
+@per_config(backend="mlir")
 def _act_kernel(
     x: Tensor, out: Tensor, activation: Callable[[Tensor], Tensor]
 ) -> None:
     rows, cols = x.shape
     for r, c in hl.tile([rows, cols]):
         out[r, c] = activation(x[r, c].to(torch.float32)).to(out.dtype)
+
+
+# Up to this many outputs, one tile on one thread: a grid of one tile runs
+# without a parallel region, whose start and join on 64 threads cost more than
+# the work (7 x 512 SiLU: 2.6 us as one tile, 7.1 us as 7 tiles).
+_ONE_TILE_ELEMENTS = 4096
+
+
+def _act_tiles(rows: int, cols: int) -> tuple[int, int]:
+    """One row and 512 columns per tile: rows are few (decode steps), so
+    columns give the threads work, and 512 f32 columns of gate and up stay in
+    L1. Small outputs: the whole of it as one tile."""
+    if rows * cols <= _ONE_TILE_ELEMENTS:
+        return (_next_power_of_2(rows), _next_power_of_2(cols))
+    return (1, 512)
+
+
+def _next_power_of_2(n: int) -> int:
+    """The smallest power of 2 at least ``n``."""
+    return 1 << max(0, n - 1).bit_length()
 
 
 _PREPARED: dict[tuple, Callable[..., object]] = {}
@@ -95,13 +114,16 @@ def _call(kernel: helion.Kernel, key: tuple, args: tuple, bound: tuple) -> None:
 def activation(op: str, out: Tensor, x: Tensor) -> Tensor:
     """vLLM's ``torch.ops._C.<op>(out, x)``: for ``*_and_mul``,
     ``act(x[:, :d]) * x[:, d:]`` into ``out [rows, d]``; else ``act(x)``."""
-    fn = ACTIVATIONS[op]
+    key = (op, x.dtype, x.shape)
+    call = _PREPARED.get(key)
     if op.endswith("_and_mul"):
         x = x.unflatten(-1, (2, -1))
-        kernel = _act_and_mul_kernel
-    else:
-        kernel = _act_kernel
-    _call(kernel, (op, x.dtype, x.shape), (x, out), (fn,))
+    if call is not None:
+        call(x, out)
+        return out
+    kernel = _act_and_mul_kernel if x.dim() == 3 else _act_kernel
+    tiles = _act_tiles(int(out.shape[0]), int(out.shape[1]))
+    _call(kernel(tiles), key, (x, out), (ACTIVATIONS[op],))
     return out
 
 
