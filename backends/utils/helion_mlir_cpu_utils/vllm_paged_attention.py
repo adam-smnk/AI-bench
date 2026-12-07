@@ -1,0 +1,547 @@
+"""Paged attention over a block-table KV cache, with the interface of vLLM's CPU
+attention ops (``vllm._cpu_ops``): ``cpu_attn_reshape_and_cache``,
+``cpu_attn_get_scheduler_metadata`` and ``cpu_attention_with_kv_cache``.
+
+The cache layout is this module's own, as vLLM's is its ISA's: each block of
+each KV head holds its ``block_size`` rows of ``head_dim`` values in token
+order, ``[num_blocks, num_kv_heads, block_size, head_dim]``, written by
+:func:`reshape_and_cache` and read by :func:`attention_with_kv_cache`. Like
+vLLM's, K and V may be two views of one tensor (``[..., 2 * block_size, D]``
+split in two): the kernels then read the one tensor at row offsets, so no
+strided view is copied.
+
+The scheduler metadata (:class:`AttentionPlan`) is built once per step from the
+sequence lengths, as vLLM's is: work items of up to ``q_tile`` query tokens of one
+request, all query heads of one KV head, and a range of KV blocks (a KV split,
+if allowed). Attention runs in two phases of one kernel: (1) per work item, an
+online softmax over its blocks into item-owned partial results; (2) per token
+and head, the combination of its items (and the attention sink) into the
+output.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from dataclasses import field
+import math
+import threading
+
+import helion
+import helion.language as hl
+import helion_mlir_backend  # noqa: F401
+import torch
+from torch import Tensor
+
+# Growth of a row maximum (in scaled logits) below which the stale maximum is
+# kept: exponentials stay below e^8, well within f32 and bf16 range.
+_RESCALE_THRESHOLD = 8.0
+# Bounds of a row's KV window relative to its position: "unbounded".
+_FAR = 1 << 30
+# Work item fields (int32): request, query tokens [begin, end), KV length, KV
+# position of the first query token, KV blocks [begin, end), window offsets.
+_REQ, _QB, _QE, _KVL, _P0, _KB0, _KB1, _LO, _HI = range(9)
+_FIELDS = 9
+
+
+def _dot_nt(a: Tensor, b: Tensor, vnni: bool) -> Tensor:
+    """``a @ b.T`` of ``[M, K]`` and ``[N, K]``; bf16 operands in AMX's VNNI
+    layouts, ``[M, K/2, 2]`` and ``[K/2, N, 2]``."""
+    if not vnni:
+        return torch.einsum("mk,nk->mn", a, b)
+    a3 = a.reshape(a.size(0), a.size(1) // 2, 2)
+    b3 = b.reshape(b.size(0), b.size(1) // 2, 2).permute(1, 0, 2)
+    return torch.einsum("mcv,cnv->mn", a3, b3)
+
+
+def _dot_nn(a: Tensor, b: Tensor, vnni: bool) -> Tensor:
+    """``a @ b`` of ``[M, K]`` and ``[K, N]``, VNNI layouts as in ``_dot_nt``."""
+    if not vnni:
+        return torch.einsum("mk,kn->mn", a, b)
+    a3 = a.reshape(a.size(0), a.size(1) // 2, 2)
+    b3 = b.reshape(b.size(0) // 2, 2, b.size(1)).permute(0, 2, 1)
+    return torch.einsum("mcv,cnv->mn", a3, b3)
+
+
+def _exp_bf16(x: Tensor) -> Tensor:
+    """``exp(x)`` of f32 ``x <= _RESCALE_THRESHOLD`` at bf16's accuracy (the
+    weights are rounded to bf16 for the AMX dot anyway): a cubic in ``x / 64``,
+    squared six times; relative error below 8e-4 for ``|x| <= 8``. The clamp is
+    past where the 64th power underflows, so masked scores weigh nothing."""
+    y = torch.clamp(x, min=-96.0) * 0.015625
+    p = 1.0 + y * (1.0 + y * (0.5 + y * (1.0 / 6.0)))
+    p = p * p
+    p = p * p
+    p = p * p
+    p = p * p
+    p = p * p
+    return p * p
+
+
+def _paged_attention(
+    q: Tensor,
+    kc: Tensor,
+    vc: Tensor,
+    bt: Tensor,
+    work: Tensor,
+    tok: Tensor,
+    slopes: Tensor,
+    sinks: Tensor,
+    out: Tensor,
+    obuf: Tensor,
+    mbuf: Tensor,
+    lbuf: Tensor,
+    scale: hl.constexpr,
+    softcap: hl.constexpr,
+    group: hl.constexpr,
+    q_tile: hl.constexpr,
+    nsplit: hl.constexpr,
+    block: hl.constexpr,
+    k_row0: hl.constexpr,
+    v_row0: hl.constexpr,
+    vnni: hl.constexpr,
+    use_alibi: hl.constexpr,
+    use_sink: hl.constexpr,
+) -> Tensor:
+    """``q`` is the query viewed ``[T * H, D]``; ``kc``/``vc`` ``[NB, HK, R, D]``
+    hold a block's K rows from ``k_row0`` and V rows from ``v_row0``. Rows of a
+    work item: token ``i``, head ``g`` of the item's KV head at ``i * group + g``;
+    its partial result goes to ``obuf[w, hk]`` (normalized), ``mbuf``/``lbuf``
+    (the softmax's maximum and sum). ``tok[t]`` = (first item, row) of token t."""
+    _, D = q.shape
+    T, H, _ = out.shape
+    _, HK, _, _ = kc.shape
+    W = work.size(0)
+    hl.specialize(D)
+    hl.specialize(H)
+    BS = block
+    rows = q_tile * group
+    for w, hk in hl.grid([W, HK]):
+        req = work[w, 0]
+        qb = work[w, 1]
+        qe = work[w, 2]
+        kvl = work[w, 3]
+        p0 = work[w, 4]
+        kb0 = work[w, 5]
+        kb1 = work[w, 6]
+        lo = work[w, 7]
+        hi = work[w, 8]
+        ti = hl.arange(q_tile)
+        gi = hl.arange(group)
+        # Rows past the item's tokens read its last token: finite, never stored.
+        tokens = torch.minimum(qb + ti, qe - 1)
+        idx = (tokens[:, None] * H + (hk * group + gi)[None, :]).reshape(rows)
+        if vnni:
+            qt = q[idx, :]
+        else:
+            qt = q[idx, :].to(torch.float32)
+        qpos = (p0 + ti)[:, None].expand(q_tile, group).reshape(rows)
+        if use_alibi:
+            slope = slopes[(hk * group + gi)[None, :].expand(q_tile, group).reshape(rows)]
+        top = hl.full([rows], -3.4028234663852886e38, dtype=torch.float32)
+        total = hl.zeros([rows], dtype=torch.float32)
+        acc = hl.zeros([rows, D], dtype=torch.float32)
+        for j in hl.grid(kb0, kb1):
+            blk = bt[req, j]
+            if vnni:
+                k = kc[blk, hk, k_row0 : k_row0 + BS, :]
+                v = vc[blk, hk, v_row0 : v_row0 + BS, :]
+            else:
+                k = kc[blk, hk, k_row0 : k_row0 + BS, :].to(torch.float32)
+                v = vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.float32)
+            s = hl.zeros([rows, BS], dtype=torch.float32)
+            s = s + _dot_nt(qt, k, vnni)
+            s = s * scale
+            if softcap > 0.0:
+                s = softcap * torch.tanh(s * (1.0 / softcap))
+            kpos = j * BS + hl.arange(BS)
+            if use_alibi:
+                s = s + slope[:, None] * (kpos[None, :] - qpos[:, None]).to(torch.float32)
+            ok = (
+                (kpos[None, :] >= (qpos + lo)[:, None])
+                & (kpos[None, :] <= (qpos + hi)[:, None])
+                & (kpos[None, :] < kvl)
+            )
+            s = torch.where(ok, s, -3.4028234663852886e38)
+            maxima = torch.amax(s, dim=-1)
+            # Not "> threshold": a NaN row must open this too.
+            if torch.logical_not(torch.amax(maxima - top) <= _RESCALE_THRESHOLD):
+                new_top = torch.maximum(top, maxima)
+                alpha = torch.exp(top - new_top)
+                total = total * alpha
+                acc = acc * alpha[:, None]
+                top = new_top
+            x = s - top[:, None]
+            if vnni:
+                p = _exp_bf16(x)
+                acc = acc + _dot_nn(p.to(q.dtype), v, vnni)
+            else:
+                p = torch.exp(x)
+                acc = acc + _dot_nn(p, v, vnni)
+            total = total + p.sum(-1)
+        obuf[w, hk, :, :] = acc / (total[:, None] + 1.0e-37)
+        mbuf[w, hk, :] = top
+        lbuf[w, hk, :] = total
+    hl.barrier()
+    for t, h in hl.grid([T, H]):
+        w0 = tok[t, 0]
+        r = tok[t, 1] * group + h % group
+        kh = h // group
+        if nsplit == 1 and not use_sink:
+            out[t, h, :] = obuf[w0, kh, r, :].to(out.dtype)
+        else:
+            mx = mbuf[w0, kh, r]
+            if nsplit > 1:  # (an empty static_range fails in Helion's type propagation)
+                for s in hl.static_range(1, nsplit):
+                    mx = torch.maximum(mx, mbuf[w0 + s, kh, r])
+            if use_sink:
+                sink = sinks[h]
+                mx = torch.maximum(mx, sink)
+            num = hl.zeros([D], dtype=torch.float32)
+            den = hl.zeros([], dtype=torch.float32)
+            for s in hl.static_range(nsplit):
+                wgt = lbuf[w0 + s, kh, r] * torch.exp(mbuf[w0 + s, kh, r] - mx)
+                num = num + obuf[w0 + s, kh, r, :] * wgt
+                den = den + wgt
+            if use_sink:
+                den = den + torch.exp(sink - mx)
+            out[t, h, :] = (num / (den + 1.0e-37)).to(out.dtype)
+    return out
+
+
+def _write_rows(
+    x: Tensor, cache: Tensor, slots: Tensor, block: hl.constexpr, row0: hl.constexpr
+) -> Tensor:
+    """``cache[s // block, h, row0 + s % block, :] = x[t, h, :]`` for each token
+    ``t`` with slot ``s = slots[t] >= 0``; tokens with a negative slot are
+    skipped, as in vLLM."""
+    T, HK, D = x.shape
+    hl.specialize(D)
+    for h, t in hl.grid([HK, T]):
+        s = slots[t]
+        if s >= 0:
+            cache[s // block, h, row0 + s % block, :] = x[t, h, :].to(cache.dtype)
+    return cache
+
+
+_ATTN_KERNELS: dict[tuple, helion.Kernel] = {}
+_WRITE_KERNEL: list[helion.Kernel] = []
+
+
+def _attention_kernel() -> helion.Kernel:
+    key = ()
+    if key not in _ATTN_KERNELS:
+        _ATTN_KERNELS[key] = helion.kernel(
+            _paged_attention, backend="mlir", config=helion.Config(block_sizes=[])
+        )
+    return _ATTN_KERNELS[key]
+
+
+def _write_kernel() -> helion.Kernel:
+    if not _WRITE_KERNEL:
+        _WRITE_KERNEL.append(
+            helion.kernel(_write_rows, backend="mlir", config=helion.Config(block_sizes=[]))
+        )
+    return _WRITE_KERNEL[0]
+
+
+def _cache_base(key_cache: Tensor, value_cache: Tensor) -> tuple[Tensor, Tensor, int, int]:
+    """Contiguous tensors to read K and V from, and the row offsets of K and V in
+    them: one tensor if both caches are row windows of one ``[NB, HK, R, D]``
+    tensor (vLLM's chunked layout), else each cache (made contiguous)."""
+    nb, hk, bs, d = key_cache.shape
+    if (
+        key_cache.shape == value_cache.shape
+        and key_cache.stride() == value_cache.stride()
+        and key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()
+        and key_cache.stride(3) == 1
+        and key_cache.stride(2) == d
+        and key_cache.stride(1) % d == 0
+        and key_cache.stride(0) == hk * key_cache.stride(1)
+    ):
+        rows = key_cache.stride(1) // d
+        first = min(key_cache.storage_offset(), value_cache.storage_offset())
+        k_row0 = (key_cache.storage_offset() - first) // d
+        v_row0 = (value_cache.storage_offset() - first) // d
+        if (
+            (key_cache.storage_offset() - first) % d == 0
+            and (value_cache.storage_offset() - first) % d == 0
+            and max(k_row0, v_row0) + bs <= rows
+            and (k_row0 + bs <= v_row0 or v_row0 + bs <= k_row0)
+        ):
+            base = key_cache.as_strided((nb, hk, rows, d), (hk * rows * d, rows * d, d, 1), first)
+            return base, base, k_row0, v_row0
+    return key_cache.contiguous(), value_cache.contiguous(), 0, 0
+
+
+def reshape_and_cache(
+    key: Tensor,
+    value: Tensor,
+    key_cache: Tensor,
+    value_cache: Tensor,
+    slot_mapping: Tensor,
+    isa: str = "",
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    kv_cache_dtype: str = "auto",
+) -> None:
+    """Writes ``key``/``value`` ``[T, HK, D]`` into the caches ``[NB, HK, BS, D]``
+    at ``slot_mapping`` (vLLM's ``cpu_attn_reshape_and_cache``; ``isa`` doesn't
+    change this module's layout)."""
+    if kv_cache_dtype != "auto":
+        raise NotImplementedError(f"kv_cache_dtype={kv_cache_dtype!r}")
+    if key.dim() != 3 or value.dim() != 3 or key_cache.dim() != 4 or value_cache.dim() != 4:
+        raise ValueError("key/value must be [T, HK, D], caches [NB, HK, BS, D]")
+    if key_cache.dtype != key.dtype or value_cache.dtype != value.dtype:
+        raise ValueError("cache dtype must equal the key/value dtype for kv_cache_dtype='auto'")
+    nb, hk, bs, d = key_cache.shape
+    if key.shape[1:] != (hk, d) or value.shape != key.shape or value_cache.shape != key_cache.shape:
+        raise ValueError("shapes of key, value and the caches don't match")
+    slots = slot_mapping.to(torch.int64).contiguous()
+    kernel = _write_kernel()
+    for x, cache in ((key, key_cache), (value, value_cache)):
+        if cache.is_contiguous():
+            kernel(x, cache, slots, hl.constexpr(bs), hl.constexpr(0))
+            continue
+        # A row window of a contiguous [NB, HK, R, D] tensor: write the tensor at
+        # the window's row offset, so no strided copy is made.
+        if cache.stride(3) == 1 and cache.stride(2) == d and cache.stride(1) % d == 0 \
+                and cache.stride(0) == hk * cache.stride(1):
+            rows = cache.stride(1) // d
+            row0 = (cache.storage_offset() % cache.stride(1)) // d
+            first = cache.storage_offset() - row0 * d
+            base = cache.as_strided((nb, hk, rows, d), (hk * rows * d, rows * d, d, 1), first)
+            kernel(x, base, slots, hl.constexpr(bs), hl.constexpr(row0))
+        else:
+            kernel(x, cache, slots, hl.constexpr(bs), hl.constexpr(0))
+
+
+@dataclass
+class AttentionPlan:
+    """The scheduler metadata of one step (vLLM's ``get_scheduler_metadata``):
+    the work items and each token's items; built once, used by every layer."""
+
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    num_tokens: int
+    causal: bool
+    window: int
+    q_tile: int
+    nsplit: int
+    work: Tensor
+    tok: Tensor
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    buffers: dict = field(default_factory=dict, repr=False)
+
+
+_THREADS = None
+
+
+def _threads() -> int:
+    return torch.get_num_threads()
+
+
+def _q_tile(max_q: int, group: int) -> int:
+    """Query tokens per work item: one for decode; else enough for 32 rows
+    (tokens x heads of a group), a power of two."""
+    if max_q <= 1:
+        return 1
+    tile = max(1, 32 // group)
+    tile = 1 << (tile - 1).bit_length() if tile & (tile - 1) else tile
+    return min(tile, 1 << (max_q - 1).bit_length())
+
+
+def get_scheduler_metadata(
+    num_reqs: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    seq_lens: Tensor,
+    dtype: torch.dtype,
+    query_start_loc: Tensor,
+    causal: bool,
+    sliding_window_size: int,
+    isa: str = "",
+    enable_kv_split: bool = True,
+    dynamic_causal: Tensor | None = None,
+    kv_cache_dtype: str = "auto",
+    block_size: int | None = None,
+) -> AttentionPlan:
+    """Work items for :func:`attention_with_kv_cache`. ``block_size`` is the
+    cache's (vLLM's metadata doesn't know it; without it the plan is made at the
+    first call, once)."""
+    if num_heads % num_kv_heads:
+        raise ValueError("num_heads must be a multiple of num_kv_heads")
+    qsl = [int(x) for x in query_start_loc[: num_reqs + 1].tolist()]
+    kvl = [int(x) for x in seq_lens[:num_reqs].tolist()]
+    flags = (
+        [bool(x) for x in dynamic_causal[:num_reqs].tolist()]
+        if dynamic_causal is not None
+        else [causal] * num_reqs
+    )
+    plan = AttentionPlan(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        num_tokens=qsl[-1] if qsl else 0,
+        causal=causal,
+        window=sliding_window_size,
+        q_tile=1,
+        nsplit=1,
+        work=torch.empty(0, _FIELDS, dtype=torch.int32),
+        tok=torch.empty(0, 2, dtype=torch.int32),
+    )
+    plan.buffers["spec"] = (qsl, kvl, flags, enable_kv_split)
+    if block_size is not None:
+        _plan_items(plan, block_size)
+    return plan
+
+
+def _plan_items(plan: AttentionPlan, block_size: int) -> None:
+    qsl, kvl, flags, split = plan.buffers["spec"]
+    group = plan.num_heads // plan.num_kv_heads
+    qlens = [b - a for a, b in zip(qsl, qsl[1:])]
+    q_tile = _q_tile(max(qlens, default=0), group)
+    window = plan.window
+    tiles = []
+    for r, (ql, kl, causal) in enumerate(zip(qlens, kvl, flags)):
+        lo_off = -(window - 1) if window > 0 else -_FAR
+        hi_off = 0 if causal else (window - 1 if window > 0 else _FAR)
+        for b in range(0, ql, q_tile):
+            qe = min(ql, b + q_tile)
+            p_first, p_last = kl - ql + b, kl - ql + qe - 1
+            lo = max(0, p_first + lo_off)
+            hi = min(kl, p_last + hi_off + 1)
+            kb0, kb1 = (lo // block_size, -(-hi // block_size)) if hi > lo else (0, 0)
+            tiles.append((r, qsl[r] + b, qsl[r] + qe, kl, p_first, kb0, kb1, lo_off, hi_off))
+    nsplit = 1
+    if split and tiles:
+        items = len(tiles) * plan.num_kv_heads
+        longest = max(t[_KB1] - t[_KB0] for t in tiles)
+        # Enough items for two per thread, chunks of at least 4 blocks.
+        want = -(-2 * _threads() // items)
+        nsplit = max(1, min(want, longest // 4, 16))
+    work, tok = [], []
+    for t in tiles:
+        first = len(work)
+        nblk = t[_KB1] - t[_KB0]
+        per = -(-nblk // nsplit) if nblk else 0
+        for s in range(nsplit):
+            b0 = min(t[_KB1], t[_KB0] + s * per)
+            b1 = min(t[_KB1], t[_KB0] + (s + 1) * per)
+            work.append((*t[:_KB0], b0, b1, *t[_KB1 + 1 :]))
+        for i in range(t[_QE] - t[_QB]):
+            tok.append((first, i))
+    plan.q_tile = q_tile
+    plan.nsplit = nsplit
+    plan.work = torch.tensor(work, dtype=torch.int32).reshape(-1, _FIELDS)
+    plan.tok = torch.tensor(tok, dtype=torch.int32).reshape(-1, 2)
+    plan.buffers["block_size"] = block_size
+
+
+def _scratch(plan: AttentionPlan, dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor]:
+    rows = plan.q_tile * (plan.num_heads // plan.num_kv_heads)
+    w, hk, d = plan.work.shape[0], plan.num_kv_heads, plan.head_dim
+    key = ("scratch",)
+    if key not in plan.buffers:
+        with torch.inference_mode(False):
+            plan.buffers[key] = (
+                torch.empty(w, hk, rows, d, dtype=torch.float32),
+                torch.empty(w, hk, rows, dtype=torch.float32),
+                torch.empty(w, hk, rows, dtype=torch.float32),
+            )
+    return plan.buffers[key]
+
+
+_DUMMY: dict[torch.dtype, Tensor] = {}
+
+
+def _dummy(dtype: torch.dtype) -> Tensor:
+    if dtype not in _DUMMY:
+        with torch.inference_mode(False):
+            _DUMMY[dtype] = torch.zeros(1, dtype=dtype)
+    return _DUMMY[dtype]
+
+
+def attention_with_kv_cache(
+    query: Tensor,
+    key_cache: Tensor,
+    value_cache: Tensor,
+    output: Tensor,
+    query_start_loc: Tensor,
+    seq_lens: Tensor,
+    scale: float,
+    causal: bool,
+    alibi_slopes: Tensor | None,
+    sliding_window: int,
+    block_table: Tensor,
+    softcap: float,
+    scheduler_metadata: AttentionPlan,
+    s_aux: Tensor | None,
+    dynamic_causal: Tensor | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    kv_cache_dtype: str = "auto",
+) -> None:
+    """vLLM's ``cpu_attention_with_kv_cache``: writes ``output`` ``[T, H, D]``.
+    ``query_start_loc``, ``seq_lens``, ``causal``, ``sliding_window`` and
+    ``dynamic_causal`` must be those the plan was made from (they are its)."""
+    plan = scheduler_metadata
+    if not isinstance(plan, AttentionPlan):
+        raise TypeError("scheduler_metadata must come from get_scheduler_metadata")
+    if kv_cache_dtype != "auto":
+        raise NotImplementedError(f"kv_cache_dtype={kv_cache_dtype!r}")
+    t, h, d = query.shape
+    nb, hk, bs, d2 = key_cache.shape
+    if (h, hk, d, t) != (plan.num_heads, plan.num_kv_heads, plan.head_dim, plan.num_tokens):
+        raise ValueError("query/cache shapes don't match the scheduler metadata")
+    if d2 != d or value_cache.shape != key_cache.shape or output.shape != query.shape:
+        raise ValueError("cache/output shapes don't match the query")
+    if query.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise TypeError(f"unsupported query dtype {query.dtype}")
+    if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype or output.dtype != query.dtype:
+        raise TypeError("cache and output dtypes must equal the query's")
+    if query.stride(2) != 1:
+        raise ValueError("query's last dim must be contiguous")
+    if t == 0:
+        return
+    with plan.lock:
+        if plan.buffers.get("block_size") != bs:
+            _plan_items(plan, bs)
+        obuf, mbuf, lbuf = _scratch(plan, query.dtype)
+        kc, vc, k_row0, v_row0 = _cache_base(key_cache, value_cache)
+        q2 = query.reshape(t * h, d)
+        vnni = query.dtype == torch.bfloat16 and d % 2 == 0 and bs % 2 == 0
+        use_alibi = alibi_slopes is not None
+        use_sink = s_aux is not None
+        slopes = alibi_slopes.to(torch.float32).contiguous() if use_alibi else _dummy(torch.float32)
+        # f32 sinks: [H], converted per call (a 0-dim cast in the kernel fails).
+        sinks = s_aux.to(torch.float32).contiguous() if use_sink else _dummy(torch.float32)
+        out = output if output.is_contiguous() else torch.empty_like(output)
+        _attention_kernel()(
+            q2,
+            kc,
+            vc,
+            block_table.to(torch.int32),
+            plan.work,
+            plan.tok,
+            slopes,
+            sinks,
+            out,
+            obuf,
+            mbuf,
+            lbuf,
+            hl.constexpr(float(scale)),
+            hl.constexpr(float(softcap) if softcap else 0.0),
+            hl.constexpr(h // hk),
+            hl.constexpr(plan.q_tile),
+            hl.constexpr(plan.nsplit),
+            hl.constexpr(bs),
+            hl.constexpr(k_row0),
+            hl.constexpr(v_row0),
+            hl.constexpr(vnni),
+            hl.constexpr(use_alibi),
+            hl.constexpr(use_sink),
+        )
+        if out is not output:
+            output.copy_(out)
