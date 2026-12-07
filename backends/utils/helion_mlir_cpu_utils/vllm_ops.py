@@ -460,7 +460,11 @@ def _gumbel_argmax_kernel(
 # best is more than _GUMBEL_MARGIN (1e-4 > 2 D) below the best, the exact
 # winner is one of the two. Otherwise the chunk's token is -1, the row's
 # ``unsure`` entry negative, and the wrapper takes the exact kernel for the
-# call. +inf scores (a +inf logit or noise) are exact in both scores.
+# call. A +inf logit is exact in both scores. +inf noise (bits 2**53 - 1,
+# where vLLM's u rounds to 1) is not a plain +inf in vLLM: its loop's skip
+# tests use 1 - u = 2**-54 and let the token through, to win with +inf,
+# only if it would beat the running best with noise -log(2**-54) = 37.4;
+# such rows (marker -2) go to a transcription of vLLM's loop.
 _GUMBEL_MARGIN = 1e-4
 
 
@@ -515,7 +519,13 @@ def _gumbel_argmax_fast_kernel(
         key = _splitmix64(seeds[r])[:, None]
         chunk_max = torch.amax(x, dim=-1, keepdim=True)
         rel = _relative(x, chunk_max)
-        approx = _total(x, rel, _gumbel_f32(_gumbel_bits(key, ids.to(torch.int64))).to(torch.float64))
+        g32 = _gumbel_f32(_gumbel_bits(key, ids.to(torch.int64)))
+        approx = _total(x, rel, g32.to(torch.float64))
+        # +inf noise (bits 2**53 - 1) on a finite logit: vLLM's loop gives the
+        # token +inf only if its skip tests (on 1 - u, not on the rounded u)
+        # let it through, which depends on the running best: that row goes
+        # to the wrapper's transcription of vLLM's loop (marker -2).
+        inf_noise = torch.amax(((g32 == math.inf) & (x != -math.inf)).to(torch.int32), dim=-1)
         s1, i1 = _first_max64(approx, ids)
         approx = torch.where(ids == i1[:, None], -math.inf, approx)
         s2, i2 = _first_max64(approx, ids)
@@ -535,7 +545,7 @@ def _gumbel_argmax_fast_kernel(
         # comparison of a value with itself, which code generators may fold).
         top_x[r, v.id] = chunk_max.squeeze(-1)
         top_score[r, v.id] = best
-        top_id[r, v.id] = torch.where(near, -1, token.to(torch.int32))
+        top_id[r, v.id] = torch.where(inf_noise > 0, -2, torch.where(near, -1, token.to(torch.int32)))
     hl.barrier()
     for r in hl.tile(rows, block_size=1):
         chunk_x = top_x[r, :]
@@ -554,16 +564,61 @@ def _gumbel_argmax_fast_kernel(
 def fused_gumbel_argmax(logits: Tensor, seeds: Tensor) -> Tensor:
     """vLLM's ``fused_gumbel_argmax``: per row, argmax of logit + Gumbel noise
     from SplitMix64(seed, token), int64; a row of only -inf gives 0. The
-    same token as vLLM's, bit for bit (its noise and comparisons in f64)."""
+    same token as vLLM's (its noise and comparisons in f64)."""
     entry = _PREPARED.get(("gumbel", logits.dtype, logits.shape))
     if entry is not None and entry.call is not None:
         with entry.lock:
             out = entry.call(logits, seeds)
             if out is not _REFUSED:
-                if bool((entry.scratch[3] < 0).any()):  # a near tie in the f32 scores
-                    out = _gumbel_argmax_kernel(logits, seeds, *entry.scratch[:3])
+                if bool((entry.scratch[3] < 0).any()):
+                    out = _gumbel_resolve(logits, seeds, entry)
                 return out
     return _gumbel_checked(logits, seeds)
+
+
+def _gumbel_resolve(logits: Tensor, seeds: Tensor, entry: _Entry) -> Tensor:
+    """The rows the fast kernel left undecided (``unsure`` < 0): all rows by
+    the exact kernel; rows with +inf noise (-2) by vLLM's loop itself."""
+    out = _gumbel_argmax_kernel(logits, seeds, *entry.scratch[:3])
+    for r in (entry.scratch[3] == -2).nonzero().flatten().tolist():
+        out[r] = _vllm_gumbel_row(logits[r].tolist(), int(seeds[r]))
+    return out
+
+
+def _vllm_gumbel_row(row: list[float], seed: int) -> int:
+    """vLLM's fused_gumbel_argmax_row (csrc/cpu/sampling_kernels.cpp) in
+    Python floats, its two skips included; for rows with +inf noise only."""
+    mask = (1 << 64) - 1
+    gamma, m1, m2 = _SPLITMIX_GAMMA & mask, _SPLITMIX_M1 & mask, _SPLITMIX_M2 & mask
+
+    def mix(z: int) -> int:
+        z = ((z ^ (z >> 30)) * m1) & mask
+        z = ((z ^ (z >> 27)) * m2) & mask
+        return z ^ (z >> 31)
+
+    def exp(v: float) -> float:
+        try:
+            return math.exp(v)
+        except OverflowError:
+            return math.inf
+
+    key = mix(seed & mask)
+    best_x = best_g = 0.0
+    best, have = 0, False
+    for i, x in enumerate(row):
+        if x == -math.inf:
+            continue
+        if have and (x - best_x) + 37.5 <= best_g:
+            continue
+        bits = mix((key + (i + 1) * gamma) & mask) >> 11
+        one_minus_u = (float((1 << 53) - 1 - bits) + 0.5) * 2.0**-53
+        if have and one_minus_u >= exp((x - best_x) - best_g):
+            continue
+        u = (float(bits) + 0.5) * 2.0**-53
+        g = math.inf if u == 1.0 else -math.log(-math.log(u))
+        if not have or (x - best_x) + g > best_g:
+            have, best_x, best_g, best = True, x, g, i
+    return best
 
 
 def _gumbel_checked(logits: Tensor, seeds: Tensor, *, exact: bool = False) -> Tensor:
@@ -583,7 +638,9 @@ def _gumbel_checked(logits: Tensor, seeds: Tensor, *, exact: bool = False) -> Te
         _prepare(key, _gumbel_argmax_fast_kernel, (logits, seeds), scratch)
     entry = _PREPARED[key]
     with entry.lock:
-        out = None if exact else _gumbel_argmax_fast_kernel(logits, seeds, *entry.scratch)
-        if out is None or bool((entry.scratch[3] < 0).any()):
-            out = _gumbel_argmax_kernel(logits, seeds, *entry.scratch[:3])
+        out = _gumbel_argmax_fast_kernel(logits, seeds, *entry.scratch)
+        if exact:  # the exact kernel for every row (and vLLM's loop for +inf noise)
+            entry.scratch[3].clamp_(max=-1)
+        if bool((entry.scratch[3] < 0).any()):
+            out = _gumbel_resolve(logits, seeds, entry)
     return out

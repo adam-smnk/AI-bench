@@ -112,9 +112,10 @@ def test_greedy_argmax(rows, vocab):
 
 
 # fused_gumbel_argmax: vLLM's row loop (csrc/cpu/sampling_kernels.cpp,
-# fused_gumbel_argmax_row) in Python, without its two skips (they only drop
-# tokens that can't win): SplitMix64 noise in uint64, -log(-log u) in f64,
-# candidates compared as (x - best_x) + g > best_g, the first index on ties.
+# fused_gumbel_argmax_row) in Python floats, with its two skips: SplitMix64
+# noise in uint64, -log(-log u) in f64, candidates compared as
+# (x - best_x) + g > best_g, the first index on ties. The skips matter only
+# for +inf noise (u rounds to 1), which they judge by 1 - u.
 _GAMMA, _MASK = 0x9E3779B97F4A7C15, (1 << 64) - 1
 
 
@@ -124,6 +125,13 @@ def _splitmix64(z):
     return z ^ (z >> 31)
 
 
+def _exp(v):
+    try:
+        return math.exp(v)
+    except OverflowError:
+        return math.inf
+
+
 def _gumbel_row(row, seed):
     key = _splitmix64(seed & _MASK)
     best_x = best_g = 0.0
@@ -131,7 +139,12 @@ def _gumbel_row(row, seed):
     for i, x in enumerate(row.tolist()):
         if x == -math.inf:
             continue
+        if have and (x - best_x) + 37.5 <= best_g:
+            continue
         bits = _splitmix64((key + (i + 1) * _GAMMA) & _MASK) >> 11
+        one_minus_u = (float((1 << 53) - 1 - bits) + 0.5) * 2.0**-53
+        if have and one_minus_u >= _exp((x - best_x) - best_g):
+            continue
         u = (bits + 0.5) * 2.0**-53  # rounds as C's double: 1.0 for bits = 2**53 - 1
         g = math.inf if u == 1.0 else -math.log(-math.log(u))
         if not have or (x - best_x) + g > best_g:
@@ -369,8 +382,11 @@ _EDGES = {
     # u around 1/2, where the screen switches formulas
     "u_branch_boundary": [((77, (1 << 52) - 1), {77: 30.0}), ((77, 1 << 52), {77: 30.0}),
                           ((2048, (1 << 52) + 1), {2048: 30.0})],
-    # bits 2**53 - 1: u rounds to 1, noise +inf, wins from a low logit
-    "noise_inf": [((700, _TOP), {700: -30.0}), ((0, _TOP), {0: -30.0}), ((2999, _TOP), {2999: -30.0})],
+    # bits 2**53 - 1: u rounds to 1, noise +inf; vLLM's skip (on 1 - u)
+    # blocks it from a low logit (-30) unless it comes first, and lets it
+    # win from a high one (+5)
+    "noise_inf": [((700, _TOP), {700: -30.0}), ((0, _TOP), {0: -30.0}), ((2999, _TOP), {2999: -30.0}),
+                  ((1500, _TOP), {1500: 5.0})],
     # +inf noise and +inf logits: the first of them wins
     "inf_order": [((50, _TOP), {100: _INF}), ((1024, _TOP), {1023: _INF}), ((5, _TOP), {5: _INF}),
                   ((9, _TOP), {8: _INF, 10: _INF})],
