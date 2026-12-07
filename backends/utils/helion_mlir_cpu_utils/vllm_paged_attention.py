@@ -78,8 +78,8 @@ def _exp_bf16(x: Tensor) -> Tensor:
     return p * p
 
 
+ROWS_TARGET = 32  # dev switch (probe A/B): rows per prefill work item
 AMX_MIN_ROWS = 2  # dev switch (probe A/B): fewest rows per item for AMX dots
-ROW_DOTS = True  # dev switch (probe A/B): products+sums for items of <= 4 rows
 _FP8_KINDS = {"auto": 0, "fp8": 1, "fp8_e4m3": 1, "fp8_e5m2": 2}
 
 
@@ -144,7 +144,6 @@ def _paged_attention(
     k_scale: hl.constexpr,
     v_scale: hl.constexpr,
     k_cols: hl.constexpr,
-    row_dots: hl.constexpr,
 ) -> Tensor:
     """``q`` is the query viewed ``[T * H, D]``; ``kc`` ``[NB, HK, RK, BS]`` holds a
     block's K transposed in rows ``k_row0...+D``, ``vc`` ``[NB, HK, RV, D]`` its V in
@@ -219,9 +218,7 @@ def _paged_attention(
                 kt = kc[blk, hk, k_row0 : k_row0 + D, :].to(torch.float32)
                 v = vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.float32)
             s = hl.zeros([rows, BS], dtype=torch.float32)
-            if row_dots:  # few rows, K blocks [BS, D]: sums of products along D
-                s = s + (qt[:, None, :] * kt[None, :, :]).sum(-1)
-            elif k_cols:  # K blocks [D, BS]
+            if k_cols:  # K blocks [D, BS]
                 s = s + _dot_nn(qt, kt, vnni)
             else:  # K blocks [BS, D]
                 s = s + _dot_nt(qt, kt, vnni)
@@ -249,9 +246,6 @@ def _paged_attention(
             if vnni:
                 p = _exp_bf16(x)
                 acc = acc + _dot_nn(p.to(q.dtype), v, vnni)
-            elif row_dots:
-                p = torch.exp(x)
-                acc = acc + (p[:, :, None] * v[None, :, :]).sum(1)
             else:
                 p = torch.exp(x)
                 acc = acc + _dot_nn(p, v, vnni)
@@ -506,11 +500,11 @@ def _threads() -> int:
 
 
 def _q_tile(max_q: int, group: int) -> int:
-    """Query tokens per work item: one for decode; else enough for 32 rows
-    (tokens x heads of a group), a power of two."""
+    """Query tokens per work item: one for decode; else enough for ROWS_TARGET
+    rows (tokens x heads of a group), a power of two."""
     if max_q <= 1:
         return 1
-    tile = max(1, 32 // group)
+    tile = max(1, ROWS_TARGET // group)
     tile = 1 << (tile - 1).bit_length() if tile & (tile - 1) else tile
     return min(tile, 1 << (max_q - 1).bit_length())
 
@@ -722,7 +716,6 @@ def attention_with_kv_cache(
             hl.constexpr(float(k_scale) if fp8 else 1.0),
             hl.constexpr(float(v_scale) if fp8 else 1.0),
             hl.constexpr(k_cols),
-            hl.constexpr(ROW_DOTS and not vnni and not k_cols and rows <= 4),
         )
         if out is not output:
             output.copy_(out)
