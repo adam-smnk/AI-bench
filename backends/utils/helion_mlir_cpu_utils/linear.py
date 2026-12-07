@@ -324,13 +324,25 @@ def linear_affine(
 class _HandleCalls:
     """The prepared calls of one row count and bias/no-bias of a
     :class:`PrepackedLinear`, made when first needed: ``plain`` (without
-    bias, or with the padded bias buffer), ``direct`` (a bias read in place)."""
+    bias, or with the padded bias buffer), ``direct`` (a bias read in place).
+    ``whole``: N is whole panels, so a bias can be read in place."""
 
-    __slots__ = ("bias_view", "direct", "direct_bias", "lock", "packed", "plain")
+    __slots__ = (
+        "bias_view",
+        "direct",
+        "direct_bias",
+        "direct_ptr",
+        "lock",
+        "packed",
+        "plain",
+        "whole",
+    )
 
-    def __init__(self, packed: Tensor) -> None:
+    def __init__(self, packed: Tensor, n: int) -> None:
         self.packed = packed
-        self.plain = self.direct = self.direct_bias = self.bias_view = None
+        self.whole = int(packed.shape[0]) * int(packed.shape[2]) == n
+        self.plain = self.direct = self.direct_bias = self.direct_ptr = None
+        self.bias_view = None
         self.lock = threading.Lock()
 
 
@@ -354,9 +366,12 @@ class PrepackedLinear:
     another dtype is refused); its current values are used. Where N is whole
     panels, the first contiguous bias a row count sees is read in place by a
     prepared call of its own, which keeps a reference to it; that path is
-    taken when the same tensor object comes again. Other biases (a ragged N,
-    another tensor, a strided one) are copied, per call, into a zero-padded
-    buffer of a second prepared call, made when first needed. The result is
+    taken when the same tensor object comes again with the same storage
+    (in-place changes are seen; after ``bias.data = t`` or ``set_`` the bias
+    takes the copy below). Other biases (a ragged N, another tensor, a
+    strided one) are copied, per call, into a zero-padded buffer of a second
+    prepared call, made when first needed. First calls of a row count hold a
+    handle-wide lock while they pack and compile; later calls don't take it. The result is
     ``[M, N]``: a view of the first M rows and N columns of a padded result
     where rows are staged or N isn't a whole panel, keeping that result
     alive. Calls from several threads on one handle are serialized per
@@ -383,7 +398,7 @@ class PrepackedLinear:
                 packed = self._packed[panel] = _pack_weight(
                     self.weight.to(dtype=x.dtype, device=x.device), rows, panel
                 )
-            entry = self._calls[key] = _HandleCalls(packed)
+            entry = self._calls[key] = _HandleCalls(packed, self.n)
             return entry
 
     def _plain(self, entry: _HandleCalls, x: Tensor, has_bias: bool) -> Callable:
@@ -405,16 +420,17 @@ class PrepackedLinear:
             return entry.plain
 
     def _direct(self, entry: _HandleCalls, x: Tensor, bias: Tensor) -> Callable | None:
-        """The entry's call reading ``bias`` in place, if it is the first
-        contiguous bias of a whole-panel N the entry sees, else ``None``."""
+        """The entry's call reading ``bias`` (contiguous, N whole panels) in
+        place, if no other bias took the in-place call first, else ``None``.
+        Called only while ``entry.direct`` is unset: the steady calls never
+        take the handle-wide lock, which first calls hold while they pack and
+        compile."""
         with self._prepare_lock:
             if entry.direct is None:
-                n_pad = int(entry.packed.shape[0]) * int(entry.packed.shape[2])
-                if n_pad != self.n or not bias.is_contiguous():
-                    return None
                 entry.direct = prepacked_b_call(
-                    x.contiguous(), entry.packed, n_pad, bias
+                    x.contiguous(), entry.packed, self.n, bias
                 )
+                entry.direct_ptr = bias.data_ptr()
                 entry.direct_bias = bias
             return entry.direct if bias is entry.direct_bias else None
 
@@ -438,9 +454,14 @@ class PrepackedLinear:
         entry = self._calls.get(key) or self._entry(x, key)
         if bias is None:
             out = (entry.plain or self._plain(entry, x, False))(x)
-        elif bias is entry.direct_bias:
+        elif bias is entry.direct_bias and bias.data_ptr() == entry.direct_ptr:
             out = entry.direct(x)
-        elif (direct := self._direct(entry, x, bias)) is not None:
+        elif (
+            entry.direct is None
+            and entry.whole
+            and bias.is_contiguous()
+            and (direct := self._direct(entry, x, bias)) is not None
+        ):
             out = direct(x)
         else:
             call = entry.plain or self._plain(entry, x, True)

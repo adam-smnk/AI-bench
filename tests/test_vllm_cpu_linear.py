@@ -9,6 +9,7 @@ bias changed between calls. The kernels compile, so these tests run only with
 """
 
 import functools
+import importlib
 import os
 import threading
 
@@ -285,3 +286,67 @@ def test_strided_first_bias_keeps_in_place_path_open():
     assert entry.direct_bias is contiguous
     contiguous.mul_(2)
     _check(handle, x, weight, contiguous)
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    ("n", "k", "second_bias"), [(1023, 491, False), (256, 128, True)]
+)
+def test_steady_call_does_not_wait_for_a_first_call(monkeypatch, n, k, second_bias):
+    """Test a steady call with a copied bias (a ragged N, or a second bias of a
+    whole-panel N) on a prepared row count completes while another thread's
+    first call on a new row count is held inside its preparation (the slow
+    pack and compile, stood in for by an event): it must not take the
+    handle-wide lock the first call holds."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    # The module: the package exports a function of the same name.
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    weight = _bf16(n, k, seed=30)
+    handle = PrepackedLinear(weight)
+    x, x_new = _bf16(17, k, seed=31), _bf16(5, k, seed=32)
+    first_bias, bias = _bf16(n, seed=33), _bf16(n, seed=34)
+    if second_bias:
+        _check(handle, x, weight, first_bias)  # takes the in-place call
+    _check(handle, x, weight, bias)  # prepares the copy path
+
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    real = linear_mod.prepacked_b_call
+
+    def held(x_arg, *args, **kwargs):
+        if int(x_arg.shape[0]) == 5:
+            entered.set()
+            release.wait(60)
+        return real(x_arg, *args, **kwargs)
+
+    monkeypatch.setattr(linear_mod, "prepacked_b_call", held)
+    first = threading.Thread(target=lambda: handle(x_new, bias))
+    first.start()
+    try:
+        assert entered.wait(60)
+
+        def steady():
+            handle(x, bias)
+            done.set()
+
+        threading.Thread(target=steady, daemon=True).start()
+        assert done.wait(60), "the steady call waited for the first call"
+    finally:
+        release.set()
+        first.join()
+    _check(handle, x_new, weight, bias)
+
+
+@kernel_test
+def test_in_place_bias_after_a_storage_swap():
+    """Test the in-place bias with new storage (``bias.data = t``): the new
+    values are used (the prepared view still points at the old storage)."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = _bf16(256, 128, seed=35)
+    handle = PrepackedLinear(weight)
+    x, bias = _bf16(3, 128, seed=36), _bf16(256, seed=37)
+    _check(handle, x, weight, bias)
+    with torch.no_grad():
+        bias.data = _bf16(256, seed=38)
+    _check(handle, x, weight, bias)
