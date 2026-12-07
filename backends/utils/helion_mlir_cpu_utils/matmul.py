@@ -1817,8 +1817,9 @@ def matmul_prepacked_b(
     return out4.reshape(m_pad, n_pad)[:m, :n]
 
 
-# Rows of one AMX register tile: an activation of exactly these rows runs
-# unstaged in tiles of its rows.
+# Rows of one AMX register tile: activations of fewer than 2 * _HALF_TILE_ROWS
+# rows run in one tile of their rows (the backend pads a rest of rows to a
+# whole AMX tile); one row is staged into this many.
 _HALF_TILE_ROWS = 16
 # Bytes of x up to which a prepared call stages it (copies it into a buffer of
 # whole row tiles, kept with the call); larger x take the general path, which
@@ -1849,11 +1850,12 @@ def prepacked_b_call(
     same. ``tile_m`` sets the rows of a bf16 VNNI tile (a multiple of
     ``BLOCK_M`` dividing ``a``'s rows; e.g. from :func:`whole_row_tiles`).
 
-    Without ``tile_m``, bf16 activations of up to ``_MAX_STAGE_BYTES`` whose
-    rows aren't whole tiles (16 rows excepted), or whose K is odd, are
-    staged: each call copies ``x`` into a zeroed buffer of whole 32-row tiles
-    and even K, owned by the prepared call, and the result is a view of the
-    first rows of the tile-row result. Calls on one prepared call are
+    Without ``tile_m``, activations of 2 to 31 rows run in one tile of their
+    rows. bf16 activations of up to ``_MAX_STAGE_BYTES`` of one row, of rows
+    that aren't whole tiles, or of an odd K, are staged: each call copies
+    ``x`` into a zeroed buffer of whole tiles of rows (16 for one row) and
+    even K, owned by the prepared call, and the result is a view of the
+    first rows of the result. Calls on one prepared call are
     serialized by a lock around the copy and the GEMM; the buffer is a normal
     tensor, so calls in and out of ``torch.inference_mode()`` both work."""
 
@@ -1881,10 +1883,10 @@ def prepacked_b_call(
         n_pad = panels * panel
         if tile_m is None:
             tile_m = _prepacked_tile_m(m, panels, panel)
-            if m == _HALF_TILE_ROWS and not k % 2:
-                # One AMX tile of rows, read in place, instead of staged into
-                # 32 rows. Other row counts below 32 (1, 17, ...) as tiles of
-                # their own rows lower to per-element code.
+            if 1 < m < 2 * _HALF_TILE_ROWS:
+                # Few rows in one tile of their rows, read in place. A single
+                # row is a rank-reduced product the backend keeps off AMX, so
+                # it is staged into one tile of rows below.
                 tile_m = m
             if (m % tile_m or k % 2) and m * k * a.element_size() <= _MAX_STAGE_BYTES:
                 # Rows short of a whole tile, or an odd K (a weight packed
@@ -1893,8 +1895,13 @@ def prepacked_b_call(
                 # tiles and even K, kept with the call, and runs on that. A
                 # partial row tile would lower to per-element code; the
                 # general path pads and splits the rows on every call.
-                m_stage = _round_up(m, BLOCK_M)
-                tile_m = _prepacked_tile_m(m_stage, panels, panel)
+                if m == 1:
+                    m_stage = tile_m = _HALF_TILE_ROWS
+                elif m < 2 * _HALF_TILE_ROWS:
+                    m_stage = tile_m = m
+                else:
+                    m_stage = _round_up(m, BLOCK_M)
+                    tile_m = _prepacked_tile_m(m_stage, panels, panel)
                 if m_stage % tile_m == 0 and dtype == torch.bfloat16:
                     # Not an inference tensor, so that calls in and out of
                     # torch.inference_mode() may write it.
