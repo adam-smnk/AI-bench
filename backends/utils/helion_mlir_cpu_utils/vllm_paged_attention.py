@@ -2,13 +2,14 @@
 attention ops (``vllm._cpu_ops``): ``cpu_attn_reshape_and_cache``,
 ``cpu_attn_get_scheduler_metadata`` and ``cpu_attention_with_kv_cache``.
 
-The cache layout is this module's own, as vLLM's is its ISA's: each block of
-each KV head holds its ``block_size`` rows of ``head_dim`` values in token
-order, ``[num_blocks, num_kv_heads, block_size, head_dim]``, written by
-:func:`reshape_and_cache` and read by :func:`attention_with_kv_cache`. Like
-vLLM's, K and V may be two views of one tensor (``[..., 2 * block_size, D]``
-split in two): the kernels then read the one tensor at row offsets, so no
-strided view is copied.
+The cache layout is vLLM's ``vec`` ISA layout, for every ISA and dtype: in the
+``[num_blocks, num_kv_heads, block_size, head_dim]`` caches, a block of a KV
+head holds K column-major (``[head_dim, block_size]``) and V row-major
+(``[block_size, head_dim]``), written by :func:`reshape_and_cache` and read by
+:func:`attention_with_kv_cache`. Like vLLM's, K and V may be two views of one
+tensor (``[..., 2 * block_size, D]`` split in two): the kernels then read the
+one tensor through contiguous views at row offsets, so no strided view is
+copied.
 
 The scheduler metadata (:class:`AttentionPlan`) is built once per step from the
 sequence lengths, as vLLM's is: work items of up to ``q_tile`` query tokens of one
@@ -102,8 +103,9 @@ def _paged_attention(
     use_alibi: hl.constexpr,
     use_sink: hl.constexpr,
 ) -> Tensor:
-    """``q`` is the query viewed ``[T * H, D]``; ``kc``/``vc`` ``[NB, HK, R, D]``
-    hold a block's K rows from ``k_row0`` and V rows from ``v_row0``. Rows of a
+    """``q`` is the query viewed ``[T * H, D]``; ``kc`` ``[NB, HK, RK, BS]`` holds a
+    block's K transposed in rows ``k_row0...+D``, ``vc`` ``[NB, HK, RV, D]`` its V in
+    rows ``v_row0...+BS``. Rows of a
     work item: token ``i``, head ``g`` of the item's KV head at ``i * group + g``;
     its partial result goes to ``obuf[w, hk]`` (normalized), ``mbuf``/``lbuf``
     (the softmax's maximum and sum). ``tok[t]`` = (first item, row) of token t."""
@@ -143,13 +145,13 @@ def _paged_attention(
         for j in hl.grid(kb0, kb1):
             blk = bt[req, j]
             if vnni:
-                k = kc[blk, hk, k_row0 : k_row0 + BS, :]
+                kt = kc[blk, hk, k_row0 : k_row0 + D, :]
                 v = vc[blk, hk, v_row0 : v_row0 + BS, :]
             else:
-                k = kc[blk, hk, k_row0 : k_row0 + BS, :].to(torch.float32)
+                kt = kc[blk, hk, k_row0 : k_row0 + D, :].to(torch.float32)
                 v = vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.float32)
             s = hl.zeros([rows, BS], dtype=torch.float32)
-            s = s + _dot_nt(qt, k, vnni)
+            s = s + _dot_nn(qt, kt, vnni)
             s = s * scale
             if softcap > 0.0:
                 s = softcap * torch.tanh(s * (1.0 / softcap))
@@ -223,8 +225,23 @@ def _write_rows(
     return cache
 
 
+def _write_cols(
+    x: Tensor, cache_t: Tensor, slots: Tensor, block: hl.constexpr, row0: hl.constexpr
+) -> Tensor:
+    """``cache_t[s // block, h, row0 + d, s % block] = x[t, h, d]``: ``x`` written
+    transposed (column-major blocks), for each token with slot ``s = slots[t] >= 0``."""
+    T, HK, D = x.shape
+    hl.specialize(D)
+    for h, t in hl.grid([HK, T]):
+        s = slots[t]
+        if s >= 0:
+            cache_t[s // block, h, row0 : row0 + D, s % block] = x[t, h, :].to(cache_t.dtype)
+    return cache_t
+
+
 _ATTN_KERNELS: dict[tuple, helion.Kernel] = {}
 _WRITE_KERNEL: list[helion.Kernel] = []
+_WRITE_COLS_KERNEL: list[helion.Kernel] = []
 
 
 def _attention_kernel() -> helion.Kernel:
@@ -244,33 +261,51 @@ def _write_kernel() -> helion.Kernel:
     return _WRITE_KERNEL[0]
 
 
+def _write_cols_kernel() -> helion.Kernel:
+    if not _WRITE_COLS_KERNEL:
+        _WRITE_COLS_KERNEL.append(
+            helion.kernel(_write_cols, backend="mlir", config=helion.Config(block_sizes=[]))
+        )
+    return _WRITE_COLS_KERNEL[0]
+
+
+def _rows_view(cache: Tensor) -> tuple[Tensor, int] | None:
+    """``cache`` ``[NB, HK, BS, D]`` as a row window of a contiguous ``[NB, HK, R, D]``
+    tensor (itself if contiguous): that tensor and the window's first row."""
+    nb, hk, bs, d = cache.shape
+    if cache.is_contiguous():
+        return cache, 0
+    if cache.stride(3) == 1 and cache.stride(2) == d and cache.stride(1) % d == 0 \
+            and cache.stride(0) == hk * cache.stride(1):
+        rows = cache.stride(1) // d
+        row0 = (cache.storage_offset() % cache.stride(1)) // d
+        if (cache.storage_offset() % cache.stride(1)) % d == 0 and row0 + bs <= rows:
+            first = cache.storage_offset() - row0 * d
+            return cache.as_strided((nb, hk, rows, d), (hk * rows * d, rows * d, d, 1), first), row0
+    return None
+
+
+def _transposed_view(base: Tensor, row0: int, bs: int) -> tuple[Tensor, int] | None:
+    """The contiguous ``[NB, HK, R, D]`` ``base`` read as ``[NB, HK, R * D / BS, BS]``,
+    and the row where the block window at ``row0`` starts in it."""
+    nb, hk, rows, d = base.shape
+    if (rows * d) % bs or (row0 * d) % bs:
+        return None
+    return base.view(nb, hk, rows * d // bs, bs), row0 * d // bs
+
+
 def _cache_base(key_cache: Tensor, value_cache: Tensor) -> tuple[Tensor, Tensor, int, int]:
-    """Contiguous tensors to read K and V from, and the row offsets of K and V in
-    them: one tensor if both caches are row windows of one ``[NB, HK, R, D]``
-    tensor (vLLM's chunked layout), else each cache (made contiguous)."""
+    """Contiguous views to read K (transposed blocks ``[.., RK, BS]``) and V
+    (``[.., RV, D]``) from, and the rows where a block's K and V start in them."""
+    bs = key_cache.size(2)
+    k = _rows_view(key_cache)
+    v = _rows_view(value_cache)
+    if k is not None and v is not None:
+        kt = _transposed_view(*k, bs)
+        if kt is not None:
+            return kt[0], v[0], kt[1], v[1]
     nb, hk, bs, d = key_cache.shape
-    if (
-        key_cache.shape == value_cache.shape
-        and key_cache.stride() == value_cache.stride()
-        and key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()
-        and key_cache.stride(3) == 1
-        and key_cache.stride(2) == d
-        and key_cache.stride(1) % d == 0
-        and key_cache.stride(0) == hk * key_cache.stride(1)
-    ):
-        rows = key_cache.stride(1) // d
-        first = min(key_cache.storage_offset(), value_cache.storage_offset())
-        k_row0 = (key_cache.storage_offset() - first) // d
-        v_row0 = (value_cache.storage_offset() - first) // d
-        if (
-            (key_cache.storage_offset() - first) % d == 0
-            and (value_cache.storage_offset() - first) % d == 0
-            and max(k_row0, v_row0) + bs <= rows
-            and (k_row0 + bs <= v_row0 or v_row0 + bs <= k_row0)
-        ):
-            base = key_cache.as_strided((nb, hk, rows, d), (hk * rows * d, rows * d, d, 1), first)
-            return base, base, k_row0, v_row0
-    return key_cache.contiguous(), value_cache.contiguous(), 0, 0
+    return key_cache.contiguous().view(nb, hk, d, bs), value_cache.contiguous(), 0, 0
 
 
 def reshape_and_cache(
@@ -297,22 +332,23 @@ def reshape_and_cache(
     if key.shape[1:] != (hk, d) or value.shape != key.shape or value_cache.shape != key_cache.shape:
         raise ValueError("shapes of key, value and the caches don't match")
     slots = slot_mapping.to(torch.int64).contiguous()
-    kernel = _write_kernel()
-    for x, cache in ((key, key_cache), (value, value_cache)):
-        if cache.is_contiguous():
-            kernel(x, cache, slots, hl.constexpr(bs), hl.constexpr(0))
-            continue
-        # A row window of a contiguous [NB, HK, R, D] tensor: write the tensor at
-        # the window's row offset, so no strided copy is made.
-        if cache.stride(3) == 1 and cache.stride(2) == d and cache.stride(1) % d == 0 \
-                and cache.stride(0) == hk * cache.stride(1):
-            rows = cache.stride(1) // d
-            row0 = (cache.storage_offset() % cache.stride(1)) // d
-            first = cache.storage_offset() - row0 * d
-            base = cache.as_strided((nb, hk, rows, d), (hk * rows * d, rows * d, d, 1), first)
-            kernel(x, base, slots, hl.constexpr(bs), hl.constexpr(row0))
-        else:
-            kernel(x, cache, slots, hl.constexpr(bs), hl.constexpr(0))
+    # Row windows of contiguous tensors are written in place (a strided view would be
+    # copied in and out whole); other views go through a contiguous copy.
+    k = _rows_view(key_cache)
+    kt = _transposed_view(*k, bs) if k is not None else None
+    if kt is not None:
+        _write_cols_kernel()(key, kt[0], slots, hl.constexpr(bs), hl.constexpr(kt[1]))
+    else:
+        tmp = key_cache.contiguous()
+        _write_cols_kernel()(key, tmp.view(nb, hk, d, bs), slots, hl.constexpr(bs), hl.constexpr(0))
+        key_cache.copy_(tmp)
+    v = _rows_view(value_cache)
+    if v is not None:
+        _write_kernel()(value, v[0], slots, hl.constexpr(bs), hl.constexpr(v[1]))
+    else:
+        tmp = value_cache.contiguous()
+        _write_kernel()(value, tmp, slots, hl.constexpr(bs), hl.constexpr(0))
+        value_cache.copy_(tmp)
 
 
 @dataclass
