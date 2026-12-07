@@ -303,12 +303,14 @@ def _greedy_argmax_kernel(logits: Tensor, top: Tensor, top_id: Tensor) -> Tensor
 _GREEDY_CHUNK = 4096
 
 
-def _chunk_buffers(rows: int, vocab: int, *dtypes: torch.dtype) -> tuple[Tensor, ...]:
+def _chunk_buffers(
+    rows: int, vocab: int, *dtypes: torch.dtype, chunk: int = _GREEDY_CHUNK
+) -> tuple[Tensor, ...]:
     """Per row and chunk, one buffer per dtype: -inf (floats) or INT32_MAX,
     so that entries no chunk writes lose (the kernel's chunk is its block
     size, which reference mode changes). Prepared calls keep them, bound:
     calls of one op and shape take turns under the entry's lock."""
-    chunks = (vocab + _GREEDY_CHUNK - 1) // _GREEDY_CHUNK
+    chunks = (vocab + chunk - 1) // chunk
     return tuple(
         torch.full([rows, chunks], 2**31 - 1 if dt == torch.int32 else -math.inf, dtype=dt)
         for dt in dtypes
@@ -376,14 +378,19 @@ def _first_max64(x: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:
     return top.squeeze(-1), torch.amin(torch.where(x == top, ids, 2**31 - 1), dim=-1)
 
 
-# Chunks of 4096 tokens over the threads, as greedy argmax. vLLM compares
+# Chunks of 1024 tokens over the threads (a token's noise costs far more than
+# a greedy compare, so smaller chunks than greedy's, more threads at a few
+# rows: 1 x 32000 is 32 chunks). vLLM compares
 # candidates in (logit, noise) space, (x - best_x) + g > best_g, so noise
 # still breaks ties of logits at f32's maximum; here every chunk scores
 # (x - chunk max) + g, and the chunks are compared after shifting by their
 # maxima's difference to the row's maximum. -inf logits never win.
+_GUMBEL_CHUNK = 1024
+
+
 @helion.kernel(
     backend="mlir",
-    config=helion.Config(block_sizes=[4096], pid_type="persistent_blocked"),
+    config=helion.Config(block_sizes=[_GUMBEL_CHUNK], pid_type="persistent_blocked"),
 )
 def _gumbel_argmax_kernel(
     logits: Tensor, seeds: Tensor, top_x: Tensor, top_score: Tensor, top_id: Tensor
@@ -412,19 +419,91 @@ def _gumbel_argmax_kernel(
     return out
 
 
+# The exact noise takes two f64 logs per token, which cost most of the
+# kernel (f64 log is not vectorized). So every token is scored in f32 first:
+# 1 - u exactly from the bits (as vLLM's one_minus_u), E = -log1p(-(1 - u))
+# and g = -log(E) in f32, added to (x - chunk max) in f64. Only the two best
+# tokens of a chunk by that score get vLLM's exact f64 noise, and the better
+# of them is the chunk's. The f32 score is off by less than 1e-5 (inferred
+# from f32 rounding: E to a few ulp, g = -log E to a few ulp of up to 37.5),
+# so when the third best is more than _GUMBEL_MARGIN below the best, the
+# exact winner is one of the two. Otherwise the row's result is -1 and the
+# wrapper takes the exact kernel for that call.
+_GUMBEL_MARGIN = 1e-4
+
+
+def _gumbel_f32(key: Tensor, token: Tensor) -> Tensor:
+    bits = _shr(_splitmix64(key + (token + 1) * _SPLITMIX_GAMMA), 11)
+    one_minus_u = ((2**53 - 1 - bits).to(torch.float64) + 0.5) * 2.0**-53
+    e = -torch.log1p(-one_minus_u.to(torch.float32))
+    return -torch.log(e)
+
+
+@helion.kernel(
+    backend="mlir",
+    config=helion.Config(block_sizes=[_GUMBEL_CHUNK], pid_type="persistent_blocked"),
+)
+def _gumbel_argmax_fast_kernel(
+    logits: Tensor, seeds: Tensor, top_x: Tensor, top_score: Tensor, top_id: Tensor
+) -> Tensor:
+    rows, vocab = logits.shape
+    out = torch.empty([rows], dtype=torch.int64, device=logits.device)
+    chunk = hl.register_block_size(vocab)
+    for r, v in hl.tile([rows, vocab], block_size=[1, chunk]):
+        x = logits[r, v].to(torch.float64)
+        ids = v.index[None, :]
+        key = _splitmix64(seeds[r])[:, None]
+        chunk_max = torch.amax(x, dim=-1, keepdim=True)
+        rel = torch.where(x == -math.inf, -math.inf, x - chunk_max)
+        approx = rel + _gumbel_f32(key, ids.to(torch.int64)).to(torch.float64)
+        s1, i1 = _first_max64(approx, ids)
+        approx = torch.where(ids == i1[:, None], -math.inf, approx)
+        s2, i2 = _first_max64(approx, ids)
+        approx = torch.where(ids == i2[:, None], -math.inf, approx)
+        s3 = torch.amax(approx, dim=-1)
+        # The two candidates' exact scores, vLLM's noise on [rows, 1].
+        x1 = torch.amax(torch.where(ids == i1[:, None], rel, -math.inf), dim=-1)
+        x2 = torch.amax(torch.where(ids == i2[:, None], rel, -math.inf), dim=-1)
+        e1 = torch.where(x1 == -math.inf, -math.inf, x1 + _gumbel(key, i1[:, None].to(torch.int64)).squeeze(-1))
+        e2 = torch.where(x2 == -math.inf, -math.inf, x2 + _gumbel(key, i2[:, None].to(torch.int64)).squeeze(-1))
+        second = (e2 > e1) | ((e2 == e1) & (i2 < i1))
+        best = torch.where(second, e2, e1)
+        token = torch.where(second, i2, i1)
+        # 1e-4: _GUMBEL_MARGIN, a literal (a module float is a run-time
+        # scalar, which keeps the call off the native path).
+        unsure = (s3 != -math.inf) & (s3 >= s1 - 1e-4)
+        top_x[r, v.id] = chunk_max.squeeze(-1)
+        top_score[r, v.id] = torch.where(unsure, math.nan, best)
+        top_id[r, v.id] = token.to(torch.int32)
+    hl.barrier()
+    for r in hl.tile(rows, block_size=1):
+        chunk_x = top_x[r, :]
+        row_max = torch.amax(chunk_x, dim=-1, keepdim=True)
+        score = top_score[r, :]
+        unsure = torch.amax((score != score).to(torch.int32), dim=-1)
+        score = torch.where(score == -math.inf, -math.inf, (chunk_x - row_max) + score)
+        score = torch.where(score != score, -math.inf, score)
+        _, best = _first_max64(score, top_id[r, :])
+        out[r] = torch.where(unsure > 0, -1, best.to(torch.int64))
+    return out
+
+
 def fused_gumbel_argmax(logits: Tensor, seeds: Tensor) -> Tensor:
     """vLLM's ``fused_gumbel_argmax``: per row, argmax of logit + Gumbel noise
-    from SplitMix64(seed, token), int64; a row of only -inf gives 0."""
+    from SplitMix64(seed, token), int64; a row of only -inf gives 0. The
+    same token as vLLM's, bit for bit (its noise and comparisons in f64)."""
     entry = _PREPARED.get(("gumbel", logits.dtype, logits.shape))
     if entry is not None and entry.call is not None:
         with entry.lock:
             out = entry.call(logits, seeds)
-        if out is not _REFUSED:
-            return out
+            if out is not _REFUSED:
+                if bool((out < 0).any()):  # a near tie in the f32 scores
+                    out = _gumbel_argmax_kernel(logits, seeds, *entry.scratch)
+                return out
     return _gumbel_checked(logits, seeds)
 
 
-def _gumbel_checked(logits: Tensor, seeds: Tensor) -> Tensor:
+def _gumbel_checked(logits: Tensor, seeds: Tensor, *, exact: bool = False) -> Tensor:
     _cpu_float("logits", logits)
     _require(logits.dim() == 2 and logits.shape[1] > 0, f"logits {tuple(logits.shape)}: [batch, vocab > 0]")
     _require(isinstance(seeds, Tensor) and seeds.device.type == "cpu" and seeds.dtype == torch.int64
@@ -434,9 +513,13 @@ def _gumbel_checked(logits: Tensor, seeds: Tensor) -> Tensor:
     if rows == 0:
         return torch.empty([0], dtype=torch.int64)
     key = ("gumbel", logits.dtype, logits.shape)
-    if key in _PREPARED:
-        entry = _PREPARED[key]
-        with entry.lock:
-            return _gumbel_argmax_kernel(logits, seeds, *entry.scratch)
-    scratch = _chunk_buffers(rows, vocab, torch.float64, torch.float64, torch.int32)
-    return _prepare(key, _gumbel_argmax_kernel, (logits, seeds), scratch)
+    if key not in _PREPARED:
+        scratch = _chunk_buffers(rows, vocab, torch.float64, torch.float64, torch.int32,
+                                 chunk=_GUMBEL_CHUNK)
+        _prepare(key, _gumbel_argmax_fast_kernel, (logits, seeds), scratch)
+    entry = _PREPARED[key]
+    with entry.lock:
+        out = None if exact else _gumbel_argmax_fast_kernel(logits, seeds, *entry.scratch)
+        if out is None or bool((out < 0).any()):
+            out = _gumbel_argmax_kernel(logits, seeds, *entry.scratch)
+    return out

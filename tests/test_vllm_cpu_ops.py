@@ -313,3 +313,20 @@ def test_odd_first_call_keeps_native_path():
     if native.module() is not None:
         entry = ops._PREPARED[("gelu_quick", x.dtype, x.shape)]
         assert type(entry.call).__name__ == "PreparedRun"
+
+
+@kernel_test
+def test_gumbel_unsure_rows_take_exact_kernel(monkeypatch):
+    """Test rows the f32 screen can't decide (result -1) are redone by the
+    exact kernel, on the prepared and on the checked path."""
+    ops = _vllm_ops()
+    torch.manual_seed(3)
+    logits, seeds = torch.randn(3, 3000), torch.tensor([5, -7, 2**62])
+    want = [_gumbel_row(logits[r], int(seeds[r])) for r in range(3)]
+    assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
+    entry = ops._PREPARED[("gumbel", logits.dtype, logits.shape)]
+    unsure = lambda *a: torch.full((3,), -1, dtype=torch.int64)  # noqa: E731
+    monkeypatch.setattr(entry, "call", unsure)
+    assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
+    monkeypatch.setattr(ops, "_gumbel_argmax_fast_kernel", unsure)
+    assert ops._gumbel_checked(logits, seeds).tolist() == want
