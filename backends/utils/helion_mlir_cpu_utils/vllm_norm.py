@@ -145,7 +145,7 @@ def _rms(x, weight, epsilon, variance_size, plus_one) -> Tensor:
     if variance_size is None and weight is not None and isinstance(x, Tensor):
         entry = _CALLS.get(("rms", x.dtype, x.shape, weight.dtype, epsilon, plus_one))
         if entry is not None and entry.call is not None:
-            out = torch.empty(x.shape, dtype=x.dtype)
+            out = torch.empty_like(x)
             with entry.lock:
                 if entry.call(x, weight, out) is not REFUSED:
                     return out
@@ -168,8 +168,10 @@ def _rms_checked(x, weight, epsilon, variance_size, plus_one) -> Tensor:
     # Planned only from dense caller tensors: later calls pass them as they
     # are, standing for the kernel's 2-D views.
     plannable = weight is not None and is_dense(x) and is_dense(weight)
+    # Rank > 2: the caller's tensors stand for the kernel's 2-D views.
+    views = None if x.dim() == 2 else [tuple(shape), None, tuple(shape)]
     _CALLS.run(key, kernel, (x2, w, out.view(rows, hidden)), bound, plannable=plannable,
-               views=[tuple(shape), None, tuple(shape)])
+               views=views)
     return out
 
 
@@ -189,8 +191,8 @@ def _add(x, x_residual, weight, epsilon, variance_size, plus_one):
     if variance_size is None and weight is not None and isinstance(x, Tensor):
         entry = _CALLS.get(("add", x.dtype, x.shape, weight.dtype, epsilon, plus_one))
         if entry is not None and entry.call is not None:
-            out = torch.empty(x.shape, dtype=x.dtype)
-            total = torch.empty(x.shape, dtype=x.dtype)
+            out = torch.empty_like(x)
+            total = torch.empty_like(x)
             with entry.lock:
                 if entry.call(x, x_residual, weight, out, total) is not REFUSED:
                     return out, total
@@ -221,8 +223,9 @@ def _add_checked(x, x_residual, weight, epsilon, variance_size, plus_one):
                  and is_dense(weight)
                  and x.untyped_storage().data_ptr() != x_residual.untyped_storage().data_ptr())
     view = tuple(shape)
+    views = None if x.dim() == 2 else [view, view, None, view, view]
     _CALLS.run(key, kernel, (x2, r2, w, out.view(rows, hidden), total.view(rows, hidden)),
-               bound, plannable=plannable, views=[view, view, None, view, view])
+               bound, plannable=plannable, views=views)
     return out, total
 
 
