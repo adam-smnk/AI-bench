@@ -42,6 +42,7 @@ def _mla_attention(
     seq_lens: Tensor,
     q_start: Tensor,
     q_lens: Tensor,
+    rows_e: Tensor,
     out: Tensor,
     scale: hl.constexpr,
     logit_cap: hl.constexpr,
@@ -102,8 +103,12 @@ def _mla_attention(
         if extend:
             for je in hl.grid((local + block_n) // block_n):
                 pos_e = je * block_n + hl.arange(block_n)
-                keys = ke[qs + pos_e, 0, :]
-                values = ve[qs + pos_e, 0, ve_col : ve_col + Dv]
+                # Row numbers read from a tensor (rows_e[i] = i): a gather of whole rows.
+                # Indexing by qs + pos_e itself lowered to one load per element, fully
+                # unrolled (56k lines of LLVM IR, ~67 s to compile).
+                erows = rows_e[qs + pos_e]
+                keys = ke[erows, 0, :]
+                values = ve[erows, 0, ve_col : ve_col + Dv]
                 se = _scores(qt, keys, pos_e <= local, scale, logit_cap)
                 maxima = torch.amax(se, dim=-1)
                 if torch.logical_not(torch.amax(maxima - top) <= _RESCALE_THRESHOLD):
@@ -147,6 +152,15 @@ def _kernel(name: str, fn) -> helion.Kernel:
 
 
 _ARANGE: dict[int, tuple[Tensor, Tensor]] = {}
+_ROWS: dict[int, Tensor] = {}
+
+
+def _rows(n: int) -> Tensor:
+    """``arange(n)`` int64, cached (read-only row numbers for the extend gathers)."""
+    if n not in _ROWS:
+        with torch.inference_mode(False):
+            _ROWS[n] = torch.arange(n, dtype=torch.int64)
+    return _ROWS[n]
 
 
 def _decode_starts(n: int) -> tuple[Tensor, Tensor]:
@@ -236,6 +250,7 @@ def mla_decode(
         seq_lens,
         starts,
         ones,
+        _rows(1),
         out,
         hl.constexpr(float(sm_scale)),
         hl.constexpr(float(logit_cap)),
@@ -298,6 +313,7 @@ def mla_extend(
         seq_lens,
         extend_start_loc,
         extend_seq_lens,
+        _rows(k_extend.size(0)),
         out,
         hl.constexpr(float(sm_scale)),
         hl.constexpr(float(logit_cap)),
