@@ -70,10 +70,11 @@ def _tiles(tokens: int, heads: int, head_size: int = 0) -> tuple[int, int]:
     get work; tiny grids: one tile."""
     if tokens * heads * head_size <= _ONE_TILE_ELEMENTS and head_size:
         return 1 << max(0, tokens - 1).bit_length(), 1 << max(0, heads - 1).bit_length()
+    # One token per tile in every case: at Llama-3.1-8B T = 4096 (no norm),
+    # tiles of 1 / 2 / 4 / 8 tokens x 32 q heads take 62.9 / 74.9 / 96.3 /
+    # 102.5 us (k6 probe rope_tiles1.log).
     threads = max(1, torch.get_num_threads())
     bt = 1
-    while bt < 8 and tokens >= 2 * bt * threads:
-        bt *= 2
     bh = heads if tokens >= threads else max(1, heads // max(1, threads // max(tokens, 1)))
     bh = 1 << (max(1, bh).bit_length() - 1)  # power of two
     return bt, bh

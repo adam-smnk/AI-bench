@@ -236,3 +236,43 @@ def test_embedding(tokens, vocab, hidden, dtype, scaled):
         _close(out, w[ids].double() * s.double())
     else:
         assert torch.equal(out, w[ids])
+
+
+@kernel_test
+def test_qk_norm_rope_prepared_and_refused_paths():
+    """Test that the second call (prepared native call) equals the first,
+    that a strided qkv takes the checked path with the same result, and that
+    the prepared call ran natively."""
+    from helion_mlir_cpu_utils import vllm_rope as vr
+
+    torch.manual_seed(1)
+    qkv = torch.randn(9, 48 * 128, dtype=torch.bfloat16)
+    cache = torch.randn(512, 128, dtype=torch.bfloat16)
+    pos = torch.randint(0, 512, (9,))
+    qw, kw = torch.randn(128).bfloat16(), torch.randn(128).bfloat16()
+    q1, k1 = vr.qk_norm_rope(qkv, pos, cache, 32, 8, 128, qw, kw)
+    q2, k2 = vr.qk_norm_rope(qkv, pos, cache, 32, 8, 128, qw, kw)
+    assert torch.equal(q1, q2) and torch.equal(k1, k2)
+    assert q1.data_ptr() != q2.data_ptr()
+    wide = torch.zeros(9, 2 * 48 * 128, dtype=torch.bfloat16)
+    wide[:, : 48 * 128] = qkv
+    q3, k3 = vr.qk_norm_rope(wide[:, : 48 * 128], pos, cache, 32, 8, 128, qw, kw)
+    assert torch.equal(q1, q3) and torch.equal(k1, k3)
+    key = (qkv.dtype, tuple(qkv.shape), 32, 8, 128, tuple(cache.shape), pos.dtype, True, 1e-6)
+    assert vr._PREPARED[key].call.native_calls >= 1
+
+
+@kernel_test
+def test_embedding_scale_forms_and_refusals():
+    """Test a 0-d scale (vLLM's normalizer buffer) and a [1] scale, and refusals."""
+    from helion_mlir_cpu_utils.vllm_embed import embedding
+
+    w = torch.randn(300, 96, dtype=torch.bfloat16)
+    ids = torch.randint(0, 300, (13,))
+    for s in (torch.tensor(9.75).bfloat16(), torch.tensor([9.75]).bfloat16()):
+        for _ in range(2):
+            _close(embedding(ids, w, s), w[ids].double() * 9.75)
+    with pytest.raises(ValueError):
+        embedding(ids.view(1, -1), w)
+    with pytest.raises(ValueError):
+        embedding(ids, w, torch.ones(2, dtype=torch.bfloat16))
