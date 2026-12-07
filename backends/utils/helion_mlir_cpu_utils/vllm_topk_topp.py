@@ -75,32 +75,30 @@ def topk_topp_body(
             pr = p[w, r]
             mx = hl.full([blk], float("-inf"), dtype=torch.float32)
             mn = hl.full([blk], float("inf"), dtype=torch.float32)
-            nf = hl.zeros([blk], dtype=torch.int32)
-            nb = hl.zeros([blk], dtype=torch.int32)
             for v in hl.tile(vocab, block_size=blk):
                 x = logits[w, r, v]
                 cmx[w, v.id] = x.amax()
                 mx = torch.maximum(mx, x)
-                finite = (x > float("-inf")) & (x < float("inf"))
-                mn = torch.minimum(mn, torch.where(finite, x, float("inf")))
-                nf = nf + finite.to(torch.int32)
-                nb = nb + ((x != x) | (x == float("inf"))).to(torch.int32)
-            n_bad = nb.sum()
-            bad[w, r] = (n_bad > 0).to(torch.int32)
+                mn = torch.minimum(mn, torch.where(x > float("-inf"), x, float("inf")))
             top = mx.amax()
+            # torch.maximum keeps a NaN: a row with a NaN or +inf has top NaN
+            # or +inf; it skips the masks (k and p as if off).
+            is_bad = (top != top) | (top == float("inf"))
+            bad[w, r] = is_bad.to(torch.int32)
+            kr = torch.where(is_bad, vocab, kr)
+            pr = torch.where(is_bad, 1.0, pr)
             lo = torch.minimum(mn.amin(), top)
             tk = lo
-            # Rows with a NaN or +inf skip the masks (k and p as if off);
-            # top-k only with more finite logits than k.
-            kr = torch.where(n_bad > 0, vocab, kr)
-            pr = torch.where(n_bad > 0, 1.0, pr)
-            if kr < nf.sum():
+            if kr < vocab:
                 # c(t) = #{x >= t}: c(lo) >= k while searching; a pass counts
                 # only the chunks whose largest logit reaches the midpoint.
                 # If k ties at the largest logit, lo ends just below it.
+                # Rows with at most k finite logits (grammar masks) keep them.
+                c_lo = hl.zeros([], dtype=torch.int64)
+                for v in hl.tile(vocab, block_size=blk):
+                    c_lo = c_lo + (logits[w, r, v] >= lo).to(torch.int64).sum()
                 hi = top
-                c_lo = hl.zeros([], dtype=torch.int64) + vocab
-                go = hl.zeros([], dtype=torch.int64) < 1
+                go = c_lo > kr
                 while go:
                     # lo/2 + hi/2 if hi - lo overflows
                     mid = torch.where(
@@ -218,8 +216,9 @@ def _chunk(vocab: int) -> int:
 
 
 class _Entry:
-    """A shape's kernel, its prepared native call and its workspace, used
-    under ``lock``: two threads may call with the same shape."""
+    """A shape's kernel, its prepared native call and its workspace (and
+    the rows' NaN/+inf flags), used under ``lock``: two threads may call
+    with the same shape."""
 
     def __init__(self, kernel: helion.Kernel, ws: tuple[Tensor, ...]) -> None:
         self.kernel = kernel
@@ -254,48 +253,53 @@ def _entry(workers: int, per: int, vocab: int) -> _Entry:
             config=helion.Config(block_sizes=[chunk, min(_PAIR_CHUNK, chunk)]),
         )
         chunks = vocab // chunk
-        ws = (torch.empty(workers, vocab), torch.empty(workers, chunks),
-              torch.empty(workers, chunks))
+        ws = (
+            torch.zeros(workers, per, dtype=torch.int32),  # bad
+            torch.empty(workers, vocab),
+            torch.empty(workers, chunks),
+            torch.empty(workers, chunks),
+        )
         entry = _ENTRIES[key] = _Entry(kernel, ws)
         while len(_ENTRIES) > _MAX_ENTRIES:
             _ENTRIES.popitem(last=False)
         return entry
 
 
-def _run(logits: Tensor, k: Tensor, p: Tensor, bad: Tensor) -> None:
+def _run(logits: Tensor, k: Tensor, p: Tensor) -> list[int]:
     """Masks contiguous ``logits [rows, vocab]`` (vocab a multiple of 16)
     with int32 ``k`` and f32 ``p`` ``[rows]``: ``workers`` rows at a time in
     parallel (one per torch thread), each worker taking ``per`` consecutive
-    rows; the rows left over in a second call."""
+    rows; the rows left over in a second call. Returns the rows with a NaN
+    or +inf, which stay unmasked."""
     rows, vocab = logits.shape
     workers = min(rows, torch.get_num_threads())
     per = rows // workers
     main = workers * per
-    _run_block(logits[:main], k[:main], p[:main], bad[:main], workers, per)
+    bad = _run_block(logits[:main], k[:main], p[:main], workers, per)
     if main < rows:
-        _run_block(logits[main:], k[main:], p[main:], bad[main:], rows - main, 1)
+        bad += [main + r for r in _run_block(logits[main:], k[main:], p[main:], rows - main, 1)]
+    return bad
 
 
-def _run_block(
-    logits: Tensor, k: Tensor, p: Tensor, bad: Tensor, workers: int, per: int
-) -> None:
+def _run_block(logits: Tensor, k: Tensor, p: Tensor, workers: int, per: int) -> list[int]:
     vocab = logits.shape[1]
     entry = _entry(workers, per, vocab)
-    args = tuple(t.view(workers, per, *t.shape[1:]) for t in (logits, k, p, bad))
+    args = (logits.view(workers, per, vocab), k.view(workers, per), p.view(workers, per))
     with entry.lock:
-        if entry.call is not None and entry.call(logits, k, p, bad) is not _REFUSED:
-            return
-        entry.kernel(*args, *entry.ws)  # the first call compiles and records the plan
-        if not entry.planned:
-            entry.planned = True
-            everything = (*args, *entry.ws)
-            entry.call = helion_mlir_backend.prepared_call(
-                entry.kernel.bind(everything),
-                everything,
-                range(4),
-                lambda *v: _REFUSED,
-                views=[tuple(t.shape) for t in (logits, k, p, bad)],
-            )
+        if entry.call is None or entry.call(logits, k, p) is _REFUSED:
+            entry.kernel(*args, *entry.ws)  # the first call compiles and records the plan
+            if not entry.planned:
+                entry.planned = True
+                everything = (*args, *entry.ws)
+                entry.call = helion_mlir_backend.prepared_call(
+                    entry.kernel.bind(everything),
+                    everything,
+                    range(3),
+                    lambda *v: _REFUSED,
+                    views=[tuple(logits.shape), tuple(k.shape), tuple(p.shape)],
+                )
+        bad = entry.ws[0]
+        return bad.flatten().nonzero().flatten().tolist() if bad.numpy().any() else []
 
 
 def _require(ok: bool, message: str) -> None:
@@ -338,19 +342,21 @@ def apply_top_k_top_p(
     # Rows padded with -inf to a multiple of 16 logits (-inf is never kept
     # over a finite logit and adds no mass).
     width = -(-vocab // 16) * 16
-    k32 = (torch.full([rows], width, dtype=torch.int32) if k is None
-           else torch.where(k >= vocab, width, k.clamp(min=1)).to(torch.int32).contiguous())
+    if k is None:
+        k32 = torch.full([rows], width, dtype=torch.int32)
+    elif width == vocab:  # k >= vocab is off in the kernel
+        k32 = k.clamp(1, vocab).to(torch.int32).contiguous()
+    else:
+        k32 = torch.where(k >= vocab, width, k.clamp(min=1)).to(torch.int32).contiguous()
     p32 = (torch.ones([rows], dtype=torch.float32) if p is None
            else p.to(torch.float32).contiguous())
-    bad = torch.empty([rows], dtype=torch.int32)
     if width == vocab and logits.is_contiguous():
-        _run(logits, k32, p32, bad)
+        bad = _run(logits, k32, p32)
     else:  # a copy, padded or contiguous, then back into the rows
         work = torch.full([rows, width], float("-inf"))
         work[:, :vocab] = logits
-        _run(work, k32, p32, bad)
+        bad = _run(work, k32, p32)
         logits.copy_(work[:, :vocab])
-    if bad.numpy().any():
-        rows_bad = bad.nonzero().flatten().tolist()
-        raise ValueError(f"logits rows {rows_bad[:8]} hold NaN or +inf; they stay unmasked")
+    if bad:
+        raise ValueError(f"logits rows {bad[:8]} hold NaN or +inf; they stay unmasked")
     return logits
