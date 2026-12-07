@@ -401,6 +401,60 @@ def test_wrappers_refuse_mismatches():
 
 
 @kernel_test
+def test_refusals_are_runtime_errors_as_vllms():
+    """vLLM's checks raise RuntimeError; ours raise an error that is both."""
+    ops = _ops()
+    x, weight, idx = _conv_case()
+    state = torch.randn(4, 96, 3, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="dtype"):
+        ops.causal_conv1d_update(x, state.float(), weight, None, True, idx)
+    # x of another rank is refused before it is transposed.
+    with pytest.raises(RuntimeError, match="transposed"):
+        ops.causal_conv1d_fwd(x[None], weight, None, state, _starts([3]),
+                              idx[:1], torch.zeros(1, dtype=torch.bool), True)
+
+
+@kernel_test
+def test_missing_indices_mean_row_order():
+    """As vLLM's ops: no state indices means row (sequence) b uses slot b,
+    no ``has_initial_state`` means none."""
+    ops = _ops()
+    x, weight, idx = _conv_case()
+    state = torch.randn(4, 96, 3, dtype=torch.bfloat16)
+    s1, s2 = state.clone(), state.clone()
+    out1 = ops.causal_conv1d_update(x, s1, weight, None, True, None)
+    out2 = ops.causal_conv1d_update(x, s2, weight, None, True, idx)
+    assert torch.equal(out1, out2) and torch.equal(s1, s2)
+    xt = torch.randn(5, 96, dtype=torch.bfloat16)
+    starts = _starts([2, 3])
+    s1, s2 = state.clone(), state.clone()
+    out1 = ops.causal_conv1d_fwd(xt.t(), weight, None, s1, starts, None, None, True)
+    out2 = ops.causal_conv1d_fwd(xt.t(), weight, None, s2, starts, idx[:2],
+                                 torch.zeros(2, dtype=torch.bool), True)
+    assert torch.equal(out1, out2) and torch.equal(s1, s2)
+
+
+@kernel_test
+def test_conv_update_vec_converts_as_vllms():
+    """vLLM's argument order (``query_start_loc`` before ``pad_slot_id``,
+    unused); a state or weight of another dtype is converted and the state's
+    update copied back; int64 indices are taken."""
+    ops = _ops()
+    torch.manual_seed(3)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    weight = torch.randn(64, 4, dtype=torch.bfloat16)
+    idx = torch.tensor([1, 2], dtype=torch.int32)
+    state = torch.randn(3, 64, 3, dtype=torch.bfloat16)
+    s_ref = state.clone()
+    out_ref = ops.causal_conv1d_update_vec(x, s_ref, weight, None, "silu", idx, None, 0)
+    s32 = state.float()
+    out = ops.causal_conv1d_update_vec(x, s32, weight.float(), None, "silu", idx.long(), None, 0)
+    assert out.dtype == x.dtype and s32.dtype == torch.float32
+    assert torch.equal(out, out_ref)
+    assert torch.equal(s32, s_ref.float())
+
+
+@kernel_test
 def test_wrappers_after_a_refused_call_and_across_modes():
     """A refused call changes nothing for later ones; calls work inside and
     outside inference mode, in both orders, on the prepared path, and never

@@ -369,9 +369,14 @@ def _no_bias(dim: int, dtype: torch.dtype) -> Tensor:
     return _NO_BIAS[key]
 
 
+class ArgumentError(ValueError, RuntimeError):
+    """A refused argument: a ValueError, and a RuntimeError as vLLM's checks
+    (``TORCH_CHECK``) raise, so callers catching either see it."""
+
+
 def _check(cond: bool, op: str, what: str) -> None:
     if not cond:
-        raise ValueError(f"{op}: {what}")
+        raise ArgumentError(f"{op}: {what}")
 
 
 def _state_view(state: Tensor) -> tuple[Tensor, bool]:
@@ -423,10 +428,11 @@ def _check_conv_args(
 def causal_conv1d_weight_pack(weight: Tensor) -> Tensor:
     """The kernels' layout of a conv weight ``[dim, width]``: ``[width, dim]``,
     contiguous, so a tap's weights of a tile of channels are one load. As
-    vLLM's ``causal_conv1d_weight_pack``: done once when the weight is loaded;
-    an op given the unpacked weight packs it on every call, as vLLM's does."""
+    vLLM's ``causal_conv1d_weight_pack``: done once when the weight is loaded.
+    The ops also read an unpacked ``[dim, width]`` weight in place. Not vLLM's
+    packed layout: the ops refuse vLLM's packed weight (its shape)."""
     if weight.dim() != 2:
-        raise ValueError("causal_conv1d_weight_pack: weight must be [dim, width]")
+        raise ArgumentError("causal_conv1d_weight_pack: weight must be [dim, width]")
     return weight.t().contiguous()
 
 
@@ -447,7 +453,8 @@ def _conv_update_call(x, state, weight, bias, silu, idx, pad, op, accepted=None,
     packed. ``accepted``: vLLM's ``num_accepted_tokens`` (speculative decode)."""
     multi = accepted is not None
     key = (op, x.shape, x.dtype, x.stride(), state.shape, state.stride(), state.dtype,
-           weight.shape, weight.dtype, None if bias is None else bias.shape, bool(silu),
+           weight.shape, weight.stride(), weight.dtype,
+           None if bias is None else (bias.shape, bias.dtype), bool(silu),
            idx.shape, idx.dtype, pad, None if accepted is None else (accepted.shape, accepted.dtype),
            packed)
     entry = _CALLS.get(key)
@@ -526,6 +533,8 @@ def causal_conv1d_update(
     or from ``causal_conv1d_weight_pack`` if ``is_weight_packed``."""
     op = "causal_conv1d_update"
     packed = bool(is_weight_packed)
+    if conv_state_indices is None:  # vLLM: row b uses slot b
+        conv_state_indices = _arange(x.size(0))
     if x.dim() == 3:
         if num_accepted_tokens is None:
             raise RuntimeError(f"{op}: num_accepted_tokens is required for 3D x.")
@@ -550,30 +559,49 @@ def causal_conv1d_update_vec(
     bias: Tensor | None = None,
     activation: str | None = None,
     conv_state_indices: Tensor | None = None,
+    query_start_loc: Tensor | None = None,
     pad_slot_id: int = 0,
 ) -> Tensor:
     """vLLM's ``causal_conv1d_update_cpu`` of the Mamba layers
     (``causal_conv1d_update_cpu_vec``): ``x [batch, dim]`` or ``[batch, dim,
     seqlen]``, tokens in order; ``conv_state [slots, dim, width - 1]`` (any
     layout). Rows whose slot is ``pad_slot_id`` output ``x`` and leave the
-    state alone."""
+    state alone. Arguments in the order of vLLM's op; ``query_start_loc`` is
+    not used (nor by vLLM's op). As vLLM's op: a weight or state of another
+    dtype than x is converted (the state's update copied back), indices of
+    another integer dtype too."""
     op = "causal_conv1d_update_vec"
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"{op}: activation {activation!r}")
     _check(x.dim() in (2, 3), op, "x must be [batch, dim] or [batch, dim, seqlen]")
     if conv_state_indices is None:
         conv_state_indices = _arange(x.size(0))
+    elif conv_state_indices.dtype != torch.int32 and not conv_state_indices.is_floating_point():
+        conv_state_indices = conv_state_indices.to(torch.int32)
+    if weight.dtype != x.dtype:
+        weight = weight.to(x.dtype)
+    state = conv_state if conv_state.dtype == x.dtype else conv_state.to(x.dtype)
     rows = x.unsqueeze(1) if x.dim() == 2 else x.transpose(1, 2)
     out = _conv_update_call(
-        rows, conv_state, weight, bias, activation is not None,
+        rows, state, weight, bias, activation is not None,
         conv_state_indices, int(pad_slot_id), op,
     )
+    if state is not conv_state:
+        conv_state.copy_(state)
     if x.dim() == 2:
         return out.squeeze(1)
     return out.transpose(1, 2) if x.size(2) == 1 else out.transpose(1, 2).contiguous()
 
 
 _ARANGE: dict[int, Tensor] = {}
+_NO_INITIAL_STATE: dict[int, Tensor] = {}
+
+
+def _no_initial_state(n: int) -> Tensor:
+    if n not in _NO_INITIAL_STATE:
+        with torch.inference_mode(False):
+            _NO_INITIAL_STATE[n] = torch.zeros(n, dtype=torch.bool)
+    return _NO_INITIAL_STATE[n]
 
 
 def _arange(n: int) -> Tensor:
@@ -601,9 +629,14 @@ def causal_conv1d_fwd(
     ``causal_conv1d_update``."""
     op = "causal_conv1d_fwd"
     packed = bool(is_weight_packed)
+    _check(x.dim() == 2, op, "x must be the transposed view of a contiguous [tokens, dim]")
+    if cache_indices is None:  # vLLM: sequence s uses slot s
+        cache_indices = _arange(query_start_loc.size(0) - 1)
+    if has_initial_state is None:  # no initial states
+        has_initial_state = _no_initial_state(query_start_loc.size(0) - 1)
     rows = x.t()
-    key = (op, x.shape, x.stride(), x.dtype, weight.shape, weight.dtype,
-           None if bias is None else bias.shape, conv_states.shape, conv_states.stride(),
+    key = (op, x.shape, x.stride(), x.dtype, weight.shape, weight.stride(), weight.dtype,
+           None if bias is None else (bias.shape, bias.dtype), conv_states.shape, conv_states.stride(),
            conv_states.dtype, query_start_loc.shape, query_start_loc.dtype,
            cache_indices.shape, cache_indices.dtype, has_initial_state.shape,
            has_initial_state.dtype, bool(silu_activation), packed)
