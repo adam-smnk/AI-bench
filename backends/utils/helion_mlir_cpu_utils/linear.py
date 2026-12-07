@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import NamedTuple
@@ -16,6 +17,7 @@ from .matmul import matmul
 from .matmul import matmul_prepacked_b
 from .matmul import pack_b_blocked_t
 from .matmul import pack_b_vnni_t
+from .matmul import pad_2d
 from .matmul import prepacked_b_call
 from .matmul import vnni_panel
 from .matmul import whole_row_tiles
@@ -123,11 +125,17 @@ def _combine_biases(biases: tuple[Tensor, ...], x: Tensor) -> Tensor | None:
 
 def _pack_weight(weight: Tensor, rows: int, panel: int | None = None) -> Tensor:
     """``[N, K]`` weight packed for :func:`matmul_prepacked_b` of ``rows`` rows:
-    AMX's VNNI panels for bf16 with an even K (``panel`` columns wide, else
-    :func:`vnni_panel`'s choice), else 32x32 blocks."""
-    if weight.dtype == torch.bfloat16 and not weight.shape[1] % 2:
+    AMX's VNNI panels for bf16 (``panel`` columns wide, else
+    :func:`vnni_panel`'s choice; an odd K gets a zero column), else 32x32
+    blocks."""
+    if weight.dtype == torch.bfloat16:
+        n, k = map(int, weight.shape)
+        if k % 2:
+            # A zero K column: the activation gets one too (copied per call
+            # by the prepared call), so AMX takes whole K pairs.
+            weight = pad_2d(weight.contiguous(), n, k + 1)
+            k += 1
         if panel is None:
-            n, k = map(int, weight.shape)
             panel = vnni_panel(rows, n, k)
         return pack_b_vnni_t(weight, panel)
     return pack_b_blocked_t(weight)
@@ -311,3 +319,153 @@ def linear_affine(
     else:
         call = prepared[2]
     return call(x), cache
+
+
+class _HandleCalls:
+    """The prepared calls of one row count and bias/no-bias of a
+    :class:`PrepackedLinear`, made when first needed: ``plain`` (without
+    bias, or with the padded bias buffer), ``direct`` (a bias read in place).
+    ``whole``: N is whole panels, so a bias can be read in place."""
+
+    __slots__ = (
+        "bias_view",
+        "direct",
+        "direct_bias",
+        "direct_ptr",
+        "lock",
+        "packed",
+        "plain",
+        "whole",
+    )
+
+    def __init__(self, packed: Tensor, n: int) -> None:
+        self.packed = packed
+        self.whole = int(packed.shape[0]) * int(packed.shape[2]) == n
+        self.plain = self.direct = self.direct_bias = self.direct_ptr = None
+        self.bias_view = None
+        self.lock = threading.Lock()
+
+
+class PrepackedLinear:
+    """A constant ``[N, K]`` weight packed for AMX, called as ``h(x, bias=None)``
+    for ``x @ weight.T + bias``: the form of vLLM's ``create_onednn_mm`` handle
+    and ``onednn_mm`` op, with the bias given per call.
+
+    The weight is copied at construction, as vLLM packs it at creation: later
+    changes of the caller's tensor are not seen, and every path (packed calls
+    of any row count, the fallback) uses the same values. Memory: that copy,
+    plus one packed copy per VNNI panel width the row counts choose
+    (:func:`vnni_panel`), plus per row count and bias/no-bias up to two
+    prepared calls (below), each staged one with an activation buffer of at
+    most 256 KiB. Nothing is evicted: a handle is meant for a fixed set of
+    row counts, as a model layer's batch sizes.
+
+    ``x`` is ``[M, K]`` with the weight's K. bf16 runs the packed calls;
+    other dtypes take :func:`matmul` with the weight converted per call.
+    ``bias`` is ``None`` or ``[N]`` of ``x``'s dtype (a broadcast ``[1]`` or
+    another dtype is refused); its current values are used. Where N is whole
+    panels, the first contiguous bias a row count sees is read in place by a
+    prepared call of its own, which keeps a reference to it; that path is
+    taken when the same tensor object comes again with the same storage
+    (in-place changes are seen; after ``bias.data = t`` or ``set_`` the bias
+    takes the copy below). Other biases (a ragged N, another tensor, a
+    strided one) are copied, per call, into a zero-padded buffer of a second
+    prepared call, made when first needed. First calls of a row count hold a
+    handle-wide lock while they pack and compile; later calls don't take it. The result is
+    ``[M, N]``: a view of the first M rows and N columns of a padded result
+    where rows are staged or N isn't a whole panel, keeping that result
+    alive. Calls from several threads on one handle are serialized per
+    prepared call."""
+
+    def __init__(self, weight: Tensor) -> None:
+        if weight.dim() != 2:
+            raise ValueError(f"weight must be [N, K], got {tuple(weight.shape)}")
+        with torch.inference_mode(False):
+            self.weight = weight.detach().clone()
+        self.n, self.k = map(int, weight.shape)
+        self._packed: dict[int, Tensor] = {}
+        self._calls: dict[tuple, _HandleCalls] = {}
+        self._prepare_lock = threading.Lock()
+
+    def _entry(self, x: Tensor, key: tuple) -> _HandleCalls:
+        with self._prepare_lock:
+            if (entry := self._calls.get(key)) is not None:
+                return entry
+            rows = int(x.shape[0])
+            panel = vnni_panel(rows, self.n, self.k + self.k % 2)
+            packed = self._packed.get(panel)
+            if packed is None:
+                packed = self._packed[panel] = _pack_weight(
+                    self.weight.to(dtype=x.dtype, device=x.device), rows, panel
+                )
+            entry = self._calls[key] = _HandleCalls(packed, self.n)
+            return entry
+
+    def _plain(self, entry: _HandleCalls, x: Tensor, has_bias: bool) -> Callable:
+        """The entry's call without bias, or with its padded bias buffer."""
+        with self._prepare_lock:
+            if entry.plain is None:
+                n_pad = int(entry.packed.shape[0]) * int(entry.packed.shape[2])
+                bias_buf = None
+                if has_bias:
+                    # A normal tensor: written per call in and out of
+                    # inference mode. The prepared call reads it through a
+                    # view (N is padded to whole panels here).
+                    with torch.inference_mode(False):
+                        bias_buf = torch.zeros(n_pad, dtype=x.dtype, device=x.device)
+                        entry.bias_view = bias_buf[: self.n]
+                entry.plain = prepacked_b_call(
+                    x.contiguous(), entry.packed, n_pad, bias_buf
+                )
+            return entry.plain
+
+    def _direct(self, entry: _HandleCalls, x: Tensor, bias: Tensor) -> Callable | None:
+        """The entry's call reading ``bias`` (contiguous, N whole panels) in
+        place, if no other bias took the in-place call first, else ``None``.
+        Called only while ``entry.direct`` is unset: the steady calls never
+        take the handle-wide lock, which first calls hold while they pack and
+        compile."""
+        with self._prepare_lock:
+            if entry.direct is None:
+                entry.direct = prepacked_b_call(
+                    x.contiguous(), entry.packed, self.n, bias
+                )
+                entry.direct_ptr = bias.data_ptr()
+                entry.direct_bias = bias
+            return entry.direct if bias is entry.direct_bias else None
+
+    def __call__(self, x: Tensor, bias: Tensor | None = None) -> Tensor:
+        if x.dim() != 2 or int(x.shape[1]) != self.k:
+            raise ValueError(
+                f"x must be [M, {self.k}] for a [{self.n}, {self.k}] weight, "
+                f"got {tuple(x.shape)}"
+            )
+        if bias is not None and (
+            bias.shape != (self.n,) or bias.dtype != x.dtype or bias.device != x.device
+        ):
+            raise ValueError(
+                f"bias must be [{self.n}] of {x.dtype} on {x.device}, got "
+                f"{tuple(bias.shape)} of {bias.dtype} on {bias.device}"
+            )
+        if x.dtype != torch.bfloat16:
+            weight = self.weight.to(dtype=x.dtype, device=x.device)
+            return matmul(x, weight, trans_b=True, bias=bias)
+        key = (int(x.shape[0]), x.dtype, x.device, bias is not None)
+        entry = self._calls.get(key) or self._entry(x, key)
+        if bias is None:
+            out = (entry.plain or self._plain(entry, x, False))(x)
+        elif bias is entry.direct_bias and bias.data_ptr() == entry.direct_ptr:
+            out = entry.direct(x)
+        elif (
+            entry.direct is None
+            and entry.whole
+            and bias.is_contiguous()
+            and (direct := self._direct(entry, x, bias)) is not None
+        ):
+            out = direct(x)
+        else:
+            call = entry.plain or self._plain(entry, x, True)
+            with entry.lock:  # the bias buffer is shared by the entry's calls
+                entry.bias_view.copy_(bias)
+                out = call(x)
+        return out if int(out.shape[1]) == self.n else out[:, : self.n]
