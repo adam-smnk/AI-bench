@@ -93,17 +93,26 @@ def pad_2d(x: Tensor, rows: int, cols: int) -> Tensor:
 @helion.kernel(backend="mlir", config=helion.Config(block_sizes=[32, 32]))
 def _stage_kernel(x: Tensor, stage: Tensor) -> Tensor:
     """``x`` copied into the top-left corner of ``stage``; the rest of
-    ``stage`` is left as it is (zeros, as :func:`prepacked_b_call` allocates
-    it)."""
+    ``stage`` is left as it is."""
     rows, cols = x.shape
     for tr, tc in hl.tile([rows, cols]):
         stage[tr, tc] = x[tr, tc]
     return stage
 
 
-def _stage_call(x: Tensor, stage: Tensor) -> Callable[[Tensor], Tensor]:
-    """``lambda v: _stage_kernel(v, stage)`` for activations like ``x``,
-    natively where the backend allows it."""
+def _stage_copy(x: Tensor, stage: Tensor) -> Callable[[Tensor], object]:
+    """A call copying an activation like ``x`` into ``stage``'s corner: on
+    this thread if the corner is contiguous rows, else by
+    :func:`_stage_kernel`, natively where the backend allows it. A strided
+    copy on this thread made the GEMM reading ``stage`` right after it 5x
+    slower (12 vs 66 us at 32x1024x491; a contiguous copy of the same bytes
+    24 us); the kernel's copy, spread over threads, does not."""
+    m, k = map(int, x.shape)
+    corner = stage[:m, :k]
+    # Contiguous rows: copied on this thread (31x4096 bf16: 58 vs 78 us for
+    # the call with the kernel's copy; 17x128: 12 vs 18).
+    if corner.is_contiguous():
+        return corner.copy_
     bound = _stage_kernel.bind((x, stage))
 
     def call(v: Tensor) -> Tensor:
@@ -111,9 +120,17 @@ def _stage_call(x: Tensor, stage: Tensor) -> Callable[[Tensor], Tensor]:
 
     if _prepared_call is None:
         return call
-    bound(x, stage)  # the native run is recorded by a first call
-    prepared = _prepared_call(bound, (x, stage), [0], call)
-    return call if prepared is None else prepared
+    call(x)  # the native run is recorded by a first call
+    # Both vary: a bound tensor's check would see the stage's version bumps.
+    native = _prepared_call(bound, (x, stage), [0, 1], lambda v, st: bound(v, st))
+    if native is None:
+        return call
+
+    def native_call(v: Tensor) -> object:
+        return native(v, stage)
+
+    return native_call
+
 
 
 @helion.kernel(backend="mlir", config=_PACK_CONFIG)
@@ -1805,6 +1822,12 @@ def matmul_prepacked_b(
     return out4.reshape(m_pad, n_pad)[:m, :n]
 
 
+# Bytes of x up to which a prepared call stages it (copies it on the calling
+# thread into a buffer of whole row tiles): a copy of 256 KiB takes a few
+# microseconds; larger x take the general path, which pads only the rest rows.
+_MAX_STAGE_BYTES = 256 << 10
+
+
 def prepacked_b_call(
     a: Tensor,
     b4: Tensor,
@@ -1852,7 +1875,7 @@ def prepacked_b_call(
         n_pad = panels * panel
         if tile_m is None:
             tile_m = _prepacked_tile_m(m, panels, panel)
-            if m % tile_m or k % 2:
+            if (m % tile_m or k % 2) and m * k * a.element_size() <= _MAX_STAGE_BYTES:
                 # Rows short of a whole tile, or an odd K (a weight packed
                 # with a zero K column, see linear's _pack_weight): each call
                 # copies x into a zeroed buffer of whole 32-row register
@@ -1895,19 +1918,21 @@ def prepacked_b_call(
                 stage3, b4, bias2, scale2, shift2, epilogue, tile_m
             )
             args = (stage3, b4, bias2, scale2, shift2, epilogue, *consts)
-            def gemm() -> Tensor:
-                return bound(*args)
+            def gemm(staged3: Tensor) -> Tensor:
+                return bound(staged3, *args[1:])
 
             if _prepared_call is not None:
-                gemm()  # the native run is recorded by a first call
-                gemm = _prepared_call(bound, args, [], gemm) or gemm
-            copy_in = _stage_call(a, stage)
+                gemm(stage3)  # the native run is recorded by a first call
+                # The stage varies: the copy into it bumps its version, which
+                # a bound tensor's check would take for a changed operand.
+                gemm = _prepared_call(bound, args, [0], gemm) or gemm
+            copy_in = _stage_copy(a, stage)
 
             def staged(x: Tensor) -> Tensor:
                 if x.shape != shape or x.dtype is not dtype or not x.is_contiguous():
                     return general(x)
                 copy_in(x)
-                return gemm().view(m_run, n_pad)[:m, :n]
+                return gemm(stage3).view(m_run, n_pad)[:m, :n]
 
             return staged
         pairs = (m, k // 2, 2)

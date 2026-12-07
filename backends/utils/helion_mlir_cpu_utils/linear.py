@@ -317,3 +317,58 @@ def linear_affine(
     else:
         call = prepared[2]
     return call(x), cache
+
+
+class PrepackedLinear:
+    """A constant bf16 ``[N, K]`` weight packed once, called as
+    ``h(x, bias=None)`` for ``x @ weight.T + bias``: the form of vLLM's
+    ``create_onednn_mm`` handle and ``onednn_mm`` op, with the bias given per
+    call. The weight is copied when packed; later changes of it are not seen
+    (create a new handle). The bias's current values are used on every call.
+
+    Per row count of ``x`` the weight is packed for :func:`vnni_panel`'s panel
+    (packs are shared between row counts of the same panel) and a call is
+    prepared, as :func:`linear` does. The packed weight's zero columns past N
+    run with the rest: the output is a view of the first N columns of the
+    padded result, and a bias is copied into a zero-padded buffer per call.
+    Other dtypes, and inputs that aren't 2-D, take :func:`matmul`."""
+
+    def __init__(self, weight: Tensor) -> None:
+        if weight.dim() != 2:
+            raise ValueError(f"weight must be [N, K], got {tuple(weight.shape)}")
+        self.weight = weight.detach()
+        self.n, self.k = map(int, weight.shape)
+        self._packed: dict[int, Tensor] = {}
+        self._calls: dict[tuple, tuple] = {}
+
+    def _prepare(self, x: Tensor, has_bias: bool) -> tuple:
+        rows = int(x.shape[0])
+        k_even = self.k + self.k % 2
+        panel = vnni_panel(rows, self.n, k_even)
+        packed = self._packed.get(panel)
+        if packed is None:
+            packed = self._packed[panel] = _pack_weight(
+                self.weight.to(dtype=x.dtype, device=x.device), rows, panel
+            )
+        n_pad = int(packed.shape[0]) * int(packed.shape[2])
+        bias_buf = (
+            torch.zeros(n_pad, dtype=x.dtype, device=x.device) if has_bias else None
+        )
+        call = prepacked_b_call(x, packed, n_pad, bias_buf)
+        entry = (call, bias_buf, None if bias_buf is None else bias_buf[: self.n])
+        self._calls[(rows, x.dtype, x.device, has_bias)] = entry
+        return entry
+
+    def __call__(self, x: Tensor, bias: Tensor | None = None) -> Tensor:
+        if x.dtype != torch.bfloat16 or x.dim() != 2 or self.weight.dtype != x.dtype:
+            weight = self.weight.to(dtype=x.dtype, device=x.device)
+            b = None if bias is None else bias.to(dtype=x.dtype, device=x.device)
+            return matmul(x, weight, trans_b=True, bias=b)
+        entry = self._calls.get((int(x.shape[0]), x.dtype, x.device, bias is not None))
+        if entry is None:
+            entry = self._prepare(x, bias is not None)
+        call, _, bias_view = entry
+        if bias_view is not None:
+            bias_view.copy_(bias)
+        out = call(x)
+        return out if int(out.shape[1]) == self.n else out[:, : self.n]
