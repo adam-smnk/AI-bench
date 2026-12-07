@@ -228,3 +228,60 @@ def test_two_threads_on_one_handle(m, n, k):
     for t in threads:
         t.join()
     assert not errors
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    ("m", "n", "k"), [(17, 4096, 256), (1, 256, 128), (17, 1023, 491)]
+)
+def test_threads_with_two_biases(m, n, k):
+    """Test three threads on one row count: one bias read in place (the first
+    contiguous one, where N is whole panels), a second bias copied into the
+    padded buffer, and no bias: each gets its own result, bit for bit."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = _bf16(n, k, seed=20)
+    handle = PrepackedLinear(weight)
+    strided = _bf16(n, 2, seed=23)[:, 0]
+    calls = [
+        (_bf16(m, k, seed=21), _bf16(n, seed=22)),
+        (_bf16(m, k, seed=24), strided),
+        (_bf16(m, k, seed=25), None),
+    ]
+    for x, b in calls:
+        _check(handle, x, weight, b)
+    want = [handle(x, b).clone() for x, b in calls]
+    errors = []
+
+    def worker(i):
+        x, b = calls[i]
+        for _ in range(200):
+            if not torch.equal(handle(x, b), want[i]):
+                errors.append(i)
+                return
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+
+
+@kernel_test
+def test_strided_first_bias_keeps_in_place_path_open():
+    """Test a strided first bias doesn't stop a later contiguous one from
+    being read in place, and both give the right result."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = _bf16(256, 128, seed=26)
+    handle = PrepackedLinear(weight)
+    x = _bf16(3, 128, seed=27)
+    strided = _bf16(256, 2, seed=28)[:, 1]
+    _check(handle, x, weight, strided)
+    contiguous = _bf16(256, seed=29)
+    _check(handle, x, weight, contiguous)
+    entry = next(iter(handle._calls.values()))
+    assert entry.direct_bias is contiguous
+    contiguous.mul_(2)
+    _check(handle, x, weight, contiguous)

@@ -1889,12 +1889,14 @@ def prepacked_b_call(
                 # it is staged into one tile of rows below.
                 tile_m = m
             if (m % tile_m or k % 2) and m * k * a.element_size() <= _MAX_STAGE_BYTES:
-                # Rows short of a whole tile, or an odd K (a weight packed
-                # with a zero K column, see linear's _pack_weight): each call
-                # copies x into a zeroed buffer of whole 32-row register
-                # tiles and even K, kept with the call, and runs on that. A
-                # partial row tile would lower to per-element code; the
-                # general path pads and splits the rows on every call.
+                # One row, rows past 32 short of a whole tile, or an odd K (a
+                # weight packed with a zero K column, see linear's
+                # _pack_weight): each call copies x into a zeroed buffer,
+                # kept with the call, and runs on that: one row into 16 rows,
+                # 2-31 rows as they are (odd K only), more rows into whole
+                # 32-row tiles; K made even. A partial row tile of a grid
+                # would be masked; the general path pads and splits the rows
+                # on every call.
                 if m == 1:
                     m_stage = tile_m = _HALF_TILE_ROWS
                 elif m < 2 * _HALF_TILE_ROWS:
