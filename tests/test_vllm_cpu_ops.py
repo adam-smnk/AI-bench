@@ -114,8 +114,9 @@ def test_greedy_argmax(rows, vocab):
 # fused_gumbel_argmax: vLLM's row loop (csrc/cpu/sampling_kernels.cpp,
 # fused_gumbel_argmax_row) in Python floats, with its two skips: SplitMix64
 # noise in uint64, -log(-log u) in f64, candidates compared as
-# (x - best_x) + g > best_g, the first index on ties. The skips matter only
-# for +inf noise (u rounds to 1), which they judge by 1 - u.
+# (x - best_x) + g > best_g, the first index on ties. The skips judge a
+# token by 1 - u unrounded while its noise uses the rounded u, so they can
+# skip a winner: +inf noise (u rounds to 1), and odd bits >= 2**52.
 _GAMMA, _MASK = 0x9E3779B97F4A7C15, (1 << 64) - 1
 
 
@@ -221,6 +222,17 @@ def test_wrappers_refuse_mismatches():
         ops.fused_gumbel_argmax(torch.randn(2, 8), torch.arange(3))
     with pytest.raises(ValueError):
         ops.fused_gumbel_argmax(torch.randn(2, 8), torch.arange(2, dtype=torch.int32))
+    # Non-tensors, also where a prepared call could exist for the other arguments.
+    with pytest.raises(ValueError):
+        ops.activation("silu_and_mul", torch.empty(3, 4), [[1.0] * 8] * 3)
+    with pytest.raises(ValueError):
+        ops.activation("silu_and_mul", None, x)
+    with pytest.raises(ValueError):
+        ops.fused_gdn_gating(torch.rand(4), a, [0.0] * 4, torch.rand(4).bfloat16())
+    with pytest.raises(ValueError):
+        ops.greedy_argmax([[1.0, 2.0]])
+    with pytest.raises(ValueError):
+        ops.fused_gumbel_argmax([[1.0, 2.0]], torch.arange(1))
 
 
 def _all_ops(seed):
@@ -481,6 +493,34 @@ def test_gumbel_skip_window():
     noskip = [int(torch.argmax(logits[r].double() + torch.tensor(_gumbel_row_noise(int(seeds[r]), 3000))))
               for r in range(len(seeds))]
     assert want == [100, 2100, 100, 0] and noskip == [2999, 2999, 2999, 0]  # the edges are live
+    assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
+    assert ops._gumbel_checked(logits, seeds, exact=True).tolist() == want
+
+
+# NaN logits, as vLLM's loop treats them: a NaN that is the row's first
+# non-(-inf) token wins (every later comparison with it is false); a NaN later
+# never wins. (token, NaN positions, -inf positions, a high logit at 100).
+_NAN_ROWS = [((0,), (), False), ((1500,), (), False), ((2999,), (), True), ((10,), tuple(range(10)), False),
+             ((5, 1030, 2500), (), True)]
+
+
+@kernel_test
+def test_gumbel_nan_logits():
+    """Test rows with NaN logits (first, in the middle, after the best, first
+    after -inf, several) give vLLM's token on the fast and the exact path."""
+    ops = _vllm_ops()
+    torch.manual_seed(2)
+    logits = torch.randn(len(_NAN_ROWS), 3000)
+    for r, (nans, masked, high) in enumerate(_NAN_ROWS):
+        if high:
+            logits[r, 100] = 25.0
+        for t in masked:
+            logits[r, t] = -_INF
+        for t in nans:
+            logits[r, t] = math.nan
+    seeds = torch.tensor([3, -4, 5, 2**40, -(2**50)])
+    want = [_gumbel_row(logits[r], int(seeds[r])) for r in range(len(seeds))]
+    assert want[0] == 0 and want[2] == 100 and want[3] == 10 and want[4] == 100  # vLLM's rule, as above
     assert ops.fused_gumbel_argmax(logits, seeds).tolist() == want
     assert ops._gumbel_checked(logits, seeds, exact=True).tolist() == want
 

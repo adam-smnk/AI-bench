@@ -70,8 +70,8 @@ def _act_kernel(
 
 
 # Up to this many outputs, one tile on one thread: a grid of one tile runs
-# without a parallel region, whose start and join on 64 threads cost more than
-# the work (7 x 512 SiLU: 2.6 us as one tile, 7.1 us as 7 tiles).
+# without a parallel region, whose start and join on many threads cost more
+# than the work at these sizes.
 _ONE_TILE_ELEMENTS = 4096
 
 
@@ -177,7 +177,9 @@ def activation(op: str, out: Tensor, x: Tensor) -> Tensor:
     # and x shape made. It checks every tensor natively (out's shape, dtype,
     # strides, overlap with x) and refuses anything else, which then takes
     # the checked path.
-    entry = _PREPARED.get((op, x.dtype, x.shape))
+    # A non-tensor x or out takes the checked path, which refuses it (ValueError).
+    ok = isinstance(x, Tensor) and isinstance(out, Tensor)
+    entry = _PREPARED.get((op, x.dtype, x.shape)) if ok else None
     if entry is not None and entry.call is not None:
         with entry.lock:
             if entry.call(x, out) is not _REFUSED:
@@ -241,7 +243,9 @@ def fused_gdn_gating(
 ) -> tuple[Tensor, Tensor]:
     """vLLM's ``fused_gdn_gating_cpu``: ``g = -exp(A_log) * softplus(a + dt_bias)``
     (f32) and ``beta = sigmoid(b)`` (b's dtype), both ``[1, tokens, heads]``."""
-    entry = _PREPARED.get(("gating", a.dtype, a.shape))
+    # A non-tensor argument takes the checked path, which refuses it (ValueError).
+    ok = all(isinstance(t, Tensor) for t in (A_log, a, b, dt_bias))
+    entry = _PREPARED.get(("gating", a.dtype, a.shape)) if ok else None
     if entry is not None and entry.call is not None:
         beta = torch.empty([1, *a.shape], dtype=b.dtype)
         with entry.lock:
@@ -324,7 +328,7 @@ def _chunk_buffers(
 
 def greedy_argmax(logits: Tensor) -> Tensor:
     """vLLM's ``greedy_argmax``: the first index of every row's maximum, int64."""
-    entry = _PREPARED.get(("greedy", logits.dtype, logits.shape))
+    entry = _PREPARED.get(("greedy", logits.dtype, logits.shape)) if isinstance(logits, Tensor) else None
     if entry is not None and entry.call is not None:
         with entry.lock:
             out = entry.call(logits)
@@ -465,11 +469,11 @@ def _gumbel_argmax_kernel(
 # (_gumbel_f32: one f32 log for E, one for g, +inf exactly where vLLM's noise
 # is), and only the two best tokens of a chunk by that score get vLLM's
 # exact f64 noise; the better of them is the chunk's. The bound: the f32
-# score's noise differs from the f64 noise by at most D (rounding u or 1 - u
-# to f32 changes E by a relative 2**-24 to 2 * 2**-24, the f32 logs add a
-# few ulp, and g itself is rounded to f32: up to 37 * 2**-24 = 2.2e-6;
-# measured over 2e6 random and 16398 chosen bit patterns: 2.0e-6,
-# temp/vllm-cpu/k1/gumbel/bound3.json). If the exact winner w were not one
+# score's noise differs from the f64 noise by at most D. The rounding terms:
+# rounding u or 1 - u to f32 changes E by a relative 2**-24 to 2 * 2**-24, and
+# rounding g to f32 adds up to 37 * 2**-24 = 2.2e-6; the f32 logs' own errors
+# are not bounded here, only measured (test_gumbel_f32_screen_bound asserts
+# D <= 1e-5 over 16398 chosen bit patterns). If the exact winner w were not one
 # of the f32 top two, its f32 score would be at least the best's minus 2 D
 # and at most the third best's, so s3 >= s1 - 2 D. Hence when the third
 # best is more than _GUMBEL_MARGIN (1e-4 > 2 D) below the best, the exact
@@ -590,8 +594,8 @@ def _gumbel_argmax_fast_kernel(
         row_max = torch.amax(chunk_x, dim=-1, keepdim=True)
         # The row's smallest chunk token, < 0 if a chunk is unsure, goes to
         # its own buffer: combined with the result in one expression,
-        # Helion's Triton code gives INT32_MAX on triton-cpu (temp/vllm-cpu/
-        # k1/triton/phase2.log), where the valid-kernels gate runs it.
+        # Helion's Triton code gave INT32_MAX on triton-cpu, where the
+        # valid-kernels gate runs it.
         unsure[r] = torch.amin(top_id[r, :], dim=-1)
         score = _chunk_total(chunk_x, row_max, top_score[r, :])
         ids = top_id[r, :]
@@ -599,7 +603,8 @@ def _gumbel_argmax_fast_kernel(
         # vLLM skips its winner w if the best before it reaches w's skip
         # score; possible only if some other token's score does: bounded by
         # the best of the other chunks and w's chunk's second best. Also a
-        # result that is no chunk's token (the sentinel of _first_max64).
+        # result that is no token: _first_max64's sentinel, from a NaN score
+        # (no element equals a NaN maximum) in either phase.
         win = ids == best[:, None]
         found = torch.amax(win.to(torch.int32), dim=-1)
         other = torch.amax(torch.where(win, -math.inf, score), dim=-1)
@@ -607,7 +612,7 @@ def _gumbel_argmax_fast_kernel(
         sk = torch.amax(torch.where(win, _chunk_total(chunk_x, row_max, top_skip[r, :]), -math.inf), dim=-1)
         # 1e-9: below vLLM's f64 rounding in that test, it errs to the loop.
         reach = (torch.maximum(other, nxt) >= sk - 1e-9) & (sk != -math.inf)
-        reach = reach | (best < 0) | (found == 0)
+        reach = reach | (best < 0) | (best >= vocab) | (found == 0)
         skipped[r] = reach.to(torch.int32)
         out[r] = best.to(torch.int64)
     return out
@@ -619,7 +624,7 @@ def fused_gumbel_argmax(logits: Tensor, seeds: Tensor) -> Tensor:
     its skips), int64; a row of only -inf gives 0. Rows the kernel can't
     decide exactly (near ties of the f32 screen, +inf noise, a winner vLLM's
     skip test might skip) run vLLM's loop in Python (_vllm_gumbel_row)."""
-    entry = _PREPARED.get(("gumbel", logits.dtype, logits.shape))
+    entry = _PREPARED.get(("gumbel", logits.dtype, logits.shape)) if isinstance(logits, Tensor) else None
     if entry is not None and entry.call is not None:
         with entry.lock:
             out = entry.call(logits, seeds)
