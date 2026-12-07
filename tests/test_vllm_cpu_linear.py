@@ -10,6 +10,7 @@ bias changed between calls. The kernels compile, so these tests run only with
 
 import functools
 import os
+import threading
 
 import pytest
 import torch
@@ -120,3 +121,105 @@ def test_odd_k_layers(rows):
             got, cache = linear_affine(x, layer, scale, shift, cache=cache)
             want = (ref * scale.double() + shift.double()).to(torch.bfloat16)
             torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+
+
+def _bf16(*shape, seed):
+    torch.manual_seed(seed)
+    return torch.randn(shape, dtype=torch.bfloat16)
+
+
+@kernel_test
+def test_k_mismatch_is_refused():
+    """Test an x whose K differs from the weight's is refused, also where
+    both round up to the same packed K (500 against 491)."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    handle = PrepackedLinear(_bf16(1023, 491, seed=4))
+    handle(_bf16(17, 491, seed=5))
+    with pytest.raises(ValueError, match="491"):
+        handle(_bf16(17, 500, seed=6))
+
+
+@kernel_test
+def test_bias_contract():
+    """Test a broadcast [1] bias and a bias of another dtype are refused."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    handle = PrepackedLinear(_bf16(256, 128, seed=7))
+    x = _bf16(17, 128, seed=8)
+    with pytest.raises(ValueError, match="bias"):
+        handle(x, torch.ones(1, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="bias"):
+        handle(x, torch.ones(256, dtype=torch.float32))
+
+
+@kernel_test
+def test_weight_is_copied_at_construction():
+    """Test every row count uses the weight as it was at construction: row
+    counts prepared after an in-place change of the caller's weight (another
+    panel width, the f32 fallback) too."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = _bf16(4096, 256, seed=9)
+    original = weight.clone()
+    handle = PrepackedLinear(weight)
+    _check(handle, _bf16(1, 256, seed=10), original, None)
+    weight.mul_(-2)
+    for rows in (1, 300, 1024):
+        _check(handle, _bf16(rows, 256, seed=rows), original, None)
+    x = _bf16(3, 256, seed=11).float()
+    torch.testing.assert_close(handle(x), x @ original.float().T, atol=1e-3, rtol=1e-3)
+
+
+@kernel_test
+@pytest.mark.parametrize("first_inside", [True, False])
+@pytest.mark.parametrize(
+    ("m", "n", "k"), [(17, 1023, 491), (1, 256, 128), (32, 256, 128)]
+)
+def test_inference_mode_either_order(first_inside, m, n, k):
+    """Test calls prepared in torch.inference_mode() work outside it, and the
+    other way round: the handle's bias buffer and a staged call's activation
+    buffer are written per call. Through linear() too."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+    from helion_mlir_cpu_utils import linear
+
+    weight, bias = _bf16(n, k, seed=12), _bf16(n, seed=13)
+    layer = torch.nn.Linear(k, n).to(torch.bfloat16)
+    handle, cache = PrepackedLinear(weight), None
+    for inside in (first_inside, not first_inside, first_inside):
+        x = _bf16(m, k, seed=14 + inside)
+        mode = torch.inference_mode() if inside else torch.no_grad()
+        with mode:
+            _check(handle, x, weight, bias)
+            got, cache = linear(x, layer, cache=cache)
+            ref = x.double() @ layer.weight.double().T + layer.bias.double()
+            torch.testing.assert_close(got.double(), ref, atol=ATOL, rtol=RTOL)
+
+
+@kernel_test
+@pytest.mark.parametrize(("m", "n", "k"), [(17, 1023, 491), (1, 4096, 4096)])
+def test_two_threads_on_one_handle(m, n, k):
+    """Test two threads calling one handle at once, each with its own x and
+    bias at the same row count (one prepared call, one staging buffer and one
+    bias buffer): each gets its own result, bit for bit."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = _bf16(n, k, seed=15)
+    handle = PrepackedLinear(weight)
+    inputs = [(_bf16(m, k, seed=16 + i), _bf16(n, seed=18 + i)) for i in range(2)]
+    want = [handle(x, b).clone() for x, b in inputs]
+    errors = []
+
+    def worker(i):
+        x, b = inputs[i]
+        for _ in range(300):
+            if not torch.equal(handle(x, b), want[i]):
+                errors.append(i)
+                return
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors

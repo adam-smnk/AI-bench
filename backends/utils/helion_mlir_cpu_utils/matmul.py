@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import os
+import threading
 from typing import TYPE_CHECKING
 from typing import Callable
 
@@ -102,15 +103,11 @@ def _stage_kernel(x: Tensor, stage: Tensor) -> Tensor:
 
 def _stage_copy(x: Tensor, stage: Tensor) -> Callable[[Tensor], object]:
     """A call copying an activation like ``x`` into ``stage``'s corner: on
-    this thread if the corner is contiguous rows, else by
-    :func:`_stage_kernel`, natively where the backend allows it. After a
-    strided copy on this thread the GEMM reading ``stage`` took 66 us at
-    32x1024x491 (12 us on an unchanged stage, 24 after a contiguous copy of
-    the same bytes); with the kernel's copy the whole call takes 36 us."""
+    this thread if the corner is contiguous rows, else (an odd K) by
+    :func:`_stage_kernel`, natively where the backend allows it: the GEMM
+    after it was faster than after a strided copy on this thread."""
     m, k = map(int, x.shape)
     corner = stage[:m, :k]
-    # Contiguous rows: copied on this thread (31x4096 bf16: 58 vs 78 us for
-    # the call with the kernel's copy; 17x128: 12 vs 18).
     if corner.is_contiguous():
         return corner.copy_
     bound = _stage_kernel.bind((x, stage))
@@ -1823,9 +1820,9 @@ def matmul_prepacked_b(
 # Rows of one AMX register tile: an activation of exactly these rows runs
 # unstaged in tiles of its rows.
 _HALF_TILE_ROWS = 16
-# Bytes of x up to which a prepared call stages it (copies it on the calling
-# thread into a buffer of whole row tiles): a copy of 256 KiB takes a few
-# microseconds; larger x take the general path, which pads only the rest rows.
+# Bytes of x up to which a prepared call stages it (copies it into a buffer of
+# whole row tiles, kept with the call); larger x take the general path, which
+# pads only the rest rows.
 _MAX_STAGE_BYTES = 256 << 10
 
 
@@ -1850,7 +1847,15 @@ def prepacked_b_call(
     in-place change through ``.data``, which leaves ``_version`` unchanged,
     is not seen in every layout). Valid while ``OMP_NUM_THREADS`` stays the
     same. ``tile_m`` sets the rows of a bf16 VNNI tile (a multiple of
-    ``BLOCK_M`` dividing ``a``'s rows; e.g. from :func:`whole_row_tiles`)."""
+    ``BLOCK_M`` dividing ``a``'s rows; e.g. from :func:`whole_row_tiles`).
+
+    Without ``tile_m``, bf16 activations of up to ``_MAX_STAGE_BYTES`` whose
+    rows aren't whole tiles (16 rows excepted), or whose K is odd, are
+    staged: each call copies ``x`` into a zeroed buffer of whole 32-row tiles
+    and even K, owned by the prepared call, and the result is a view of the
+    first rows of the tile-row result. Calls on one prepared call are
+    serialized by a lock around the copy and the GEMM; the buffer is a normal
+    tensor, so calls in and out of ``torch.inference_mode()`` both work."""
 
     def general(x: Tensor) -> Tensor:
         return matmul_prepacked_b(x, b4, n, bias, epilogue, scale, shift)
@@ -1877,8 +1882,9 @@ def prepacked_b_call(
         if tile_m is None:
             tile_m = _prepacked_tile_m(m, panels, panel)
             if m == _HALF_TILE_ROWS and not k % 2:
-                # One AMX tile of rows, read in place: 16x4096x4096 23 us,
-                # against 46-52 staged (a 1- or 17-row tile is per element).
+                # One AMX tile of rows, read in place, instead of staged into
+                # 32 rows. Other row counts below 32 (1, 17, ...) as tiles of
+                # their own rows lower to per-element code.
                 tile_m = m
             if (m % tile_m or k % 2) and m * k * a.element_size() <= _MAX_STAGE_BYTES:
                 # Rows short of a whole tile, or an odd K (a weight packed
@@ -1890,9 +1896,12 @@ def prepacked_b_call(
                 m_stage = _round_up(m, BLOCK_M)
                 tile_m = _prepacked_tile_m(m_stage, panels, panel)
                 if m_stage % tile_m == 0 and dtype == torch.bfloat16:
-                    stage = torch.zeros(
-                        (m_stage, k + k % 2), dtype=dtype, device=a.device
-                    )
+                    # Not an inference tensor, so that calls in and out of
+                    # torch.inference_mode() may write it.
+                    with torch.inference_mode(False):
+                        stage = torch.zeros(
+                            (m_stage, k + k % 2), dtype=dtype, device=a.device
+                        )
         elif tile_m <= 0 or tile_m % BLOCK_M:
             raise ValueError(f"tile_m must be a positive multiple of {BLOCK_M}")
         k_even = k + k % 2 if stage is not None else k
@@ -1919,7 +1928,8 @@ def prepacked_b_call(
         scale2 = panels2(_affine_vector(scale, n, n, a))
         shift2 = panels2(_affine_vector(shift, n, n, a))
         if stage is not None:
-            stage3 = stage.view(m_run, k_even // 2, 2)
+            with torch.inference_mode(False):
+                stage3 = stage.view(m_run, k_even // 2, 2)
             bound, consts = _prepacked_bound(
                 stage3, b4, bias2, scale2, shift2, epilogue, tile_m
             )
@@ -1931,13 +1941,21 @@ def prepacked_b_call(
             if _prepared_call is not None:
                 gemm(stage3)  # the native run is recorded by a first call
                 gemm = _prepared_call(bound, args, [0], gemm) or gemm
-            copy_in = _stage_copy(a, stage)
+            with torch.inference_mode(False):
+                copy_in = _stage_copy(a, stage)
+            # The stage is shared by every call of this prepared call: one
+            # call at a time writes and reads it.
+            lock = threading.Lock()
 
             def staged(x: Tensor) -> Tensor:
                 if x.shape != shape or x.dtype is not dtype or not x.is_contiguous():
                     return general(x)
-                copy_in(x)
-                return gemm(stage3).view(m_run, n_pad)[:m, :n]
+                with lock:
+                    copy_in(x)
+                    out = gemm(stage3)
+                # The first m rows of a result of whole row tiles: the view
+                # keeps all of them alive.
+                return out.view(m_run, n_pad)[:m, :n]
 
             return staged
         pairs = (m, k // 2, 2)
