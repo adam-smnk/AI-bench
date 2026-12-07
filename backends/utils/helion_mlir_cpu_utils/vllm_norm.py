@@ -30,7 +30,7 @@ from torch import Tensor
 
 from .kernels import per_config
 
-_DTYPES = (torch.bfloat16, torch.float32)
+_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 @per_config(backend="mlir")
