@@ -45,8 +45,8 @@ from torch import Tensor
 
 # 256 lanes (16 zmm accumulators) for the passes with one accumulator, so
 # that enough independent adds are in flight. 16 lanes for the passes with
-# two: wider, a loop with two vector accumulators inside a `while` was
-# several times slower than with one.
+# two vector accumulators inside a `while`: a workaround for how the backend
+# lowers wider ones.
 _CHUNK = 256
 _PAIR_CHUNK = 16
 

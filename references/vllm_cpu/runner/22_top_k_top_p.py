@@ -3,7 +3,9 @@
 Per row, top-k keeps the logits at least the k-th largest one (all of a tie at
 it); k at least the vocab size keeps the row. Top-p then drops, among those,
 the logits whose cumulative softmax mass (over the kept logits) in ascending
-order is at most 1 - p, all but the largest; p 1 keeps them all. The others
+order is at most 1 - p, all but the largest; with p 1 that drops only
+logits whose probability is 0 in f64 (more than about 745 below the
+largest), which vLLM's kernel and the Helion kernel keep. The others
 become -inf. Of a tie at the top-p boundary, the first ones by position
 stay, as in vLLM's kernel.
 

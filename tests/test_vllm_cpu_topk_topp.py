@@ -151,18 +151,45 @@ def test_tiny_p_on_a_tied_maximum_keeps_one(p_value):
     assert out[0, 0] == 0 and out[1, 0] == 0 and out[2, 5] == x[2, 5]
 
 
+# Chunks of 256, 128 (vocab 151936) and 16 (vocab 48); the value early, in
+# the last tile, or alone among -inf; with k and p, and with p only.
+NAN_CASES = [
+    (1024, 17, "kp"),
+    (1024, 1023, "p"),
+    (151936, 151935, "kp"),
+    (151936, 5000, "p"),
+    (48, 47, "kp"),
+    (48, 3, "p"),
+]
+
+
+@pytest.mark.parametrize("vocab,pos,which", NAN_CASES)
 @pytest.mark.parametrize("value", [float("nan"), INF])
-def test_nan_and_plus_inf_rows_raise(value):
+def test_nan_and_plus_inf_rows_raise(value, vocab, pos, which):
     """A row with a NaN or +inf stays as it is and the call raises; the
     other rows are masked."""
     op = _op()
-    x, k, p = _inputs(4, 1024, seed=8)
-    x[2, 17] = value
+    x, k, p = _inputs(4, vocab, seed=8)
+    x[2, pos] = value
+    kk = torch.full([4], 5) if "k" in which else None
     out = x.clone()
     with pytest.raises(ValueError, match="NaN or \\+inf"):
-        op(out, torch.full([4], 5), p)
+        op(out, kk, p)
     assert torch.equal(out[2].nan_to_num(), x[2].nan_to_num())
-    assert ((out[[0, 1, 3]] != -INF).sum(-1) <= 5).all()
+    others = out[[0, 1, 3]] != -INF
+    if kk is not None:
+        assert (others.sum(-1) <= 5).all()
+    _check(others, _definition(x[[0, 1, 3]], kk if kk is None else kk[[0, 1, 3]], p[[0, 1, 3]]), True)
+
+
+def test_p_one_keeps_logits_that_underflow():
+    """p = 1 is off, as in vLLM's kernel, even for logits whose probability
+    is 0 in f64 (the sort-based reference drops those)."""
+    op = _op()
+    x = torch.zeros(2, 256)
+    x[:, 1:] = -800.0
+    out = op(x.clone(), None, torch.ones(2))
+    assert torch.equal(out, x)
 
 
 def test_top_k_over_the_float_range():
