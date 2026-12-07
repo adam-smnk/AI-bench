@@ -79,6 +79,7 @@ def _exp_bf16(x: Tensor) -> Tensor:
 
 
 ROWS_TARGET = 64  # rows per prefill work item (swept 32/64/128 on EMR: 64 best overall)
+T_DOT = False  # dev switch (probe A/B): f32 QK as mk,kn over K^T
 SPLIT_BALANCED = True  # dev switch (probe A/B): KV split chunks by the total work
 SPLIT_MIN_BLOCKS = 2
 SPLIT_MAX = 32
@@ -147,6 +148,7 @@ def _paged_attention(
     k_scale: hl.constexpr,
     v_scale: hl.constexpr,
     k_cols: hl.constexpr,
+    t_dot: hl.constexpr,
 ) -> Tensor:
     """``q`` is the query viewed ``[T * H, D]``; ``kc`` ``[NB, HK, RK, BS]`` holds a
     block's K transposed in rows ``k_row0...+D``, ``vc`` ``[NB, HK, RV, D]`` its V in
@@ -223,6 +225,8 @@ def _paged_attention(
             s = hl.zeros([rows, BS], dtype=torch.float32)
             if k_cols:  # K blocks [D, BS]
                 s = s + _dot_nn(qt, kt, vnni)
+            elif t_dot:  # K blocks [BS, D], f32: as a product with K^T (dev switch)
+                s = s + torch.einsum("mk,kn->mn", qt, kt.permute(1, 0))
             else:  # K blocks [BS, D]
                 s = s + _dot_nt(qt, kt, vnni)
             s = s * scale
@@ -726,6 +730,7 @@ def attention_with_kv_cache(
             hl.constexpr(float(k_scale) if fp8 else 1.0),
             hl.constexpr(float(v_scale) if fp8 else 1.0),
             hl.constexpr(k_cols),
+            hl.constexpr(T_DOT and not vnni and not k_cols),
         )
         if out is not output:
             output.copy_(out)
