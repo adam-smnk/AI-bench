@@ -102,6 +102,10 @@ def test_greedy_argmax(rows, vocab):
     torch.manual_seed(0)
     logits = torch.randn(rows, vocab)
     logits[0, vocab // 3] = logits[0, vocab - 1] = 1e3  # a tie: the first wins
+    if rows > 1:
+        logits[1, vocab - 2] = math.nan  # a NaN wins, as in torch.argmax
+    if rows > 2:
+        logits[2] = -math.inf  # all -inf: the first
     got = _vllm_ops().greedy_argmax(logits)
     assert got.dtype == torch.int64
     assert torch.equal(got, logits.double().argmax(dim=-1))

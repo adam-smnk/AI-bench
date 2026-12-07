@@ -185,6 +185,8 @@ def _greedy_argmax_kernel(
         out[r] = best.to(torch.int64)
 
 
+# The kernel's chunk: the buffers have a column per chunk of this size, so the
+# config's block size may not be smaller.
 _GREEDY_CHUNK = 4096
 
 
@@ -192,8 +194,10 @@ def greedy_argmax(logits: Tensor) -> Tensor:
     """vLLM's ``greedy_argmax``: the first index of every row's maximum, int64."""
     rows, vocab = logits.shape
     chunks = (vocab + _GREEDY_CHUNK - 1) // _GREEDY_CHUNK
-    top = torch.empty([rows, chunks], dtype=torch.float32, device=logits.device)
-    top_id = torch.empty([rows, chunks], dtype=torch.int32, device=logits.device)
+    # Filled so that entries no chunk writes lose: the kernel's chunk is its
+    # block size, which other configs (and reference mode) change.
+    top = torch.full([rows, chunks], -math.inf, device=logits.device)
+    top_id = torch.full([rows, chunks], 2**31 - 1, dtype=torch.int32, device=logits.device)
     out = torch.empty([rows], dtype=torch.int64, device=logits.device)
     args = (logits, top, top_id, out)
     _call(_greedy_argmax_kernel, ("greedy", logits.dtype, logits.shape), args, ())
