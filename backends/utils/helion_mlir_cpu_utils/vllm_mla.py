@@ -319,7 +319,9 @@ def mla_extend(
         hl.constexpr(float(logit_cap)),
         hl.constexpr(v_col),
         hl.constexpr(ve_col),
-        hl.constexpr(32),
+        # Chunks of 64: the extend kernel compiled in 68 s with 32 (24.6 s with 16,
+        # 15.6 s with 64; LLVM instruction selection, not root-caused).
+        hl.constexpr(64),
         hl.constexpr(True),
     )
     if out is not o_extend:

@@ -141,6 +141,7 @@ def _paged_attention(
     fp8: hl.constexpr,
     k_scale: hl.constexpr,
     v_scale: hl.constexpr,
+    k_cols: hl.constexpr,
 ) -> Tensor:
     """``q`` is the query viewed ``[T * H, D]``; ``kc`` ``[NB, HK, RK, BS]`` holds a
     block's K transposed in rows ``k_row0...+D``, ``vc`` ``[NB, HK, RV, D]`` its V in
@@ -183,7 +184,16 @@ def _paged_attention(
         acc = hl.zeros([rows, D], dtype=torch.float32)
         for j in hl.grid(kb0, kb1):
             blk = bt[req, j]
-            if fp8 > 0:
+            if fp8 > 0 and not k_cols:
+                kf = _fp8_decode(kc[blk, hk, k_row0 : k_row0 + BS, :].to(torch.int32), fp8) * k_scale
+                vf = _fp8_decode(vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.int32), fp8) * v_scale
+                if vnni:
+                    kt = kf.to(q.dtype)
+                    v = vf.to(q.dtype)
+                else:
+                    kt = kf
+                    v = vf
+            elif fp8 > 0:
                 # fp8 bytes to f32 (times the scales), then the dots' type.
                 kf = _fp8_decode(kc[blk, hk, k_row0 : k_row0 + D, :].to(torch.int32), fp8) * k_scale
                 vf = _fp8_decode(vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.int32), fp8) * v_scale
@@ -193,6 +203,12 @@ def _paged_attention(
                 else:
                     kt = kf
                     v = vf
+            elif not k_cols and vnni:
+                kt = kc[blk, hk, k_row0 : k_row0 + BS, :]
+                v = vc[blk, hk, v_row0 : v_row0 + BS, :]
+            elif not k_cols:
+                kt = kc[blk, hk, k_row0 : k_row0 + BS, :].to(torch.float32)
+                v = vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.float32)
             elif vnni:
                 kt = kc[blk, hk, k_row0 : k_row0 + D, :]
                 v = vc[blk, hk, v_row0 : v_row0 + BS, :]
@@ -200,7 +216,10 @@ def _paged_attention(
                 kt = kc[blk, hk, k_row0 : k_row0 + D, :].to(torch.float32)
                 v = vc[blk, hk, v_row0 : v_row0 + BS, :].to(torch.float32)
             s = hl.zeros([rows, BS], dtype=torch.float32)
-            s = s + _dot_nn(qt, kt, vnni)
+            if k_cols:  # K blocks [D, BS]
+                s = s + _dot_nn(qt, kt, vnni)
+            else:  # K blocks [BS, D]
+                s = s + _dot_nt(qt, kt, vnni)
             s = s * scale
             if softcap > 0.0:
                 s = softcap * torch.tanh(s * (1.0 / softcap))
@@ -363,12 +382,24 @@ def _transposed_view(base: Tensor, row0: int, bs: int) -> tuple[Tensor, int] | N
     return base.view(nb, hk, rows * d // bs, bs), row0 * d // bs
 
 
-def _cache_base(key_cache: Tensor, value_cache: Tensor) -> tuple[Tensor, Tensor, int, int]:
-    """Contiguous views to read K (transposed blocks ``[.., RK, BS]``) and V
-    (``[.., RV, D]``) from, and the rows where a block's K and V start in them."""
+def _k_cols(isa: str) -> bool:
+    """Whether the ISA's cache layout stores K blocks column-major (all but AMX)."""
+    return isa != "amx"
+
+
+def _cache_base(
+    key_cache: Tensor, value_cache: Tensor, k_cols: bool
+) -> tuple[Tensor, Tensor, int, int]:
+    """Contiguous views to read K (transposed blocks ``[.., RK, BS]`` with
+    ``k_cols``, else ``[.., RK, D]``) and V (``[.., RV, D]``) from, and the rows
+    where a block's K and V start in them."""
     bs = key_cache.size(2)
     k = _rows_view(key_cache)
     v = _rows_view(value_cache)
+    if not k_cols:
+        if k is not None and v is not None:
+            return k[0], v[0], k[1], v[1]
+        return key_cache.contiguous(), value_cache.contiguous(), 0, 0
     if k is not None and v is not None:
         kt = _transposed_view(*k, bs)
         if kt is not None:
@@ -389,8 +420,9 @@ def reshape_and_cache(
     kv_cache_dtype: str = "auto",
 ) -> None:
     """Writes ``key``/``value`` ``[T, HK, D]`` into the caches ``[NB, HK, BS, D]``
-    at ``slot_mapping`` (vLLM's ``cpu_attn_reshape_and_cache``; ``isa`` doesn't
-    change this module's layout)."""
+    at ``slot_mapping`` (vLLM's ``cpu_attn_reshape_and_cache``). The layout follows
+    ``isa`` as vLLM's does: ``"amx"`` keeps K row-major (AMX reads it so), other
+    ISAs store it column-major (vLLM's ``vec`` layout)."""
     if kv_cache_dtype not in _FP8_KINDS:
         raise NotImplementedError(f"kv_cache_dtype={kv_cache_dtype!r}")
     fp8 = _FP8_KINDS[kv_cache_dtype]
@@ -412,13 +444,23 @@ def reshape_and_cache(
     # Row windows of contiguous tensors are written in place (a strided view would be
     # copied in and out whole); other views go through a contiguous copy.
     k = _rows_view(key_cache)
-    kt = _transposed_view(*k, bs) if k is not None else None
-    if kt is not None:
-        _write_cols_kernel()(key, kt[0], slots, hl.constexpr(bs), hl.constexpr(kt[1]), *kq)
+    if not _k_cols(isa):
+        if k is not None:
+            _write_kernel()(key, k[0], slots, hl.constexpr(bs), hl.constexpr(k[1]), *kq)
+        else:
+            tmp = key_cache.contiguous()
+            _write_kernel()(key, tmp, slots, hl.constexpr(bs), hl.constexpr(0), *kq)
+            key_cache.copy_(tmp)
     else:
-        tmp = key_cache.contiguous()
-        _write_cols_kernel()(key, tmp.view(nb, hk, d, bs), slots, hl.constexpr(bs), hl.constexpr(0), *kq)
-        key_cache.copy_(tmp)
+        kt = _transposed_view(*k, bs) if k is not None else None
+        if kt is not None:
+            _write_cols_kernel()(key, kt[0], slots, hl.constexpr(bs), hl.constexpr(kt[1]), *kq)
+        else:
+            tmp = key_cache.contiguous()
+            _write_cols_kernel()(
+                key, tmp.view(nb, hk, d, bs), slots, hl.constexpr(bs), hl.constexpr(0), *kq
+            )
+            key_cache.copy_(tmp)
     v = _rows_view(value_cache)
     if v is not None:
         _write_kernel()(value, v[0], slots, hl.constexpr(bs), hl.constexpr(v[1]), *vq)
@@ -443,6 +485,7 @@ class AttentionPlan:
     nsplit: int
     work: Tensor
     tok: Tensor
+    isa: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     buffers: dict = field(default_factory=dict, repr=False)
 
@@ -503,6 +546,7 @@ def get_scheduler_metadata(
         nsplit=1,
         work=torch.empty(0, _FIELDS, dtype=torch.int32),
         tok=torch.empty(0, 2, dtype=torch.int32),
+        isa=isa,
     )
     plan.buffers["spec"] = (qsl, kvl, flags, enable_kv_split)
     if block_size is not None:
@@ -626,9 +670,16 @@ def attention_with_kv_cache(
         if plan.buffers.get("block_size") != bs:
             _plan_items(plan, bs)
         obuf, mbuf, lbuf = _scratch(plan, query.dtype)
-        kc, vc, k_row0, v_row0 = _cache_base(key_cache, value_cache)
+        k_cols = _k_cols(plan.isa)
+        kc, vc, k_row0, v_row0 = _cache_base(key_cache, value_cache, k_cols)
         q2 = query.reshape(t * h, d)
-        vnni = query.dtype == torch.bfloat16 and d % 2 == 0 and bs % 2 == 0
+        # AMX (bf16, VNNI) dots for the amx ISA, for items of 2 rows or more: one row
+        # lowers to slow code (5x the time of 4 rows; f32 vector dots are faster).
+        rows = plan.q_tile * (h // hk)
+        vnni = (
+            plan.isa == "amx" and query.dtype == torch.bfloat16 and d % 2 == 0 and bs % 2 == 0
+            and rows >= 2
+        )
         use_alibi = alibi_slopes is not None
         use_sink = s_aux is not None
         slopes = alibi_slopes.to(torch.float32).contiguous() if use_alibi else _dummy(torch.float32)
@@ -662,6 +713,7 @@ def attention_with_kv_cache(
             hl.constexpr(fp8),
             hl.constexpr(float(k_scale) if fp8 else 1.0),
             hl.constexpr(float(v_scale) if fp8 else 1.0),
+            hl.constexpr(k_cols),
         )
         if out is not output:
             output.copy_(out)
