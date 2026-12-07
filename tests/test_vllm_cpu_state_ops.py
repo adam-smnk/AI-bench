@@ -112,6 +112,26 @@ def test_conv_update_vec(dim, width, has_bias, silu):
 
 
 @kernel_test
+@pytest.mark.parametrize("sd_layout", [False, True])
+def test_conv_update_packed_weight(sd_layout):
+    """A weight packed once (``causal_conv1d_weight_pack``) gives what the
+    unpacked one does, in both state layouts."""
+    torch.manual_seed(0)
+    x = torch.randn(4, 200, dtype=torch.bfloat16)
+    weight = torch.randn(200, 4, dtype=torch.bfloat16)
+    bias = torch.randn(200, dtype=torch.bfloat16)
+    idx = torch.tensor([3, 0, 5, 1], dtype=torch.int32)
+    state = _sd_state(6, 200, 4) if sd_layout else torch.randn(6, 200, 3, dtype=torch.bfloat16)
+    twin = state.clone()
+    packed = _ops().causal_conv1d_weight_pack(weight)
+    assert packed.shape == (4, 200) and packed.is_contiguous()
+    out = _ops().causal_conv1d_update(x, state, packed, bias, True, idx, is_weight_packed=True)
+    ref = _ops().causal_conv1d_update(x, twin, weight, bias, True, idx)
+    assert torch.equal(out, ref)
+    assert torch.equal(state, twin)
+
+
+@kernel_test
 def test_conv_update_vec_pad_slot():
     """A row at the pad slot outputs x and leaves every state alone."""
     torch.manual_seed(0)
@@ -124,6 +144,104 @@ def test_conv_update_vec_pad_slot():
     assert torch.equal(out[1], x[1])
     _close(out, out64, 5e-2, 1e-2)
     assert torch.equal(state, state64)
+
+
+def _multi64(x, state, weight, bias, idx, accepted, silu):
+    """vLLM's _ref_causal_conv1d_update_cpu_multi in f64: the history starts at
+    column accepted - 1; the state keeps its columns from accepted on, then x."""
+    state = state.clone()
+    batch, tokens, dim = x.shape
+    length = state.size(2)
+    out = torch.empty(x.shape, dtype=torch.float64)
+    for i in range(batch):
+        slot, offset = int(idx[i]), int(accepted[i]) - 1
+        seq = x[i].double().t()
+        window = torch.cat([state[slot, :, offset:offset + 3].double(), seq], dim=1)
+        y = F.conv1d(window[None], weight.double()[:, None],
+                     None if bias is None else bias.double(), groups=dim)[0]
+        out[i] = (F.silu(y) if silu else y).t()
+        keep = state[slot, :, offset + 1:offset + 1 + length - tokens]
+        state[slot] = torch.cat([keep, x[i].t().to(state.dtype)], dim=1)
+    return out, state
+
+
+# vLLM's test_causal_conv1d_update_cpu_multi_token_matches_python shapes.
+@kernel_test
+@pytest.mark.parametrize(
+    "batch, tokens, accepted, has_bias, silu",
+    [(1, 1, [1], True, True), (4, 4, [1, 2, 3, 4], False, True), (4, 16, [16, 10, 5, 1], True, False)],
+)
+def test_conv_update_multi_token(batch, tokens, accepted, has_bias, silu):
+    """Speculative decode: 3D x with num_accepted_tokens, slot-major state of
+    tokens + 2 columns; output within 1e-2 of f64, state exact."""
+    torch.manual_seed(0)
+    dim = 96
+    x = torch.rand(batch, tokens, dim, dtype=torch.bfloat16)
+    weight = torch.rand(dim, 4, dtype=torch.bfloat16)
+    bias = torch.rand(dim, dtype=torch.bfloat16) if has_bias else None
+    idx = torch.arange(batch - 1, -1, -1, dtype=torch.int32)
+    acc = torch.tensor(accepted, dtype=torch.int32)
+    state = _sd_state(batch, dim, tokens + 3)
+    out64, state64 = _multi64(x, state, weight, bias, idx, acc, silu)
+    out = _ops().causal_conv1d_update(x, state, weight, bias, silu, idx, num_accepted_tokens=acc)
+    _close(out, out64, 1e-2, 1e-2)
+    assert torch.equal(state, state64)
+
+
+@kernel_test
+def test_conv_update_multi_token_refuses_bad_counts():
+    """Counts outside [1, seqlen] are refused, as by vLLM."""
+    x = torch.zeros(1, 16, 96, dtype=torch.bfloat16)
+    state = _sd_state(1, 96, 19)
+    for n in (0, 17):
+        with pytest.raises(RuntimeError, match="num_accepted_tokens must be in.*seqlen"):
+            _ops().causal_conv1d_update(
+                x, state, torch.zeros(96, 4, dtype=torch.bfloat16), None, True,
+                torch.tensor([0], dtype=torch.int32), num_accepted_tokens=torch.tensor([n], dtype=torch.int32),
+            )
+
+
+@kernel_test
+def test_conv_update_wide_state():
+    """A slot-major state wider than width - 1: the first width - 1 columns as
+    with a narrow one, the rest untouched."""
+    torch.manual_seed(0)
+    x = torch.rand(3, 128, dtype=torch.bfloat16)
+    weight = torch.rand(128, 4, dtype=torch.bfloat16)
+    idx = torch.tensor([2, 0, 1], dtype=torch.int32)
+    narrow = _sd_state(3, 128, 4)
+    wide = _sd_state(3, 128, 9)
+    wide[:, :, :3].copy_(narrow)
+    wide[:, :, 3:].fill_(7)
+    out_n = _ops().causal_conv1d_update(x, narrow, weight, None, True, idx)
+    out_w = _ops().causal_conv1d_update(x, wide, weight, None, True, idx)
+    assert torch.equal(out_w, out_n)
+    assert torch.equal(wide[:, :, :3], narrow)
+    assert (wide[:, :, 3:] == 7).all()
+
+
+@kernel_test
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_conv_update_vec_tokens_and_padding(dtype):
+    """vLLM's test_causal_conv1d_update_with_batch_gather: 3 tokens a row,
+    slot-major states, width 3, padded rows at the null slot 0."""
+    torch.manual_seed(0)
+    dim, width = 2064, 3
+    x = torch.randn(8, 3, dim, dtype=dtype).transpose(1, 2)
+    state = torch.randn(30, width - 1, dim, dtype=dtype).transpose(1, 2)
+    weight = torch.randn(dim, width, dtype=dtype)
+    idx = torch.tensor([5, 17, 2, 0, 0, 0, 0, 0], dtype=torch.int32)
+    before = state.clone()
+    out = _ops().causal_conv1d_update_vec(x, state, weight, None, "silu", idx, pad_slot_id=0)
+    expected = x.double().clone()
+    for r in range(3):
+        slot = int(idx[r])
+        seq = torch.cat([before[slot].double(), x[r].double()], dim=1)
+        expected[r] = F.silu(F.conv1d(seq[None], weight.double()[:, None], groups=dim)[0, :, -3:])
+        before[slot] = seq[:, -(width - 1):].to(dtype)
+    atol, rtol = (5e-2, 1e-2) if dtype == torch.bfloat16 else (1e-3, 3e-4)
+    _close(out, expected, atol, rtol)
+    assert torch.equal(state, before)
 
 
 # --- causal conv1d, prefill -----------------------------------------------------------------
@@ -268,7 +386,7 @@ def test_wrappers_refuse_mismatches():
         ops.causal_conv1d_update(x, state, weight, None, True, idx.long())
     with pytest.raises(ValueError, match="width - 1"):
         ops.causal_conv1d_update(x, state[..., :2], weight, None, True, idx)
-    with pytest.raises(ValueError, match="2D"):
+    with pytest.raises(RuntimeError, match="num_accepted_tokens is required"):
         ops.causal_conv1d_update(x[:, None], state, weight, None, True, idx)
     with pytest.raises(ValueError, match="transposed"):
         ops.causal_conv1d_fwd(x.t().contiguous(), weight, None, state, _starts([3]),
