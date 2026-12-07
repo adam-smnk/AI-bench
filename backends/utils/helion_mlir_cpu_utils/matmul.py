@@ -1822,6 +1822,9 @@ def matmul_prepacked_b(
     return out4.reshape(m_pad, n_pad)[:m, :n]
 
 
+# Rows of one AMX register tile: an activation of exactly these rows runs
+# unstaged in tiles of its rows.
+_HALF_TILE_ROWS = 16
 # Bytes of x up to which a prepared call stages it (copies it on the calling
 # thread into a buffer of whole row tiles): a copy of 256 KiB takes a few
 # microseconds; larger x take the general path, which pads only the rest rows.
@@ -1875,6 +1878,10 @@ def prepacked_b_call(
         n_pad = panels * panel
         if tile_m is None:
             tile_m = _prepacked_tile_m(m, panels, panel)
+            if m == _HALF_TILE_ROWS and not k % 2:
+                # One AMX tile of rows, read in place: 16x4096x4096 23 us,
+                # against 46-52 staged (a 1- or 17-row tile is per element).
+                tile_m = m
             if (m % tile_m or k % 2) and m * k * a.element_size() <= _MAX_STAGE_BYTES:
                 # Rows short of a whole tile, or an odd K (a weight packed
                 # with a zero K column, see linear's _pack_weight): each call
@@ -1897,6 +1904,7 @@ def prepacked_b_call(
             or k_even % 2
             or panel % BLOCK_N
             or m_run % tile_m
+            or (tile_m % BLOCK_M and tile_m != m_run)
             or 2 * pairs_b != _round_up(k_even, 2 * _PANEL_PAIRS)
             or _round_up(n, panel) != n_pad
         ):
