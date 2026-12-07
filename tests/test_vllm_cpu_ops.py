@@ -235,6 +235,22 @@ def test_wrappers_inference_mode_both_orders(first_inference):
 
 
 @kernel_test
+def test_wrappers_take_native_calls():
+    """Test every op's second call of a shape goes through a native prepared
+    call (when the native extension is there)."""
+    from helion_mlir_backend._compiler import native
+
+    _all_ops(0)
+    _all_ops(1)
+    if native.module() is None:
+        pytest.skip("no native extension")
+    ops = _vllm_ops()
+    kinds = {key[0] for key, entry in ops._PREPARED.items()
+             if type(entry.call).__name__ == "PreparedRun"}
+    assert {"silu_and_mul", "gating", "greedy", "gumbel"} <= kinds
+
+
+@kernel_test
 def test_wrappers_two_threads():
     """Test two threads calling the same ops on their own inputs."""
     import threading
@@ -295,5 +311,5 @@ def test_odd_first_call_keeps_native_path():
     ops.activation("gelu_quick", out, x)
     torch.testing.assert_close(out.double(), want, atol=1e-5, rtol=1.3e-6)
     if native.module() is not None:
-        _, call = ops._PREPARED[("gelu_quick", x.dtype, x.shape, out.dtype, out.shape)]
-        assert type(call).__name__ == "PreparedRun"
+        entry = ops._PREPARED[("gelu_quick", x.dtype, x.shape)]
+        assert type(entry.call).__name__ == "PreparedRun"
