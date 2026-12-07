@@ -7,8 +7,10 @@ included, as vLLM's sort-based reference does); then top-p keeps, among
 those, every logit whose softmax mass strictly above it is below p. The rest
 become -inf. k >= vocab disables top-k for a row, p >= 1 top-p.
 
-Both thresholds come from a bisection per row over full passes of the row
-(it stays in L2 between passes), not from a sort:
+Both thresholds come from a bisection per row over passes of the row (it
+stays in L2 between passes), not from a sort. The first pass also keeps the
+largest logit of every chunk of the row, so that a pass skips the chunks
+that can't hold a logit above the midpoint:
 - top-k on the value, counting logits at least the midpoint, until exactly k
   are, or no float lies between the bracket's ends (then the k-th value has
   ties, which stay);
@@ -44,11 +46,12 @@ _PAIR_CHUNK = 16
 
 
 def topk_topp_body(
-    logits: Tensor, k: Tensor, p: Tensor, ws: Tensor
+    logits: Tensor, k: Tensor, p: Tensor, ws: Tensor, cmx: Tensor, emx: Tensor
 ) -> None:
     """``logits [workers, per, vocab]``: worker w masks rows ``[w, :]`` one by
-    one, with ``ws[w]`` as its workspace. vocab is a multiple of both block
-    sizes."""
+    one, with ``ws[w]`` (exp per logit), ``cmx[w]`` (largest logit per chunk)
+    and ``emx[w]`` (largest exp per chunk) as its workspace. vocab is a
+    multiple of both block sizes."""
     workers, per, vocab = logits.shape
     blk = hl.register_block_size(vocab)
     pair = hl.register_block_size(vocab)
@@ -57,33 +60,29 @@ def topk_topp_body(
             r = it.begin
             kr = k[w, r]
             pr = p[w, r]
-            # The largest logit and the smallest finite one.
-            mx = hl.full([pair], float("-inf"), dtype=torch.float32)
-            mn = hl.full([pair], float("inf"), dtype=torch.float32)
-            for v in hl.tile(vocab, block_size=pair):
+            mx = hl.full([blk], float("-inf"), dtype=torch.float32)
+            mn = hl.full([blk], float("inf"), dtype=torch.float32)
+            for v in hl.tile(vocab, block_size=blk):
                 x = logits[w, r, v]
+                cmx[w, v.id] = x.amax()
                 mx = torch.maximum(mx, x)
                 mn = torch.minimum(mn, torch.where(x > float("-inf"), x, float("inf")))
             top = mx.amax()
             lo = torch.minimum(mn.amin(), top)
             tk = lo
             if kr < vocab:
-                # c(t) = #{x >= t}; c(lo) >= k > c(hi) while searching.
+                # c(t) = #{x >= t}: c(lo) >= k while searching; a pass counts
+                # only the chunks whose largest logit reaches the midpoint.
+                # If k ties at the largest logit, lo ends just below it.
                 hi = top
                 c_lo = hl.zeros([], dtype=torch.int64) + vocab
-                ch = hl.zeros([blk], dtype=torch.int32)
-                for v in hl.tile(vocab, block_size=blk):
-                    hit = logits[w, r, v] >= hi
-                    ch = ch + hit.to(torch.int32)
-                go = ch.sum() < kr
-                lo = torch.where(go, lo, hi)
+                go = hl.zeros([], dtype=torch.int64) < 1
                 while go:
                     mid = lo + (hi - lo) * 0.5
-                    cm = hl.zeros([blk], dtype=torch.int32)
+                    c = hl.zeros([], dtype=torch.int64)
                     for v in hl.tile(vocab, block_size=blk):
-                        hit = logits[w, r, v] >= mid
-                        cm = cm + hit.to(torch.int32)
-                    c = cm.sum()
+                        if cmx[w, v.id] >= mid:
+                            c = c + (logits[w, r, v] >= mid).to(torch.int64).sum()
                     up = c >= kr
                     lo = torch.where(up, mid, lo)
                     hi = torch.where(up, hi, mid)
@@ -95,39 +94,59 @@ def topk_topp_body(
                 zs = hl.zeros([blk], dtype=torch.float32)
                 for v in hl.tile(vocab, block_size=blk):
                     x = logits[w, r, v]
-                    keep = x >= tk
-                    e = torch.where(keep, torch.exp(x - top), 0.0)
+                    e = torch.where(x >= tk, torch.exp(x - top), 0.0)
                     ws[w, v] = e
+                    emx[w, v.id] = e.amax()
                     zs = zs + e
                 target = pr * zs.sum()
-                # g(t) = mass of e > t: g(elo) >= target > g(ehi);
-                # n = #{e > t}. Stop with one value in (elo, ehi].
                 elo = hl.zeros([], dtype=torch.float32)
                 ehi = hl.zeros([], dtype=torch.float32) + 1.0
                 n_hi = hl.zeros([], dtype=torch.int64)
-                nl = hl.zeros([blk], dtype=torch.int32)
+                n_lo = hl.zeros([], dtype=torch.int64)
                 for v in hl.tile(vocab, block_size=blk):
-                    hit = ws[w, v] > elo
-                    nl = nl + hit.to(torch.int32)
-                n_lo = nl.sum()
+                    if emx[w, v.id] > elo:
+                        n_lo = n_lo + (ws[w, v] > elo).to(torch.int64).sum()
+                # g(t) = mass of e > t: g(elo) >= target > g(ehi);
+                # n = #{e > t}. Stop with one value in (elo, ehi]. After a
+                # top-k, a pass reads only the chunks with an e above the
+                # midpoint; else all, with 16-lane accumulators.
                 pgo = n_lo - n_hi > 1
-                while pgo:
-                    mid = elo + (ehi - elo) * 0.5
-                    gm = hl.zeros([pair], dtype=torch.float32)
-                    nm = hl.zeros([pair], dtype=torch.int32)
-                    for v in hl.tile(vocab, block_size=pair):
-                        e = ws[w, v]
-                        hit = e > mid
-                        gm = gm + torch.where(hit, e, 0.0)
-                        nm = nm + hit.to(torch.int32)
-                    up = gm.sum() >= target
-                    n = nm.sum()
-                    elo = torch.where(up, mid, elo)
-                    n_lo = torch.where(up, n, n_lo)
-                    ehi = torch.where(up, ehi, mid)
-                    n_hi = torch.where(up, n_hi, n)
-                    nxt = elo + (ehi - elo) * 0.5
-                    pgo = (n_lo - n_hi > 1) & (nxt > elo) & (nxt < ehi)
+                if kr < vocab:
+                    while pgo:
+                        mid = elo + (ehi - elo) * 0.5
+                        g = hl.zeros([], dtype=torch.float32)
+                        n = hl.zeros([], dtype=torch.int64)
+                        for v in hl.tile(vocab, block_size=blk):
+                            if emx[w, v.id] > mid:
+                                e = ws[w, v]
+                                hit = e > mid
+                                g = g + torch.where(hit, e, 0.0).sum()
+                                n = n + hit.to(torch.int64).sum()
+                        up = g >= target
+                        elo = torch.where(up, mid, elo)
+                        n_lo = torch.where(up, n, n_lo)
+                        ehi = torch.where(up, ehi, mid)
+                        n_hi = torch.where(up, n_hi, n)
+                        nxt = elo + (ehi - elo) * 0.5
+                        pgo = (n_lo - n_hi > 1) & (nxt > elo) & (nxt < ehi)
+                else:
+                    while pgo:
+                        mid = elo + (ehi - elo) * 0.5
+                        gm = hl.zeros([pair], dtype=torch.float32)
+                        nm = hl.zeros([pair], dtype=torch.int32)
+                        for v in hl.tile(vocab, block_size=pair):
+                            e = ws[w, v]
+                            hit = e > mid
+                            gm = gm + torch.where(hit, e, 0.0)
+                            nm = nm + hit.to(torch.int32)
+                        up = gm.sum() >= target
+                        n = nm.sum()
+                        elo = torch.where(up, mid, elo)
+                        n_lo = torch.where(up, n, n_lo)
+                        ehi = torch.where(up, ehi, mid)
+                        n_hi = torch.where(up, n_hi, n)
+                        nxt = elo + (ehi - elo) * 0.5
+                        pgo = (n_lo - n_hi > 1) & (nxt > elo) & (nxt < ehi)
                 for v in hl.tile(vocab, block_size=blk):
                     x = logits[w, r, v]
                     logits[w, r, v] = torch.where(ws[w, v] > elo, x, float("-inf"))
@@ -147,7 +166,7 @@ class _Entry:
     """A shape's kernel, its prepared native call and its workspace, used
     under ``lock``: two threads may call with the same shape."""
 
-    def __init__(self, kernel: helion.Kernel, ws: Tensor) -> None:
+    def __init__(self, kernel: helion.Kernel, ws: tuple[Tensor, ...]) -> None:
         self.kernel = kernel
         self.ws = ws
         self.lock = threading.Lock()
@@ -161,7 +180,9 @@ _REFUSED = object()
 
 
 def _entry(workers: int, per: int, vocab: int) -> _Entry:
-    key = (workers, per, vocab)
+    # helion.kernel in the key: tests swap it for reference mode and for
+    # Helion's own code generation.
+    key = (workers, per, vocab, helion.kernel)
     entry = _ENTRIES.get(key)
     if entry is None:
         with _ENTRIES_LOCK:
@@ -174,7 +195,10 @@ def _entry(workers: int, per: int, vocab: int) -> _Entry:
                     static_shapes=True,
                     config=helion.Config(block_sizes=[chunk, min(_PAIR_CHUNK, chunk)]),
                 )
-                entry = _ENTRIES[key] = _Entry(kernel, torch.empty(workers, vocab))
+                chunks = vocab // chunk
+                ws = (torch.empty(workers, vocab), torch.empty(workers, chunks),
+                      torch.empty(workers, chunks))
+                entry = _ENTRIES[key] = _Entry(kernel, ws)
     return entry
 
 
@@ -199,10 +223,10 @@ def _run_block(logits: Tensor, k: Tensor, p: Tensor, workers: int, per: int) -> 
     with entry.lock:
         if entry.call is not None and entry.call(logits, k, p) is not _REFUSED:
             return
-        entry.kernel(*args, entry.ws)  # the first call compiles and records the plan
+        entry.kernel(*args, *entry.ws)  # the first call compiles and records the plan
         if not entry.planned:
             entry.planned = True
-            everything = (*args, entry.ws)
+            everything = (*args, *entry.ws)
             entry.call = helion_mlir_backend.prepared_call(
                 entry.kernel.bind(everything),
                 everything,

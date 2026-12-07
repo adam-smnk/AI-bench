@@ -93,7 +93,8 @@ def test_minus_inf_entries():
     x[3, :500] = -INF
     for kk, pp in ((k, None), (None, p), (k, p)):
         out = op(x.clone(), kk, pp)
-        _check(out != -INF, _definition(x, kk, pp), pp is not None)
+        # A -inf logit kept is still -inf in the output.
+        _check(out != -INF, _definition(x, kk, pp) & (x > -INF), pp is not None)
 
 
 def test_ties_at_kth_value_stay():
