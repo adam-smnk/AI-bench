@@ -14,8 +14,10 @@ head_size`` (full rotary); partial rotary is refused."""
 
 from __future__ import annotations
 
+import threading
+
 import helion.language as hl
-import helion_mlir_backend  # noqa: F401
+import helion_mlir_backend
 from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
@@ -57,10 +59,17 @@ def _rope_heads_kernel(
         out4[t, h, 1, :] = (x2 * c + x1 * s).to(out4.dtype)
 
 
-def _tiles(tokens: int, heads: int) -> tuple[int, int]:
+# Up to this many elements of q (or k), one tile: no parallel region, whose
+# start costs more than such work (as in vllm_norm).
+_ONE_TILE_ELEMENTS = 16384
+
+
+def _tiles(tokens: int, heads: int, head_size: int = 0) -> tuple[int, int]:
     """Whole rows of heads per tile when tokens are many (one gather of cos/sin
     per token serves every head); few tokens: one head per tile so threads
-    get work."""
+    get work; tiny grids: one tile."""
+    if tokens * heads * head_size <= _ONE_TILE_ELEMENTS and head_size:
+        return 1 << max(0, tokens - 1).bit_length(), 1 << max(0, heads - 1).bit_length()
     threads = max(1, torch.get_num_threads())
     bt = 1
     while bt < 8 and tokens >= 2 * bt * threads:
@@ -85,6 +94,74 @@ def _check(qkv, positions, cache, q_heads, kv_heads, head_size):
         raise TypeError("positions: int64 or int32")
 
 
+@per_config(backend="mlir")
+def _rope_qk_kernel(
+    x4: Tensor,
+    positions: Tensor,
+    cache3: Tensor,
+    qw: Tensor,
+    kw: Tensor,
+    oq: Tensor,
+    ok: Tensor,
+    q_heads: hl.constexpr,
+    eps: hl.constexpr,
+    norm: hl.constexpr,
+) -> None:
+    # q and k in one call from the whole qkv: x4 [T, Hq + 2 Hkv, 2, half]
+    # (contiguous; k heads read at h + q_heads: strided views of q or k as
+    # arguments would leave the native call path, k6 probe rope_refuse1),
+    # cache3 [P, 2, half], qw / kw [2, half], oq [T, Hq, 2, half],
+    # ok [T, Hkv, 2, half].
+    tokens = x4.shape[0]
+    half = x4.shape[3]
+    kv_heads = ok.shape[1]
+    hl.specialize(half)
+    for t, h in hl.tile([tokens, q_heads]):
+        cos = cache3[positions[t], 0, :].to(torch.float32)[:, None, :]
+        sin = cache3[positions[t], 1, :].to(torch.float32)[:, None, :]
+        x1 = x4[t, h, 0, :].to(torch.float32)
+        x2 = x4[t, h, 1, :].to(torch.float32)
+        if norm:
+            ms = ((x1 * x1).sum(-1, keepdim=True) + (x2 * x2).sum(-1, keepdim=True)) * (
+                0.5 / half
+            )
+            r = torch.rsqrt(ms + eps)
+            x1 = x1 * r * qw[0, :].to(torch.float32)[None, None, :]
+            x2 = x2 * r * qw[1, :].to(torch.float32)[None, None, :]
+        oq[t, h, 0, :] = (x1 * cos - x2 * sin).to(oq.dtype)
+        oq[t, h, 1, :] = (x2 * cos + x1 * sin).to(oq.dtype)
+    for tk, hk in hl.tile([tokens, kv_heads]):
+        kcos = cache3[positions[tk], 0, :].to(torch.float32)[:, None, :]
+        ksin = cache3[positions[tk], 1, :].to(torch.float32)[:, None, :]
+        kx1 = x4[tk, hk.index + q_heads, 0, :].to(torch.float32)
+        kx2 = x4[tk, hk.index + q_heads, 1, :].to(torch.float32)
+        if norm:
+            kms = ((kx1 * kx1).sum(-1, keepdim=True) + (kx2 * kx2).sum(-1, keepdim=True)) * (
+                0.5 / half
+            )
+            kr = torch.rsqrt(kms + eps)
+            kx1 = kx1 * kr * kw[0, :].to(torch.float32)[None, None, :]
+            kx2 = kx2 * kr * kw[1, :].to(torch.float32)[None, None, :]
+        ok[tk, hk, 0, :] = (kx1 * kcos - kx2 * ksin).to(ok.dtype)
+        ok[tk, hk, 1, :] = (kx2 * kcos + kx1 * ksin).to(ok.dtype)
+
+
+class _Entry:
+    __slots__ = ("call", "lock", "ones")
+
+    def __init__(self, call, ones) -> None:
+        self.call, self.lock, self.ones = call, threading.Lock(), ones
+
+
+_REFUSED = object()
+_PREPARED: dict[tuple, _Entry] = {}
+_PREPARE_LOCK = threading.Lock()
+
+
+def _refused(*_: object) -> object:
+    return _REFUSED
+
+
 def qk_norm_rope(
     qkv: Tensor,
     positions: Tensor,
@@ -99,29 +176,75 @@ def qk_norm_rope(
     """``q, k`` of ``qkv.split([q, kv, kv])`` after per-head RMSNorm (if weights
     are given) and NeoX RoPE at ``positions``: new ``[tokens, heads * head_size]``
     tensors in qkv's dtype. Positions must be in ``[0, max_position)`` (as vLLM's
-    ``index_select``, out of range is undefined here: not checked per call)."""
+    ``index_select``, out of range is undefined here: not checked per call).
+
+    The first call of a form (dtype, tokens, heads, head size, cache shape,
+    norm, eps) runs the kernel and records a native prepared call; later calls
+    of the form take it (qkv, positions, the cache, the weights and the outputs
+    vary; anything it refuses takes the checked path). Without it, the
+    kernel's own call path costs ~40 us per call at T = 1 against ~8 us for the
+    prepared call (k6 probe rope_cost2)."""
+    norm = q_weight is not None
+    key = (qkv.dtype, tuple(qkv.shape), q_heads, kv_heads, head_size,
+           tuple(cos_sin_cache.shape), positions.dtype, norm, eps)
+    entry = _PREPARED.get(key)
+    if entry is not None and entry.call is not None:
+        q = torch.empty((qkv.shape[0], q_heads * head_size), dtype=qkv.dtype)
+        k = torch.empty((qkv.shape[0], kv_heads * head_size), dtype=qkv.dtype)
+        qw = q_weight if norm else entry.ones
+        kw = k_weight if norm else entry.ones
+        with entry.lock:
+            if entry.call(qkv, positions, cos_sin_cache, qw, kw, q, k) is not _REFUSED:
+                return q, k
+    return _rope_checked(qkv, positions, cos_sin_cache, q_heads, kv_heads, head_size,
+                         q_weight, k_weight, eps, key)
+
+
+def _rope_checked(qkv, positions, cos_sin_cache, q_heads, kv_heads, head_size,
+                  q_weight, k_weight, eps, key):
     _check(qkv, positions, cos_sin_cache, q_heads, kv_heads, head_size)
-    tokens = qkv.shape[0]
-    half = head_size // 2
-    q = output_pool.empty((tokens, q_heads * head_size), dtype=qkv.dtype, device=qkv.device)
-    k = output_pool.empty((tokens, kv_heads * head_size), dtype=qkv.dtype, device=qkv.device)
-    if tokens == 0:
-        return q, k
-    x4 = qkv.contiguous().view(tokens, q_heads + 2 * kv_heads, 2, half)
-    cache3 = cos_sin_cache.to(qkv.dtype).contiguous().view(-1, 2, half)
     norm = q_weight is not None
     if norm != (k_weight is not None):
         raise ValueError("q_weight and k_weight: both or neither")
-    ones = None
-    qw = (q_weight if norm else (ones := torch.ones(head_size))).float().view(2, half)
-    kw = (k_weight if norm else ones).float().view(2, half)
-    for x, w, out, heads in (
-        (x4[:, :q_heads], qw, q, q_heads),
-        (x4[:, q_heads : q_heads + kv_heads], kw, k, kv_heads),
-    ):
-        kern = _rope_heads_kernel(_tiles(tokens, heads))
-        kern(x, positions, cache3, w, out.view(tokens, heads, 2, half),
-             hl.constexpr(float(eps)), hl.constexpr(norm))
+    if norm and (q_weight.shape != (head_size,) or k_weight.shape != (head_size,)):
+        raise ValueError("q_weight / k_weight: [head_size]")
+    tokens = qkv.shape[0]
+    half = head_size // 2
+    q = torch.empty((tokens, q_heads * head_size), dtype=qkv.dtype)
+    k = torch.empty((tokens, kv_heads * head_size), dtype=qkv.dtype)
+    if tokens == 0:
+        return q, k
+    plain = qkv.is_contiguous() and cos_sin_cache.is_contiguous() and (
+        cos_sin_cache.dtype == qkv.dtype)
+    qkv_c = qkv.contiguous()
+    x4 = qkv_c.view(tokens, q_heads + 2 * kv_heads, 2, half)
+    cache3 = cos_sin_cache.to(qkv.dtype).contiguous().view(-1, 2, half)
+    pos = positions.contiguous()
+    ones = torch.ones(head_size, dtype=qkv.dtype)
+    if norm:
+        qw = q_weight.contiguous()
+        kw = k_weight.contiguous().to(qw.dtype)
+    else:
+        qw = kw = ones
+    args = (x4, pos, cache3, qw.view(2, half), kw.view(2, half),
+            q.view(tokens, q_heads, 2, half), k.view(tokens, kv_heads, 2, half))
+    bound = (hl.constexpr(q_heads), hl.constexpr(float(eps)), hl.constexpr(norm))
+    kern = _rope_qk_kernel(
+        _tiles(tokens, q_heads, head_size) + _tiles(tokens, kv_heads, head_size))
+    with _PREPARE_LOCK:
+        kern(*args, *bound)
+        if plain and key not in _PREPARED and (not norm or (
+                q_weight.is_contiguous() and k_weight.is_contiguous()
+                and q_weight.dtype == k_weight.dtype)):
+            everything = (*args, *bound)
+            # The caller's tensors as they are: qkv, the cache, the weights and
+            # the outputs stand for the kernel's views of them.
+            views = [tuple(qkv.shape), None, tuple(cos_sin_cache.shape), (head_size,),
+                     (head_size,), (tokens, q_heads * head_size),
+                     (tokens, kv_heads * head_size)]
+            call = helion_mlir_backend.prepared_call(
+                kern.bind(everything), everything, range(len(args)), _refused, views=views)
+            _PREPARED[key] = _Entry(call, ones)
     return q, k
 
 
