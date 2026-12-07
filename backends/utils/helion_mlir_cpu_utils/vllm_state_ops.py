@@ -355,7 +355,7 @@ def causal_conv1d_fwd(
            "x must be the transposed view of a contiguous [tokens, dim]")
     rows = x.t()
     seqs = cache_indices.size(0)
-    _check_conv_args(op, rows[:seqs], conv_states, weight, bias, cache_indices)
+    _check_conv_args(op, rows[:1].expand(seqs, -1), conv_states, weight, bias, cache_indices)
     _check(query_start_loc.shape == (seqs + 1,) and query_start_loc.dtype == torch.int32,
            op, "query_start_loc must be int32 [batch + 1]")
     _check(has_initial_state.shape == (seqs,) and has_initial_state.dtype == torch.bool,

@@ -1,0 +1,82 @@
+# One decode step of Gated DeltaNet (Qwen3-Next) with its gating, one token
+# per request: g = -exp(A_log) softplus(a + dt_bias), beta = sigmoid(b), q and
+# k L2-normalized, and the delta rule on state[indices[r]] (f32, in place).
+# vLLM's CPU op fused_sigmoid_gating_delta_rule_update_cpu (sgl-kernels/fla.cpp);
+# its tests use batch 1-5, heads (2, 4) and (4, 4), head dims 32 and 64.
+inputs:
+  q:
+    shape: [1, BATCH, QK_HEADS, K]
+    dtype: inherit
+  k:
+    shape: [1, BATCH, QK_HEADS, K]
+    dtype: inherit
+  v:
+    shape: [1, BATCH, V_HEADS, V]
+    dtype: inherit
+  a:
+    shape: [BATCH, V_HEADS]
+    dtype: inherit
+  b:
+    shape: [BATCH, V_HEADS]
+    dtype: inherit
+  A_log:
+    shape: [V_HEADS]
+    dtype: float32
+  dt_bias:
+    shape: [V_HEADS]
+    dtype: inherit
+  state:
+    shape: [SLOTS, V_HEADS, K, V]
+    dtype: float32
+    inplace: true
+  indices:
+    shape: [BATCH]
+    dtype: int32
+    range: [0, SLOTS]
+    distinct: true
+
+ci:
+  - params: [q, k, v, a, b, A_log, dt_bias, state, indices]
+    dtype: float32
+    dims:
+      - BATCH: 3
+        QK_HEADS: 2
+        V_HEADS: 4
+        K: 32
+        V: 32
+        SLOTS: 5
+      - BATCH: 2
+        QK_HEADS: 2
+        V_HEADS: 6
+        K: 64
+        V: 48
+        SLOTS: 2
+
+bench-cpu:
+  - params: [q, k, v, a, b, A_log, dt_bias, state, indices]
+    dtype: bfloat16
+    dims:
+      # vLLM's CPU kernel test shape.
+      - BATCH: 5
+        QK_HEADS: 4
+        V_HEADS: 4
+        K: 64
+        V: 32
+        SLOTS: 5
+      # Qwen3-Next-80B: 16 query/key heads, 32 value heads, dims 128; decode
+      # steps of 1 and 64 requests.
+      - BATCH: 1
+        QK_HEADS: 16
+        V_HEADS: 32
+        K: 128
+        V: 128
+        SLOTS: 8
+      - BATCH: 64
+        QK_HEADS: 16
+        V_HEADS: 32
+        K: 128
+        V: 128
+        SLOTS: 256
+    atol: 1.e-2
+    rtol: 1.e-2
+    mem_bytes: "BATCH*V_HEADS*K*V*4*2 + BATCH*(2*QK_HEADS*K + V_HEADS*V*2 + 2*V_HEADS)*2"

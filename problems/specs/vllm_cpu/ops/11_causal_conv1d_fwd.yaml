@@ -1,0 +1,68 @@
+# Prefill of the depthwise causal conv, bias and SiLU, over sequences of the
+# step: sequence s is x[starts[s]:starts[s + 1]], convolved after
+# conv_state[slots[s]] if has_initial_state[s], else after zeros; its last
+# WIDTH - 1 inputs become that state (in place). Rows of x after the last
+# sequence are not part of the step. vLLM's CPU op causal_conv1d_fwd_cpu
+# (sgl-kernels/conv.cpp); its tests use dim 128, width 4, lengths 1 to 257.
+inputs:
+  x:
+    shape: [TOKENS, DIM]
+    dtype: inherit
+  weight:
+    shape: [DIM, 4]
+    dtype: inherit
+  bias:
+    shape: [DIM]
+    dtype: inherit
+  conv_state:
+    shape: [SLOTS, DIM, 3]
+    dtype: inherit
+    inplace: true
+  starts:
+    shape: ["SEQS + 1"]
+    dtype: int32
+    range: [0, "TOKENS / SEQS + 1"]
+    inits: [offsets]
+  slots:
+    shape: [SEQS]
+    dtype: int32
+    range: [0, SLOTS]
+    distinct: true
+  has_initial_state:
+    shape: [SEQS]
+    dtype: bool
+
+ci:
+  - params: [x, weight, bias, conv_state, starts, slots, has_initial_state]
+    dtype: float32
+    dims:
+      - TOKENS: 7
+        SEQS: 1
+        DIM: 128
+        SLOTS: 2
+      - TOKENS: 200
+        SEQS: 5
+        DIM: 48
+        SLOTS: 9
+      - TOKENS: 300
+        SEQS: 2
+        DIM: 128
+        SLOTS: 2
+
+bench-cpu:
+  - params: [x, weight, bias, conv_state, starts, slots, has_initial_state]
+    dtype: bfloat16
+    dims:
+      # vLLM's CPU kernel test shape (dim 128), and a Qwen3-Next-80B prefill
+      # chunk (conv dim 8192).
+      - TOKENS: 512
+        SEQS: 2
+        DIM: 128
+        SLOTS: 4
+      - TOKENS: 2048
+        SEQS: 4
+        DIM: 8192
+        SLOTS: 16
+    atol: 1.e-2
+    rtol: 1.e-2
+    mem_bytes: "TOKENS*DIM*2*2 + SEQS*DIM*3*2*2"
