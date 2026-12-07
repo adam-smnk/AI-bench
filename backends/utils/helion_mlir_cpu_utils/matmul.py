@@ -103,10 +103,10 @@ def _stage_kernel(x: Tensor, stage: Tensor) -> Tensor:
 def _stage_copy(x: Tensor, stage: Tensor) -> Callable[[Tensor], object]:
     """A call copying an activation like ``x`` into ``stage``'s corner: on
     this thread if the corner is contiguous rows, else by
-    :func:`_stage_kernel`, natively where the backend allows it. A strided
-    copy on this thread made the GEMM reading ``stage`` right after it 5x
-    slower (12 vs 66 us at 32x1024x491; a contiguous copy of the same bytes
-    24 us); the kernel's copy, spread over threads, does not."""
+    :func:`_stage_kernel`, natively where the backend allows it. After a
+    strided copy on this thread the GEMM reading ``stage`` took 66 us at
+    32x1024x491 (12 us on an unchanged stage, 24 after a contiguous copy of
+    the same bytes); with the kernel's copy the whole call takes 36 us."""
     m, k = map(int, x.shape)
     corner = stage[:m, :k]
     # Contiguous rows: copied on this thread (31x4096 bf16: 58 vs 78 us for
@@ -121,7 +121,6 @@ def _stage_copy(x: Tensor, stage: Tensor) -> Callable[[Tensor], object]:
     if _prepared_call is None:
         return call
     call(x)  # the native run is recorded by a first call
-    # Both vary: a bound tensor's check would see the stage's version bumps.
     native = _prepared_call(bound, (x, stage), [0, 1], lambda v, st: bound(v, st))
     if native is None:
         return call
@@ -130,7 +129,6 @@ def _stage_copy(x: Tensor, stage: Tensor) -> Callable[[Tensor], object]:
         return native(v, stage)
 
     return native_call
-
 
 
 @helion.kernel(backend="mlir", config=_PACK_CONFIG)
@@ -1926,13 +1924,12 @@ def prepacked_b_call(
                 stage3, b4, bias2, scale2, shift2, epilogue, tile_m
             )
             args = (stage3, b4, bias2, scale2, shift2, epilogue, *consts)
+
             def gemm(staged3: Tensor) -> Tensor:
                 return bound(staged3, *args[1:])
 
             if _prepared_call is not None:
                 gemm(stage3)  # the native run is recorded by a first call
-                # The stage varies: the copy into it bumps its version, which
-                # a bound tensor's check would take for a changed operand.
                 gemm = _prepared_call(bound, args, [0], gemm) or gemm
             copy_in = _stage_copy(a, stage)
 

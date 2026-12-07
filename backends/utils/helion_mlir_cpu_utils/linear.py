@@ -124,8 +124,9 @@ def _combine_biases(biases: tuple[Tensor, ...], x: Tensor) -> Tensor | None:
 
 def _pack_weight(weight: Tensor, rows: int, panel: int | None = None) -> Tensor:
     """``[N, K]`` weight packed for :func:`matmul_prepacked_b` of ``rows`` rows:
-    AMX's VNNI panels for bf16, an odd K with a zero column (``panel`` columns wide, else
-    :func:`vnni_panel`'s choice), else 32x32 blocks."""
+    AMX's VNNI panels for bf16 (``panel`` columns wide, else
+    :func:`vnni_panel`'s choice; an odd K gets a zero column), else 32x32
+    blocks."""
     if weight.dtype == torch.bfloat16:
         n, k = map(int, weight.shape)
         if k % 2:

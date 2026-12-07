@@ -94,3 +94,29 @@ def test_other_inputs_take_the_general_path():
     _check(handle, torch.randn((5, 15), dtype=torch.bfloat16), weight, None)
     got = handle(x.float())
     torch.testing.assert_close(got, x.float() @ weight.float().T, atol=1e-4, rtol=1e-4)
+
+
+@kernel_test
+@pytest.mark.parametrize("rows", [5, 16, 300])
+def test_odd_k_layers(rows):
+    """Test linear and linear_affine with an odd K, now packed as VNNI with a
+    zero K column: staged (few rows) and on the general path (many rows)."""
+    from helion_mlir_cpu_utils import linear
+    from helion_mlir_cpu_utils import linear_affine
+
+    torch.manual_seed(3)
+    layer = torch.nn.Linear(15, 70).to(torch.bfloat16)
+    scale = torch.randn(70, dtype=torch.bfloat16)
+    shift = torch.randn(70, dtype=torch.bfloat16)
+    x = torch.randn((rows, 15), dtype=torch.bfloat16)
+    ref = x.double() @ layer.weight.double().T + layer.bias.double()
+    with torch.no_grad():
+        cache = None
+        for _ in range(2):
+            got, cache = linear(x, layer, cache=cache)
+            torch.testing.assert_close(got.double(), ref, atol=ATOL, rtol=RTOL)
+        cache = None
+        for _ in range(2):
+            got, cache = linear_affine(x, layer, scale, shift, cache=cache)
+            want = (ref * scale.double() + shift.double()).to(torch.bfloat16)
+            torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
