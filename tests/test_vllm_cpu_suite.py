@@ -257,12 +257,15 @@ class TestSpecsAndReferences:
         for problem in PROBLEMS:
             _, spec = _load(problem)
             variants = ai_hc.expand_variants(spec["ci"])
-            assert any(v[ai_hc.VKey.DIMS]["ROWS"] % 2 == 1 for v in variants)
+            # The rows: ROWS, or the ops' batch or tokens.
+            dims = variants[0][ai_hc.VKey.DIMS]
+            rows = next(k for k in ("ROWS", "BATCH", "TOKENS") if k in dims)
+            assert any(v[ai_hc.VKey.DIMS][rows] % 2 == 1 for v in variants)
             sizes = [
                 n
                 for v in variants
                 for k, n in v[ai_hc.VKey.DIMS].items()
-                if k != "ROWS" and isinstance(n, int) and not isinstance(n, bool)
+                if k != rows and isinstance(n, int) and not isinstance(n, bool)
             ]
             assert any(n % 32 for n in sizes)
 
