@@ -136,19 +136,20 @@ def test_inference_mode_both_orders(first_inference):
 
 @kernel_test
 def test_norm_two_threads_fresh_outputs():
-    """Test two threads on one prepared call, and fresh outputs per call."""
+    """Test two threads on one prepared call (96 rows: a parallel region per call), and
+    fresh outputs per call."""
     vn = _vn()
     w = torch.randn(320, dtype=torch.bfloat16)
-    vn.fused_add_rms_norm(torch.randn(11, 320, dtype=torch.bfloat16),
-                          torch.randn(11, 320, dtype=torch.bfloat16), w, 1e-6)
+    vn.fused_add_rms_norm(torch.randn(96, 320, dtype=torch.bfloat16),
+                          torch.randn(96, 320, dtype=torch.bfloat16), w, 1e-6)
     errors = []
 
     def work(seed):
         g = torch.Generator().manual_seed(seed)
         try:
             for _ in range(20):
-                x = torch.randn(11, 320, generator=g).bfloat16()
-                r = torch.randn(11, 320, generator=g).bfloat16()
+                x = torch.randn(96, 320, generator=g).bfloat16()
+                r = torch.randn(96, 320, generator=g).bfloat16()
                 o, t = vn.fused_add_rms_norm(x, r, w, 1e-6)
                 _close(o, _rms64(x.double() + r.double(), w, 1e-6))
         except Exception as e:  # noqa: BLE001
