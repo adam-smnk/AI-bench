@@ -65,8 +65,9 @@ def test_onednn_cases(n, k, m, use_bias):
 @kernel_test
 @pytest.mark.parametrize(("m", "n", "k"), [(17, 1023, 491), (1, 256, 128)])
 def test_bias_changes_are_seen(m, n, k):
-    """Test a bias changed in place between calls is used (it is copied into
-    a padded buffer per call where N is ragged)."""
+    """Test a bias changed in place between calls is used (read in place, or
+    copied into a padded buffer per call where N is ragged), and another bias
+    at the same row count."""
     torch.manual_seed(1)
     weight = torch.randn((n, k), dtype=torch.bfloat16)
     bias = torch.randn((n,), dtype=torch.bfloat16)
@@ -78,6 +79,10 @@ def test_bias_changes_are_seen(m, n, k):
     bias.mul_(-3).add_(1)
     _check(handle, x, weight, bias)
     _check(handle, x, weight, None)
+    # Another bias at the same row count (the first one may be read in place).
+    other = torch.randn((n,), dtype=torch.bfloat16)
+    _check(handle, x, weight, other)
+    _check(handle, x, weight, bias)
 
 
 @kernel_test

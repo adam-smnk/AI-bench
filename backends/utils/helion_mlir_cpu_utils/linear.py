@@ -338,8 +338,10 @@ class PrepackedLinear:
     ``x`` is ``[M, K]`` with the weight's K. bf16 runs the packed calls;
     other dtypes take :func:`matmul` with the weight converted per call.
     ``bias`` is ``None`` or ``[N]`` of ``x``'s dtype (a broadcast ``[1]`` or
-    another dtype is refused); its current values are copied, per call, into
-    a zero-padded buffer of the prepared call. The result is ``[M, N]``: a
+    another dtype is refused); its current values are used. Where N is whole
+    panels, the first contiguous bias a row count sees is read in place by
+    its prepared call (which keeps a reference to it); other biases are
+    copied, per call, into a zero-padded buffer of the prepared call. The result is ``[M, N]``: a
     view of the first M rows and N columns of a padded result where rows
     are staged (fewer than a tile) or N isn't a whole panel, keeping that
     result alive. Calls from several threads on one handle are serialized
@@ -355,7 +357,7 @@ class PrepackedLinear:
         self._calls: dict[tuple, tuple] = {}
         self._prepare_lock = threading.Lock()
 
-    def _prepare(self, x: Tensor, has_bias: bool, key: tuple) -> tuple:
+    def _prepare(self, x: Tensor, bias: Tensor | None, key: tuple) -> tuple:
         with self._prepare_lock:
             if (entry := self._calls.get(key)) is not None:
                 return entry
@@ -372,7 +374,7 @@ class PrepackedLinear:
             with torch.inference_mode(False):
                 bias_buf = (
                     torch.zeros(n_pad, dtype=x.dtype, device=x.device)
-                    if has_bias
+                    if bias is not None
                     else None
                 )
                 bias_view = None if bias_buf is None else bias_buf[: self.n]
@@ -380,7 +382,12 @@ class PrepackedLinear:
             # one panel row's view there (N is padded to whole panels here),
             # so the copy into bias_view before each call is what it reads.
             call = prepacked_b_call(x.contiguous(), packed, n_pad, bias_buf)
-            entry = (call, bias_view, threading.Lock())
+            direct = None
+            if bias is not None and n_pad == self.n and bias.is_contiguous():
+                # This bias read in place: no copy and no lock per call.
+                bound = prepacked_b_call(x.contiguous(), packed, n_pad, bias)
+                direct = (bias, bound)
+            entry = (call, bias_view, threading.Lock(), direct)
             self._calls[key] = entry
             return entry
 
@@ -403,9 +410,11 @@ class PrepackedLinear:
         key = (int(x.shape[0]), x.dtype, x.device, bias is not None)
         entry = self._calls.get(key)
         if entry is None:
-            entry = self._prepare(x, bias is not None, key)
-        call, bias_view, lock = entry
-        if bias_view is None:
+            entry = self._prepare(x, bias, key)
+        call, bias_view, lock, direct = entry
+        if direct is not None and bias is direct[0]:
+            out = direct[1](x)
+        elif bias_view is None:
             out = call(x)
         else:
             with lock:  # the bias buffer is shared by the calls of this entry
