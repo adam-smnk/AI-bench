@@ -78,7 +78,7 @@ def _exp_bf16(x: Tensor) -> Tensor:
     return p * p
 
 
-ROWS_TARGET = 32  # dev switch (probe A/B): rows per prefill work item
+ROWS_TARGET = 64  # rows per prefill work item (swept 32/64/128 on EMR: 64 best overall)
 AMX_MIN_ROWS = 2  # dev switch (probe A/B): fewest rows per item for AMX dots
 _FP8_KINDS = {"auto": 0, "fp8": 1, "fp8_e4m3": 1, "fp8_e5m2": 2}
 
