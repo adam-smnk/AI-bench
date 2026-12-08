@@ -1,0 +1,484 @@
+"""Tests for the bf16 fused MoE experts and the MoE router of the vllm_cpu suite:
+``helion_mlir_cpu_utils.vllm_moe.PrepackedMoE`` (the form of vLLM's
+``cpu_prepack_moe_weight`` and ``cpu_fused_moe``) and ``MoERouter``.
+
+The experts are checked against f64 with ``test_cpu_fused_moe.py``'s bf16
+tolerance at its shapes (small ones here; the harness runs all 216 x86 test ids
+against vLLM's own criterion) and at the edges of the routing: experts without
+tokens, all tokens on one expert, one token, top-k equal to E and to 1, an
+unaligned intermediate size. The router is checked against torch's routing with
+ties to the lowest expert. The kernels compile, so these tests run only with
+``AI_BENCH_HELION_MLIR_KERNEL_TESTS=1``.
+"""
+
+import threading
+
+import pytest
+import torch
+import torch.nn.functional as F
+from vllm_cpu_checks import first_max_order
+from vllm_cpu_checks import kernel_test
+
+ATOL, RTOL = 1e-3, 1.6e-2  # get_default_atol/rtol(bf16) of vLLM's MoE test
+
+
+def _weights(e, h, i, bias, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    w13 = torch.randn((e, 2 * i, h), generator=g, dtype=torch.bfloat16) / (0.5 * h**0.5)
+    w2 = torch.randn((e, h, i), generator=g, dtype=torch.bfloat16) / (0.5 * i**0.5)
+    b13 = b2 = None
+    if bias:
+        b13 = torch.randn((e, 2 * i), generator=g, dtype=torch.bfloat16) / (
+            0.5 * (2 * i) ** 0.5
+        )
+        b2 = torch.randn((e, h), generator=g, dtype=torch.bfloat16) / (0.5 * h**0.5)
+    return w13, w2, b13, b2
+
+
+def _ref64(x, w13, w2, b13, b2, tw, tid, act):
+    """f64 math; the activation's output rounded to bf16, as vLLM's kernel and
+    its test's reference do."""
+    out = torch.zeros(x.shape, dtype=torch.float64)
+    for e in range(w13.shape[0]):
+        tok, slot = (tid == e).nonzero(as_tuple=True)
+        if tok.numel() == 0:
+            continue
+        gu = x[tok].double() @ w13[e].double().t()
+        if b13 is not None:
+            gu = gu + b13[e].double()
+        if act == "swigluoai":
+            g, u = gu[:, ::2].clamp(max=7.0), gu[:, 1::2].clamp(-7.0, 7.0)
+            a = (u + 1) * g * torch.sigmoid(1.702 * g)
+        else:
+            d = gu.shape[-1] // 2
+            fn = {
+                "silu": F.silu,
+                "gelu": F.gelu,
+                "gelu_tanh": lambda v: F.gelu(v, approximate="tanh"),
+            }
+            a = fn[act](gu[:, :d]) * gu[:, d:]
+        y = a.to(torch.bfloat16).double() @ w2[e].double().t()
+        if b2 is not None:
+            y = y + b2[e].double()
+        out.index_add_(0, tok, tw[tok, slot].double().unsqueeze(-1) * y)
+    return out
+
+
+def _routing(t, e, k, seed=1):
+    g = torch.Generator().manual_seed(seed)
+    tw, tid = torch.topk(torch.softmax(torch.randn((t, e), generator=g), -1), k)
+    return tw.contiguous(), tid.to(torch.int32).contiguous()
+
+
+def _check(out, ref):
+    torch.testing.assert_close(out.double(), ref, atol=ATOL, rtol=RTOL)
+
+
+def _run(t, e, h, i, k, act="silu", bias=False, tw=None, tid=None):
+    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+
+    w13, w2, b13, b2 = _weights(e, h, i, bias)
+    x = (
+        torch.randn((t, h), generator=torch.Generator().manual_seed(2)) / (0.5 * h**0.5)
+    ).to(torch.bfloat16)
+    if tid is None:
+        tw, tid = _routing(t, e, k)
+    out = torch.empty_like(x)
+    moe = PrepackedMoE(w13, w2, b13, b2, act)
+    assert moe(out, x, tw, tid) is out
+    _check(out, _ref64(x, w13, w2, b13, b2, tw, tid, act))
+    return moe, x, tw, tid, out
+
+
+@kernel_test
+@pytest.mark.parametrize("act", ["silu", "swigluoai", "gelu", "gelu_tanh"])
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("t", [1, 64])
+def test_activations_and_bias(act, bias, t):
+    _run(t, 8, 128, 128, 4, act, bias)
+
+
+@kernel_test
+@pytest.mark.parametrize("act", ["silu", "swigluoai"])
+def test_bias_at_32_row_tiles(act):
+    """128 tokens x 4 over 8 experts take 32-row tiles, as many rows as the
+    gate/up panel's columns (Helion's Triton code added the bias along the
+    rows there unless its broadcast dim was spelled out). Error over
+    max|ref| within 2^-7, besides vLLM's criterion."""
+    moe, x, tw, tid, out = _run(128, 8, 128, 128, 4, act, True)
+    from helion_mlir_cpu_utils.vllm_moe import _PANEL_UP
+
+    assert moe._forms[(128, 4)].tm == _PANEL_UP == 32
+    w13, w2, b13, b2 = _weights(8, 128, 128, True)
+    ref = _ref64(x, w13, w2, b13, b2, tw, tid, act)
+    assert (out.double() - ref).abs().max() <= ref.abs().max() / 128
+
+
+@kernel_test
+@pytest.mark.parametrize("t", [5, 37, 256])
+def test_partial_row_tiles(t):
+    """Token counts whose experts end in partial 16- and 32-row tiles; 256 rows
+    take the parallel sort and gather."""
+    _run(t, 8, 128, 64, 4)
+
+
+@kernel_test
+def test_unaligned_intermediate_size():
+    """vLLM's unaligned test: I = 176 is padded with zeros to 192."""
+    _run(64, 8, 128, 176, 4, "gelu", True)
+
+
+@kernel_test
+@pytest.mark.parametrize("k", [1, 8])
+def test_top_k_one_and_all(k):
+    _run(9, 8, 64, 64, k)
+
+
+@kernel_test
+@pytest.mark.parametrize("t", [3, 300])
+def test_all_tokens_on_one_expert(t):
+    """Every other expert has no tokens; one has all of them (k = 1)."""
+    tid = torch.full((t, 1), 5, dtype=torch.int32)
+    tw = torch.rand((t, 1))
+    _run(t, 8, 128, 64, 1, tw=tw, tid=tid)
+
+
+@kernel_test
+def test_experts_without_tokens():
+    """64 experts, two tokens of top-2: at least 60 have none."""
+    _run(2, 64, 64, 64, 2)
+
+
+@kernel_test
+@pytest.mark.parametrize("t", [1, 10])
+def test_expert_groups_for_fewer_entries_than_experts(t, monkeypatch):
+    """Fewer entries than experts (4 or 40 of 64) take the (panel, group)
+    grid; it equals the (expert, panel) grid bit for bit."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    moe, x, tw, tid, out = _run(t, 64, 1024, 512, 4)
+    assert moe._forms[(t, 4)]._groups(M._PANEL_UP, moe.inter) > 1
+    monkeypatch.setattr(M._Form, "_groups", lambda self, panel, n: 0)
+    grid = M.PrepackedMoE(*_weights(64, 1024, 512, False))
+    out2 = torch.empty_like(out)
+    grid(out2, x, tw, tid)
+    assert torch.equal(out, out2)
+
+
+@kernel_test
+def test_calls_with_other_routings_reuse_nothing_stale():
+    """A second call with other ids on the same buffers: no row of the first
+    routing is read (the sort rewrites the counts and ranks)."""
+    moe, x, tw, tid, out = _run(37, 8, 128, 64, 4)
+    tw2, tid2 = _routing(37, 8, 4, seed=7)
+    moe(out, x, tw2, tid2)
+    _check(out, _ref64(x, *_weights(8, 128, 64, False), tw2, tid2, "silu"))
+
+
+@kernel_test
+def test_inference_mode_both_orders_and_strided_out():
+    moe, x, tw, tid, out = _run(17, 8, 64, 64, 2)
+    want = out.clone()
+    with torch.inference_mode():
+        x2, tw2, tid2 = x.clone(), tw.clone(), tid.clone()
+        out2 = torch.empty_like(x2)
+        moe(out2, x2, tw2, tid2)
+    assert torch.equal(out2, want)
+    wide = torch.zeros((17, 128), dtype=torch.bfloat16)
+    moe(wide[:, ::2], x, tw, tid)
+    assert torch.equal(wide[:, ::2], want)
+    assert (wide[:, 1::2] == 0).all()
+
+
+@kernel_test
+def test_two_threads_on_one_handle():
+    moe, x, tw, tid, want = _run(33, 8, 64, 64, 2)
+    want = want.clone()
+    results, errors = [], []
+
+    def work():
+        try:
+            for _ in range(5):
+                out = torch.empty_like(x)
+                moe(out, x, tw, tid)
+                results.append(torch.equal(out, want))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors and results and all(results)
+
+
+def test_refusals():
+    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+
+    w13, w2, _, _ = _weights(4, 64, 32, False)
+    with pytest.raises(ValueError, match="act"):
+        PrepackedMoE(w13, w2, act="relu")
+    with pytest.raises(ValueError, match="hidden size"):
+        PrepackedMoE(*_weights(4, 48, 32, False)[:2])
+    with pytest.raises(ValueError, match="w2"):
+        PrepackedMoE(w13, w2[:, :, :16])
+    moe = PrepackedMoE(w13, w2)
+    x = torch.zeros((3, 64), dtype=torch.bfloat16)
+    tw, tid = _routing(3, 4, 2)
+    for bad in (
+        (torch.empty_like(x), x.float(), tw, tid),
+        (torch.empty((3, 32), dtype=torch.bfloat16), x, tw, tid),
+        (torch.empty_like(x), x, tw.double(), tid),
+        (torch.empty_like(x), x, tw, tid.long()),
+        (torch.empty_like(x), x, tw[:2], tid[:2]),
+    ):
+        with pytest.raises(ValueError):
+            moe(*bad)
+
+
+def _route_low(logits, k, routing):
+    lg = logits.double()
+    if routing == "softmax":
+        lg = torch.softmax(lg, -1)
+    v, i = torch.sort(lg, dim=-1, descending=True, stable=True)
+    v, i = v[:, :k], i[:, :k]
+    if routing == "renormalize":
+        v = torch.softmax(v, -1)
+    elif routing == "logsumexp":
+        v = (v - torch.logsumexp(logits.double(), -1, keepdim=True)).exp()
+    return v, i
+
+
+@kernel_test
+@pytest.mark.parametrize("routing", ["renormalize", "logsumexp", "softmax"])
+@pytest.mark.parametrize(
+    ("t", "e", "k"), [(1, 128, 8), (37, 512, 10), (130, 64, 6), (5, 8, 8)]
+)
+def test_router(routing, t, e, k):
+    from helion_mlir_cpu_utils.vllm_moe import MoERouter
+
+    g = torch.Generator().manual_seed(3)
+    gate = (torch.randn((e, 256), generator=g) / 16).to(torch.bfloat16)
+    x = torch.randn((t, 256), generator=g).to(torch.bfloat16)
+    router = MoERouter(gate, k, routing)
+    tw, tid = router(x)
+    w, i = _route_low(x @ gate.t(), k, routing)
+    assert tid.dtype == torch.int32 and tw.dtype == torch.float32
+    assert torch.equal(tid.long(), i)
+    torch.testing.assert_close(tw.double(), w, atol=1e-6, rtol=1e-5)
+
+
+@kernel_test
+def test_router_ties_go_to_the_lowest_expert():
+    from helion_mlir_cpu_utils.vllm_moe import MoERouter
+
+    router = MoERouter(torch.zeros((8, 64), dtype=torch.bfloat16), 3, "renormalize")
+    logits = torch.zeros((3, 8), dtype=torch.bfloat16)
+    logits[1, 3] = 1
+    logits[2] = torch.tensor([1, 2, 2, 2, 0, 0, 2, 1])
+    tw, tid = router.topk(logits)
+    assert tid.tolist() == [[0, 1, 2], [3, 0, 1], [1, 2, 3]]
+    torch.testing.assert_close(tw[0], torch.full((3,), 1 / 3))
+
+
+def _router(e=8, k=3, routing="renormalize"):
+    from helion_mlir_cpu_utils.vllm_moe import MoERouter
+
+    gate = (torch.randn((e, 64), generator=torch.Generator().manual_seed(4)) / 8).to(
+        torch.bfloat16
+    )
+    return MoERouter(gate, k, routing)
+
+
+def _distinct_valid(tid, e):
+    assert tid.dtype == torch.int32
+    assert ((tid >= 0) & (tid < e)).all()
+    assert all(len(set(row)) == len(row) for row in tid.tolist())
+
+
+@kernel_test
+@pytest.mark.parametrize("routing", ["renormalize", "logsumexp", "softmax"])
+def test_router_nan_and_inf_rows(routing):
+    """Ids stay k distinct experts in [0, E) for rows with NaN, all -inf, or
+    -inf in all but two entries; NaN ranks first (as in torch.topk), and the
+    weights follow the arithmetic (a NaN row gives NaN weights)."""
+    nan, inf = float("nan"), float("inf")
+    lg = torch.zeros((4, 8))
+    lg[0, 5] = nan
+    lg[1, :] = -inf
+    lg[2, :6] = -inf
+    lg[3, :] = nan
+    tw, tid = _router(routing=routing).topk(lg)
+    _distinct_valid(tid, 8)
+    if routing != "softmax":  # a softmax over E spreads the NaN over the row
+        assert tid[0, 0] == 5
+    assert tw[0].isnan().all()
+    assert set(tid[2, :2].tolist()) == {6, 7}
+    if routing == "renormalize":
+        torch.testing.assert_close(tw[2], torch.tensor([0.5, 0.5, 0.0]))
+    assert tw[3].isnan().all()
+
+
+def test_router_refusals():
+    from helion_mlir_cpu_utils.vllm_moe import MoERouter
+
+    gate = torch.zeros((8, 64), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="routing"):
+        MoERouter(gate, 2, "sigmoid")
+    with pytest.raises(ValueError, match="top_k"):
+        MoERouter(gate, 9)
+    with pytest.raises(ValueError, match="logits"):
+        MoERouter(gate, 2).topk(torch.zeros((3, 7)))
+
+
+@kernel_test
+def test_router_inference_mode_threads_and_no_tokens():
+    router = _router()
+    x = torch.randn((5, 64)).to(torch.bfloat16)
+    tw, tid = router(x)
+    with torch.inference_mode():
+        tw2, tid2 = router(x)
+    assert torch.equal(tid, tid2) and torch.equal(tw, tw2)
+    results = []
+
+    def work():
+        for _ in range(5):
+            a, b = router(x)
+            results.append(torch.equal(b, tid) and torch.equal(a, tw))
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert results and all(results)
+    tw0, tid0 = router(torch.zeros((0, 64), dtype=torch.bfloat16))
+    assert tw0.shape == (0, 3) and tid0.shape == (0, 3)
+
+
+@kernel_test
+def test_experts_refuse_ids_outside_and_no_tokens():
+    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+
+    moe = PrepackedMoE(*_weights(8, 64, 32, False))
+    x = torch.randn((2, 64)).to(torch.bfloat16)
+    out = torch.empty_like(x)
+    tw = torch.ones((2, 2))
+    for bad in ([[0, 8], [1, 2]], [[-1, 0], [1, 2]]):
+        with pytest.raises(IndexError, match=r"topk_ids out of range \[0, 8\)"):
+            moe(out, x, tw, torch.tensor(bad, dtype=torch.int32))
+    empty = torch.empty((0, 64), dtype=torch.bfloat16)
+    assert (
+        moe(empty, empty, torch.empty((0, 2)), torch.empty((0, 2), dtype=torch.int32))
+        is empty
+    )
+
+
+@kernel_test
+def test_repeated_ids_in_a_row_stay_inside_the_buffers():
+    """Repeated ids aren't allowed (vLLM's op doesn't check them either); a
+    call with them runs without writing or reading outside the buffers."""
+    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+
+    moe = PrepackedMoE(*_weights(8, 64, 32, False))
+    x = torch.randn((3, 64)).to(torch.bfloat16)
+    out = torch.empty_like(x)
+    tid = torch.full((3, 4), 7, dtype=torch.int32)
+    moe(out, x, torch.ones((3, 4)), tid)
+    assert out.isfinite().all()
+
+
+@kernel_test
+def test_handle_made_in_inference_mode_called_outside():
+    """The other order of test_inference_mode_both_orders_and_strided_out: the
+    handle and its first call inside inference_mode, later calls outside."""
+    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+
+    w13, w2, _, _ = _weights(8, 64, 64, False)
+    tw, tid = _routing(17, 8, 2)
+    x = (torch.randn((17, 64)) / 4).to(torch.bfloat16)
+    with torch.inference_mode():
+        moe = PrepackedMoE(w13, w2)
+        inside = torch.empty_like(x)
+        moe(inside, x, tw, tid)
+    outside = torch.empty_like(x)
+    moe(outside, x, tw, tid)
+    assert torch.equal(inside, outside)
+    _check(outside, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
+
+
+@kernel_test
+@pytest.mark.parametrize("routing", ["renormalize", "logsumexp"])
+def test_router_order_is_first_max_order(routing):
+    """The router's ids are the first k of the shared order of the kernels'
+    first_max (NaN first, larger values, ties to the lower id), on logits
+    with many ties, NaN entries and -inf entries, at a token count that is
+    no bucket of a static compile (T a runtime size)."""
+    g = torch.Generator().manual_seed(9)
+    lg = torch.randint(-3, 4, (37, 64), generator=g).to(torch.bfloat16)
+    lg[3, ::7] = float("nan")
+    lg[5, :50] = float("-inf")
+    lg[8] = float("-inf")
+    router = _router(e=64, k=10, routing=routing)
+    for rows in (lg, lg[:1], lg[:2]):
+        tw, tid = router.topk(rows)
+        assert torch.equal(tid.long(), first_max_order(rows.float())[:, :10])
+
+
+@kernel_test
+def test_experts_buffers_shared_across_token_counts():
+    """Token counts share the expert storage (grown to the largest), and
+    calls after a growth or with a smaller count stay right."""
+    w13, w2, _, _ = _weights(8, 64, 64, False)
+    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+
+    moe = PrepackedMoE(w13, w2)
+    for t in (5, 40, 5, 3, 40):
+        x = (torch.randn((t, 64), generator=torch.Generator().manual_seed(t)) / 4).to(
+            torch.bfloat16
+        )
+        tw, tid = _routing(t, 8, 2, seed=t)
+        out = torch.empty_like(x)
+        moe(out, x, tw, tid)
+        _check(out, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
+    big = moe._hs.numel()
+    assert all(
+        f.hs.untyped_storage().data_ptr() == moe._hs.untyped_storage().data_ptr()
+        for f in moe._forms.values()
+    )
+    assert big == 8 * 48 * 64  # E x cap(40 tokens in 16-row tiles) x I
+
+
+def test_pairs_chunk_rule():
+    """K pairs per chunk: a multiple of an AMX step (16 pairs) dividing the
+    pairs, its weight and row chunks within the 48 KiB L1D (no kernels)."""
+    from helion_mlir_cpu_utils.vllm_moe import _pairs_chunk
+
+    for pairs in (16, 64, 384, 704, 1024, 1440, 2560):
+        for panel, weights in ((32, 2), (64, 1), (32, 1)):
+            for tm in (16, 32):
+                c = _pairs_chunk(pairs, panel, weights, tm)
+                assert c % 16 == 0 and pairs % c == 0
+                assert c == 16 or 4 * c * (weights * panel + tm) <= 48 << 10
+                assert not any(
+                    pairs % d == 0 and 4 * d * (weights * panel + tm) <= 48 << 10
+                    for d in range(c + 16, pairs + 1, 16)
+                )
+                # Without reuse (fewer entries than threads): two AMX steps.
+                assert _pairs_chunk(pairs, panel, weights, tm, False) == (
+                    32 if pairs % 32 == 0 else 16
+                )
+
+
+@pytest.mark.parametrize("threads", [8, 32, 64, 128])
+def test_expert_groups_follow_the_thread_count(monkeypatch, threads):
+    """The grouped grid aims at three cells per thread (no kernels)."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(M, "omp_threads", lambda: threads)
+    form = M._Form.__new__(M._Form)
+    form.experts, form.entries = 512, 10
+    g = form._groups(32, 512)  # 16 panels
+    cells = [16 * c for c in (1, 2, 4, 8, 16, 32, 64)]
+    assert abs(16 * g - 3 * threads) == min(abs(c - 3 * threads) for c in cells)
