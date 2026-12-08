@@ -1,0 +1,63 @@
+# One decode step of the depthwise causal conv of Mamba and Gated DeltaNet
+# layers, bias and SiLU: row b convolves state[indices[b]] and x[b], then
+# shifts x[b] into that state (in place). vLLM's CPU ops causal_conv1d_update_cpu
+# (sgl-kernels/conv.cpp) and causal_conv1d_update_cpu_vec (mamba_kernels.hpp);
+# their tests use batch 1-5, dims 32 to 8192, widths 4 and 7.
+inputs:
+  x:
+    shape: [BATCH, DIM]
+    dtype: inherit
+  conv_state:
+    shape: [SLOTS, DIM, "WIDTH - 1"]
+    dtype: inherit
+    inplace: true
+  weight:
+    shape: [DIM, WIDTH]
+    dtype: inherit
+  bias:
+    shape: [DIM]
+    dtype: inherit
+  indices:
+    shape: [BATCH]
+    dtype: int32
+    range: [0, SLOTS]
+    distinct: true
+
+ci:
+  - params: [x, conv_state, weight, bias, indices]
+    dtype: float32
+    dims:
+      - BATCH: 3
+        DIM: 96
+        WIDTH: 4
+        SLOTS: 5
+      - BATCH: 5
+        DIM: 8200
+        WIDTH: 4
+        SLOTS: 8
+      - BATCH: 2
+        DIM: 40
+        WIDTH: 7
+        SLOTS: 3
+
+bench-cpu:
+  - params: [x, conv_state, weight, bias, indices]
+    dtype: bfloat16
+    dims:
+      # vLLM's CPU kernel test shapes.
+      - BATCH: 5
+        DIM: 8192
+        WIDTH: 4
+        SLOTS: 7
+      - BATCH: 2
+        DIM: 4096
+        WIDTH: 7
+        SLOTS: 3
+      # Qwen3-Next-80B (conv dim 8192), a decode step of 64 requests.
+      - BATCH: 64
+        DIM: 8192
+        WIDTH: 4
+        SLOTS: 256
+    atol: 1.e-2
+    rtol: 1.e-2
+    mem_bytes: "BATCH*DIM*2*(1 + 1 + 2*(WIDTH - 1)) + DIM*(WIDTH + 1)*2"
