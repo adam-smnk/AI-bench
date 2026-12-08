@@ -475,6 +475,49 @@ class TestKernelBenchRunnerInit:
                 assert inductor_config.freezing is False
 
     @pytest.mark.parametrize(
+        "backend",
+        [
+            ai_hc.Backend.MLIR,
+            ai_hc.Backend.HELION_MLIR,
+            ai_hc.Backend.TRITON,
+            ai_hc.Backend.CUTILE,
+            ai_hc.Backend.HELION,
+            ai_hc.Backend.GLUON,
+            ai_hc.Backend.SYCL,
+        ],
+    )
+    @mock.patch("os.path.isdir")
+    def test_freezing_not_inherited_from_a_torch_backend(self, mock_isdir, backend):
+        """Test that a non-torch runner made after a PyTorch one, as in
+        ai-bench-compare, turns freezing off: with it, MLIR got the weights as
+        constants, and its XPU kernels read them from host memory."""
+        mock_isdir.return_value = True
+
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop("TORCHINDUCTOR_FREEZING", None)
+            with mock.patch.object(inductor_config, "freezing", False):
+                runner.KernelBenchRunner(
+                    device=torch.device("cpu"), backend=ai_hc.Backend.PYTORCH
+                )
+                assert inductor_config.freezing is True
+                runner.KernelBenchRunner(device=torch.device("cpu"), backend=backend)
+
+                assert inductor_config.freezing is False
+
+    @mock.patch("os.path.isdir")
+    def test_freezing_env_var_wins(self, mock_isdir):
+        """Test that the runner leaves freezing alone when inductor's env var is set."""
+        mock_isdir.return_value = True
+
+        with mock.patch.dict(os.environ, {"TORCHINDUCTOR_FREEZING": "1"}):
+            with mock.patch.object(inductor_config, "freezing", True):
+                runner.KernelBenchRunner(
+                    device=torch.device("cpu"), backend=ai_hc.Backend.MLIR
+                )
+
+                assert inductor_config.freezing is True
+
+    @pytest.mark.parametrize(
         "spec_type, validate_only, expected",
         [
             (ai_hc.SpecKey.V_CI, False, True),

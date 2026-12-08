@@ -120,8 +120,10 @@ class KernelRunner:
         # Freezing enables fusion opportunities in inference mode.
         # Enable it by default for PyTorch backends, unless inductor's env var is set.
         # It is not enabled for MLIR to avoid large constant materialization.
-        if self.is_torch_backend() and "TORCHINDUCTOR_FREEZING" not in os.environ:
-            inductor_config.freezing = True
+        # The setting is process-wide: set it for every backend, so that a runner made
+        # after a PyTorch one (as ai-bench-compare does) doesn't inherit it.
+        if "TORCHINDUCTOR_FREEZING" not in os.environ:
+            inductor_config.freezing = self.is_torch_backend()
 
     def is_torch_backend(self) -> bool:
         """Check if the backend is a torch variant.
