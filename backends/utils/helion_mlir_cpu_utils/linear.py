@@ -1,8 +1,10 @@
-"""Linear helpers with optional deployment-style weight prepacking."""
+"""Linear helpers with optional deployment-style weight prepacking, and
+:class:`PrepackedLinear`, the bf16 linear handle of vLLM's ``onednn_mm``."""
 
 from __future__ import annotations
 
 import os
+import threading
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import NamedTuple
@@ -11,14 +13,26 @@ import warnings
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from .matmul import _HALF_TILE_ROWS
+from .matmul import _prepacked_tile_m
 from .matmul import identity_epilogue
 from .matmul import matmul
 from .matmul import matmul_prepacked_b
 from .matmul import pack_b_blocked_t
 from .matmul import pack_b_vnni_t
+from .matmul import pad_2d
 from .matmul import prepacked_b_call
+from .matmul import prepacked_rows_kernel
+from .matmul import stage_rows_kernel
 from .matmul import vnni_panel
 from .matmul import whole_row_tiles
+from .vllm_prepared import PRIME_ROWS
+from .vllm_prepared import REFUSED
+from .vllm_prepared import Entry
+from .vllm_prepared import Prepared
+from .vllm_prepared import as_dense
+from .vllm_prepared import constant
+from .vllm_prepared import require
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -123,11 +137,17 @@ def _combine_biases(biases: tuple[Tensor, ...], x: Tensor) -> Tensor | None:
 
 def _pack_weight(weight: Tensor, rows: int, panel: int | None = None) -> Tensor:
     """``[N, K]`` weight packed for :func:`matmul_prepacked_b` of ``rows`` rows:
-    AMX's VNNI panels for bf16 with an even K (``panel`` columns wide, else
-    :func:`vnni_panel`'s choice), else 32x32 blocks."""
-    if weight.dtype == torch.bfloat16 and not weight.shape[1] % 2:
+    AMX's VNNI panels for bf16 (``panel`` columns wide, else
+    :func:`vnni_panel`'s choice; an odd K gets a zero column), else 32x32
+    blocks."""
+    if weight.dtype == torch.bfloat16:
+        n, k = map(int, weight.shape)
+        if k % 2:
+            # A zero K column: the activation gets one too (copied per call
+            # by the prepared call), so AMX takes whole K pairs.
+            weight = pad_2d(weight.contiguous(), n, k + 1)
+            k += 1
         if panel is None:
-            n, k = map(int, weight.shape)
             panel = vnni_panel(rows, n, k)
         return pack_b_vnni_t(weight, panel)
     return pack_b_blocked_t(weight)
@@ -311,3 +331,269 @@ def linear_affine(
     else:
         call = prepared[2]
     return call(x), cache
+
+
+def row_bucket(rows: int) -> int:
+    """The top row count of ``rows``' bucket in :class:`PrepackedLinear`:
+    2 to 31 rows (fewer than two AMX tile registers of rows) a bucket each,
+    run as one tile of exactly their rows, as the static prepared call runs
+    them (a partial tile of a runtime row count is computed whole, as a
+    slower version of the tile); one row in the bucket of one tile register
+    of rows (``_HALF_TILE_ROWS``: a single row is a rank-reduced product kept
+    off AMX); from 32 rows the next power of 2. A bucket's tiles are chosen
+    for its top row count, at most twice the rows of a call; buckets whose
+    tiles agree share one compile."""
+    if 1 < rows < 2 * _HALF_TILE_ROWS:
+        return rows
+    return max(_HALF_TILE_ROWS, 1 << (rows - 1).bit_length())
+
+
+class _Tiles(NamedTuple):
+    """A bucket's tile config: the packed weight of its panel width and the
+    runtime-rows kernel of its tiles."""
+
+    key: tuple
+    packed: Tensor
+    kernel: object
+    consts: tuple
+    panels: int
+    panel: int
+    tile_m: int
+
+
+# Bytes of x up to which the calling thread copies it into a staging buffer;
+# larger x take the stage kernel: below a page the kernel's parallel region
+# costs more than the copy, above it the GEMM's threads read a stage that one
+# core wrote.
+_THREAD_STAGE_BYTES = 4 << 10
+
+
+class PrepackedLinear:
+    """A constant ``[N, K]`` weight packed for AMX, called as ``h(x, bias=None)``
+    for ``x @ weight.T + bias``: the form of vLLM's ``create_onednn_mm`` handle
+    and ``onednn_mm`` op, with the bias given per call.
+
+    The weight is copied at construction, as vLLM packs it at creation: later
+    changes of the caller's tensor are not seen, and every path uses the same
+    values (a weight of another dtype is converted to bf16 for bf16 ``x``).
+
+    ``x`` is ``[M, K]`` with the weight's K. bf16 ``x`` of any M runs one
+    compile per row bucket (:func:`row_bucket`) with M a runtime size, as a
+    prepared native call (without native calls, the same kernel through
+    Helion); a strided ``x`` is copied first. A bucket's tiles follow the
+    static rules (:func:`~.matmul.vnni_panel`, :func:`~.matmul._prepacked_tile_m`)
+    at its top row count and the thread count of its first call. Other
+    dtypes take :func:`matmul` with the weight converted per call. An odd K is
+    copied per call into a buffer with a zero K column (the weight is packed
+    with one). No rows: an empty ``[0, N]`` result.
+
+    ``bias`` is ``None`` or ``[N]`` of ``x``'s dtype (a broadcast ``[1]`` or
+    another dtype is refused); its current values are used. Where N is whole
+    panels, the first contiguous bias a bucket's tiles see is read in place
+    by a prepared call of its own, which keeps a reference to it; that path
+    is taken when the same tensor object comes again with the same storage
+    (after ``bias.data = t`` or ``set_`` the bias takes the copy below).
+    Other biases (a ragged N, another tensor, a strided one) are copied per
+    call into a zero-padded buffer of a second prepared call. Calls that
+    share a buffer (the bias buffer, an odd K's staging buffer) are
+    serialized per prepared call; first calls of a bucket hold a handle-wide
+    lock while they pack, later calls take no handle-wide lock.
+
+    Memory: the weight's copy, one packed copy per panel width the buckets
+    choose, per tile config up to three prepared calls (no bias, a bias in
+    place, a copied bias), and for an odd K a staging buffer per prepared
+    call of up to twice the largest M. The result is ``[M, N]``, fresh per
+    call (a view of ``[M, N_pad]`` for a ragged N)."""
+
+    def __init__(self, weight: Tensor) -> None:
+        require(
+            weight.dim() == 2,
+            "PrepackedLinear",
+            f"weight must be [N, K], got {tuple(weight.shape)}",
+        )
+        with torch.inference_mode(False):
+            self.weight = weight.detach().clone()
+        self.n, self.k = map(int, weight.shape)
+        self.k_even = self.k + self.k % 2
+        self._packed: dict[int, Tensor] = {}
+        self._tiles: dict[int, _Tiles] = {}  # by bucket top
+        self._calls = Prepared()  # by (tiles key, bias mode)
+        self._direct: dict[tuple, tuple] = {}  # tiles key -> (bias, data_ptr, entry)
+        self._plain: dict[int, Entry] = {}  # by bucket top: the call without bias
+        self._dense = (self.k, 1)  # x's strides that the prepared calls take
+        self._lock = threading.Lock()
+
+    def _tiles_of(self, top: int) -> _Tiles:
+        with self._lock:
+            tiles = self._tiles.get(top)
+            if tiles is None:
+                panel = vnni_panel(top, self.n, self.k_even)
+                panels = -(-self.n // panel)
+                tile_m = (
+                    top
+                    if top < 2 * _HALF_TILE_ROWS
+                    else _prepacked_tile_m(top, panels, panel)
+                )
+                kernel, consts = prepacked_rows_kernel(panel, self.k_even, tile_m)
+                packed = self._packed.get(panel)
+                if packed is None:
+                    packed = self._packed[panel] = _pack_weight(
+                        self.weight.to(torch.bfloat16), top, panel
+                    )
+                key = (panel, tile_m, *(int(c) for c in consts))
+                tiles = self._tiles[top] = _Tiles(
+                    key, packed, kernel, consts, panels, panel, tile_m
+                )
+            return tiles
+
+    def _entry(self, tiles: _Tiles, mode: str, bias: Tensor | None = None) -> Entry:
+        """The prepared call of ``tiles`` for a bias ``mode``: ``none`` (zeros),
+        ``direct`` (``bias`` read in place) or ``copy`` (the entry's buffer,
+        ``entry.consts[0]``)."""
+        key = (tiles.key, mode)
+        entry = self._calls.get(key)
+        if entry is not None:
+            return entry
+        n_pad = tiles.panels * tiles.panel
+        if mode == "none":
+            vector = constant(
+                ("linear-zero-bias", n_pad),
+                lambda: torch.zeros(n_pad, dtype=torch.bfloat16),
+            )
+        elif mode == "copy":
+            # Written per call in and out of inference mode.
+            with torch.inference_mode(False):
+                vector = torch.zeros(n_pad, dtype=torch.bfloat16)
+        else:
+            vector = bias
+        k = self.k_even
+
+        # The staging buffer (see _run). Zeros: column K of an odd K stays the
+        # zero column the packed weight has.
+        def make(rows: int) -> tuple[Tensor, ...]:
+            return (torch.zeros(rows, k, dtype=torch.bfloat16),)
+
+        with torch.inference_mode(False):
+            prime = torch.zeros(PRIME_ROWS, k // 2, 2, dtype=torch.bfloat16)
+        return self._calls.prepare(
+            key,
+            tiles.kernel,
+            (prime,),
+            (tiles.packed, vector.view(tiles.panels, tiles.panel), *tiles.consts),
+            views=[(-1, k)],
+            result_shape=(-1, n_pad),
+            make=make,
+            shared=mode == "copy",
+            consts=(vector,),
+        )
+
+    def _direct_entry(self, tiles: _Tiles, bias: Tensor) -> Entry | None:
+        """The in-place call for ``bias`` if no other bias took it first."""
+        with self._lock:
+            direct = self._direct.get(tiles.key)
+            if direct is None:
+                entry = self._entry(tiles, "direct", bias)
+                direct = self._direct[tiles.key] = (bias, bias.data_ptr(), entry)
+        return direct[2] if direct[0] is bias else None
+
+    def _stage(self, x: Tensor, stage: Tensor) -> None:
+        """``x`` copied into the first K columns of ``stage`` (of x's rows): by
+        this thread for an even K (contiguous rows: one copy) or up to
+        ``_THREAD_STAGE_BYTES``, else by a kernel of parallel tiles, as the
+        GEMM after it reads them (one thread's strided copy leaves the stage
+        in that core's cache); as the static prepared call stages."""
+        if self.k % 2 == 0 or x.numel() * 2 <= _THREAD_STAGE_BYTES:
+            stage[:, : self.k].copy_(x)
+            return
+        entry = self._calls.get(("stage",))
+        if entry is None:
+            with torch.inference_mode(False):
+                prime = (
+                    torch.zeros(PRIME_ROWS, self.k, dtype=torch.bfloat16),
+                    torch.zeros(PRIME_ROWS, self.k_even, dtype=torch.bfloat16),
+                )
+            entry = self._calls.prepare(("stage",), stage_rows_kernel, prime)
+        entry.run(x, stage)
+
+    def _staged_rows(self, m: int, tile_m: int) -> int:
+        """Rows a call of ``m`` rows runs on staged (copied into the entry's
+        buffer: an odd K, whose buffer has the zero K column), or 0 for x
+        read in place (rows short of a whole tile too)."""
+        return m if self.k % 2 else 0
+
+    def _run(self, entry: Entry, x: Tensor, staged: int) -> Tensor:
+        """The entry's call of dense bf16 ``x`` on ``staged`` rows of its
+        buffer (0: x in place; under ``entry.lock``)."""
+        m = int(x.shape[0])
+        if staged:
+            (stage,) = entry.rows(staged)
+            self._stage(x, entry.rows(m)[0])
+            x = stage
+        out = entry.call(x)
+        if out is REFUSED:  # no native call: the same kernel through Helion
+            rows = int(x.shape[0])
+            out = entry.kernel(x.view(rows, self.k_even // 2, 2), *entry.bound)
+            out = out.view(rows, -1)
+        return out[:m] if staged > m else out
+
+    def __call__(self, x: Tensor, bias: Tensor | None = None) -> Tensor:
+        # The messages only on a refusal: formatting them costs per call.
+        if x.dim() != 2 or x.shape[1] != self.k:
+            require(
+                False,
+                "PrepackedLinear",
+                f"x must be [M, {self.k}] for a [{self.n}, {self.k}] weight, got {tuple(x.shape)}",
+            )
+        if bias is not None and (
+            bias.shape != (self.n,) or bias.dtype != x.dtype or bias.device != x.device
+        ):
+            require(
+                False,
+                "PrepackedLinear",
+                f"bias must be [{self.n}] of {x.dtype} on {x.device}, got "
+                f"{tuple(bias.shape)} of {bias.dtype} on {bias.device}",
+            )
+        if x.dtype != torch.bfloat16:
+            weight = self.weight.to(dtype=x.dtype, device=x.device)
+            return matmul(x, weight, trans_b=True, bias=bias)
+        m = int(x.shape[0])
+        if m == 0:
+            return torch.empty(0, self.n, dtype=x.dtype, device=x.device)
+        if x.stride() != self._dense:
+            x = as_dense(x)
+        top = row_bucket(m)
+        if bias is None:
+            plain = self._plain.get(top)
+            if plain is None:
+                tiles = self._tiles.get(top) or self._tiles_of(top)
+                plain = self._plain[top] = (self._entry(tiles, "none"), tiles.tile_m)
+            entry, tile_m = plain
+            staged = self._staged_rows(m, tile_m)
+            if not staged:
+                out = entry.call(x)
+                if out is REFUSED:
+                    out = self._run(entry, x, 0)
+            else:
+                with entry.lock:
+                    out = self._run(entry, x, staged)
+            return out if int(out.shape[1]) == self.n else out[:, : self.n]
+        tiles = self._tiles.get(top) or self._tiles_of(top)
+        direct = self._direct.get(tiles.key)
+        entry = None
+        if direct is not None:
+            if bias is direct[0] and bias.data_ptr() == direct[1]:
+                entry = direct[2]
+        elif tiles.panels * tiles.panel == self.n and bias.is_contiguous():
+            entry = self._direct_entry(tiles, bias)
+        copy = entry is None
+        if copy:
+            entry = self._calls.get((tiles.key, "copy")) or self._entry(tiles, "copy")
+        staged = self._staged_rows(m, tiles.tile_m)
+        if not staged and not copy:
+            out = self._run(entry, x, 0)
+        else:
+            with entry.lock:
+                if copy:
+                    entry.consts[0][: self.n].copy_(bias)
+                out = self._run(entry, x, staged)
+        return out if int(out.shape[1]) == self.n else out[:, : self.n]
