@@ -75,9 +75,12 @@ inputs:
 
 | Field | Required | Type | Description |
 |---|---|---|---|
-| `shape` | yes | list of dim names | Names of dims (declared in a variant's `dims`) composing the tensor's shape. |
+| `shape` | yes | list of dim names | Names of dims (declared in a variant's `dims`) composing the tensor's shape. An entry may also be a number or a [formula](#formula-fields-flop-mem_bytes) over dims, e.g. `N + 1`. |
 | `dtype` | yes | string | A torch dtype name (`float32`, `float16`, `bfloat16`, `int64`, `bool`, ...), or `inherit` to reuse the variant's own `dtype`. |
-| `range` | no | `[low, high]` | Value range for integer/bool inputs. Each bound is a number or a dim name. |
+| `range` | no | `[low, high]` | Value range for integer/bool inputs, without `high`. Each bound is a number, a dim name, or a formula over dims. |
+| `distinct` | no | bool | Integer values without duplicates along the last dim, e.g. for an index mapping. |
+| `choices` | no | list of values | Draw every element from this list, whatever the dtype, instead of at random from its usual range. |
+| `inplace` | no | bool | The kernel overwrites this input. Every timed call starts from its original values; restoring them isn't timed. |
 | `inits` | no | list of strings | Initialization transforms applied in order (see [Input init transforms](#input-init-transforms)). |
 
 ### Input init transforms
@@ -96,6 +99,7 @@ Values for `inputs.<name>.inits`:
 | `transpose` | Transpose a 2D tensor. |
 | `uniform` | Fill with `Uniform(-1, 1)`. |
 | `rademacher` | Fill with random ±1 values. |
+| `offsets` | Turn the counts in the last dim into offsets: 0, then the running sum. |
 
 ## Inits
 
@@ -205,3 +209,23 @@ This is equivalent to writing three separate variants that share the same
 - `params` must only reference names declared under `inputs`.
 - If any input uses `dtype: inherit`, the variant must set its own `dtype`.
 - Custom variant category names beyond standardized keys e.g., `ci` or `bench-gpu`, are allowed
+
+## Suites
+
+A suite is a directory `problems/specs/<suite>/<group>/<problem>.yaml`, selected
+with `--suite <suite>` of `ai-bench` and `ai-bench-compare` (default:
+`KernelBench`, whose groups are `level1` to `level4`). The runner looks for the
+other files by the same names:
+
+| What | Where |
+|---|---|
+| Spec | `problems/specs/<suite>/<group>/<problem>.yaml` |
+| PyTorch reference | `references/<suite>/<group>/<problem>.py` (KernelBench: `third_party/KernelBench/KernelBench/<group>/<problem>.py`) |
+| Other backends | `backends/<backend>/<device>/<suite>/<group>/<problem>.py` |
+
+The reference is a `Model(torch.nn.Module)` whose constructor takes the
+spec's `inits`; its own `get_inputs` and `get_init_inputs` are not used.
+
+Integer and boolean outputs have to be equal; tolerances apply to floating-point
+ones. A reference may return several tensors; `ai-bench-compare` checks every one of
+them, and a different number or structure of outputs fails the check.

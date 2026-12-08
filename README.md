@@ -261,6 +261,7 @@ Notes legend:
 | Option | Description |
 |--------|-------------|
 | `--kernel KERNEL_PATH SPEC_PATH` | Run a kernel with a spec (default: KernelBench) |
+| `--suite SUITE` | Problem suite, a directory of the specs (default: KernelBench) |
 | `--xpu` | Run on Intel XPU (default: CPU) |
 | `--cuda` | Run on Nvidia GPU (default: CPU) |
 | `--triton` | Use Triton backend (default: PyTorch eager) |
@@ -342,6 +343,7 @@ Environment variables used for project configuration:
 | `AIBENCH_LOG=INFO\|DEBUG\|...` | Globally overrides logging level |
 | `AIBENCH_SPECS_DIR` | Path to specs directory |
 | `AIBENCH_KERNELS_DIR` | Path to PyTorch kernels directory |
+| `AIBENCH_REFERENCES_DIR` | Path to PyTorch references of the suites other than KernelBench |
 | `AIBENCH_TRITON_KERNELS_DIR` | Path to Triton kernels directory |
 | `AIBENCH_HELION_KERNELS_DIR` | Path to Helion kernels directory |
 | `AIBENCH_HELION_MLIR_KERNELS_DIR` | Path to Helion-MLIR kernels directory |
