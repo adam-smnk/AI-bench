@@ -7,7 +7,6 @@ one pass.
 
 from __future__ import annotations
 
-import os
 from typing import Callable
 
 import helion.language as hl
@@ -16,6 +15,7 @@ from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
+from .kernels import omp_threads
 from .kernels import per_config
 
 # f32 elements of a tile's rows: its intermediates stay in L2.
@@ -26,19 +26,12 @@ _IN_PLACE_TILE_ELEMENTS = 1 << 12
 
 
 @per_config(backend="mlir")
-def _softmax_kernel(
-    x: Tensor, whole: hl.constexpr, in_place: hl.constexpr = hl.constexpr(False)
-) -> Tensor:
+def _softmax_kernel(x: Tensor, in_place: hl.constexpr = hl.constexpr(False)) -> Tensor:
     """Softmax over the last dim of ``[M, N]`` in passes over column chunks:
     row maxima, sums of exponentials, then the normalized output. Whole-row
     ops instead get the row reduction fused into, and recomputed by, every
-    chunk of the store.
-
-    The ``whole`` columns of whole chunks reduce lane by lane across chunks,
-    one reduction per row at the end. A partial last chunk reduces over its
-    own columns, so its padding is masked out (``_mask_to``): lane-wise, the
-    padded lanes' zeros would enter the maximum and add ``exp(-max)`` per
-    lane to the sum.
+    chunk of the store. Chunks reduce lane by lane, with one reduction per row
+    at the end.
 
     ``in_place`` writes into ``x``: a tile's row statistics are reduced before
     its store pass, which reads each chunk before writing it."""
@@ -51,22 +44,13 @@ def _softmax_kernel(
         out = output_pool.empty_like(x)
     for tile_m in hl.tile(m):
         top = hl.full([tile_m, block_n], float("-inf"), dtype=torch.float32)
-        for tile_n in hl.tile(whole, block_size=block_n):
+        for tile_n in hl.tile(n, block_size=block_n):
             top = torch.maximum(top, x[tile_m, tile_n].to(torch.float32))
         row_top = torch.amax(top, dim=-1, keepdim=True)
-        if whole < n:
-            for tile_n in hl.tile(whole, n, block_size=block_n):
-                tail = torch.amax(x[tile_m, tile_n].to(torch.float32), -1, True)
-                row_top = torch.maximum(row_top, tail)
         total = hl.zeros([tile_m, block_n], dtype=torch.float32)
-        for tile_n in hl.tile(whole, block_size=block_n):
+        for tile_n in hl.tile(n, block_size=block_n):
             total = total + torch.exp(x[tile_m, tile_n].to(torch.float32) - row_top)
-        row_total = total.sum(-1, keepdim=True)
-        if whole < n:
-            for tile_n in hl.tile(whole, n, block_size=block_n):
-                e = torch.exp(x[tile_m, tile_n].to(torch.float32) - row_top)
-                row_total = row_total + e.sum(-1, keepdim=True)
-        inv = 1.0 / row_total
+        inv = 1.0 / total.sum(-1, keepdim=True)
         for tile_n in hl.tile(n, block_size=block_n):
             e = torch.exp(x[tile_m, tile_n].to(torch.float32) - row_top)
             out[tile_m, tile_n] = (e * inv).to(x.dtype)
@@ -123,15 +107,11 @@ def _group_norm_kernel(
     return out
 
 
-def _threads() -> int:
-    return int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
-
-
 def _row_tile(
     rows: int, width: int, other_tiles: int = 1, elements: int = _TILE_ELEMENTS
 ) -> int:
     """Rows per tile: within ``elements`` and leaving every thread a tile."""
-    per_thread = -(-rows * other_tiles // _threads())
+    per_thread = -(-rows * other_tiles // omp_threads())
     return max(1, min(elements // width, per_thread))
 
 
@@ -145,12 +125,11 @@ def softmax(x: Tensor, in_place: bool = False) -> Tensor:
     if n == 1:
         return _softmax_one_kernel((_row_tile(m, 1),))(x.contiguous())
     block_n = min(n, 128)
-    whole = hl.constexpr(n // block_n * block_n)
     # The column block is registered first.
     elements = _IN_PLACE_TILE_ELEMENTS if in_place else _TILE_ELEMENTS
     tile_m = _row_tile(m, block_n, elements=elements)
     kernel = _softmax_kernel((block_n, tile_m))
-    return kernel(x.contiguous(), whole, hl.constexpr(in_place))
+    return kernel(x.contiguous(), hl.constexpr(in_place))
 
 
 def group_norm(

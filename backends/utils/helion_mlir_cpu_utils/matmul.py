@@ -42,6 +42,7 @@ from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
+from .kernels import omp_threads
 from .kernels import per_config
 
 # Helion flags the host-side `out is None` check as an unfused tensor operation.
@@ -385,13 +386,15 @@ def _fused_pack_tiles(
     whole register tiles of padding. The f32 accumulator stays within 1 MiB,
     the stack promotion limit of ``pipeline.yaml``: heap buffers per tile cost
     malloc and page faults. K runs in the fewest chunks whose packed operands
-    stay within 512 KiB each.
+    stay within 512 KiB each. A K of one AMX step (32) is one chunk.
     """
-    k_even = k // (2 * BLOCK_K) * 2 * BLOCK_K
+    k_even = k if k == BLOCK_K else k // (2 * BLOCK_K) * 2 * BLOCK_K
     if tiles is not None:
         tile_m, tile_n, tile_k = tiles
     else:
         tile_m, tile_n, tile_k = _fused_pack_heuristic(m, n, k, k_even, trans_a)
+    if k == BLOCK_K:
+        tile_k = k
     k_chunked = k_even // tile_k * tile_k
     rest = max(k_even - k_chunked, 2 * BLOCK_K)
     return [tile_m, tile_n, tile_k, rest], k_chunked, k_even
@@ -400,7 +403,7 @@ def _fused_pack_tiles(
 def _fused_pack_heuristic(
     m: int, n: int, k: int, k_even: int, trans_a: bool
 ) -> tuple[int, int, int]:
-    threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
+    threads = omp_threads()
 
     def rows(tile_n: int) -> tuple[int, int]:
         tiles_m = max(1, threads // -(-n // tile_n))
@@ -429,8 +432,6 @@ def _fused_pack_heuristic(
         tiles_m, tile_m = rows(tile_n)
         chunk_cols = tile_n
     tile_m = _balanced_rows(m, -(-n // tile_n), tile_m, threads)
-    # A single-chunk K loop is what the AMX rewrite of a one-register-tile
-    # accumulator handles.
     packed = max(chunk_cols, tile_m if trans_a else 0)
     max_chunk = _MAX_K_CHUNK * 4 * BLOCK_N // packed
     # A read in place from aligned rows: one chunk while its packed B fits
@@ -790,7 +791,7 @@ def _prepacked_tile_m(m: int, panels: int, panel: int) -> int:
     """Rows of a :func:`_matmul_prepacked_vnni` tile: every thread a tile, the
     f32 accumulator within 1 MiB, whole register tiles (a ragged row tile loses
     AMX: 768-column panels gave 341 rows)."""
-    threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
+    threads = omp_threads()
     tiles_m = max(1, threads // panels)
     return min(
         _round_up(-(-m // tiles_m), BLOCK_M),
@@ -999,8 +1000,6 @@ def _one_tile_per_thread_panel(n: int, threads: int) -> int | None:
     Every tile of few rows reads all of A's K for those rows, and an A beyond
     L2 streams from L3 again for each tile a thread runs. One tile per thread
     keeps most of those reads out of L3, with DRAM reads unchanged."""
-    if threads < 1:  # an invalid OMP_NUM_THREADS: the cost rule's business
-        return None
     for panel in (512, 256, 128):
         panels = -(-n // panel)
         if panels >= threads and -(-panels // threads) * panel * threads * 8 <= n * 9:
@@ -1065,7 +1064,7 @@ def vnni_panel(m: int, n: int, k: int | None = None) -> int:
     tiles of ``_MIN_SHARED_ROWS`` rows: 64 columns, unless a wider panel that
     adds no rest rows and no padding saves a quarter of the operand bytes per
     tile, or removes 64 columns' rest rows."""
-    threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
+    threads = omp_threads()
 
     # Each tile reads all K of its rows of A and of its panel, so its operand
     # bytes grow with rows + columns; rows count twice, as A is read by every
@@ -1104,7 +1103,7 @@ def tall_output_tiles(m: int, n: int, k: int) -> tuple[int, int, int] | None:
 
     The default tiles are as tall and narrow as the accumulator allows, and each
     column of tiles reads A's rows again from L3 or DRAM; whole rows read it once."""
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     if n <= 0 or n % BLOCK_N or k <= 0 or k % (2 * BLOCK_K) or n * k * 2 > 1 << 20:
         return None
     rows = 1 << (((1 << 18) // n).bit_length() - 1) if n <= 1 << 18 else 0
@@ -1125,7 +1124,7 @@ def whole_row_tiles(m: int, n: int, panel: int | None = None) -> tuple[int, int]
     For an A that a later kernel rewrites: lines that several cores cached
     while reading it make that rewrite slow, as when a layer's output is the
     next layer's input on every call. Whole rows keep readers per row few."""
-    threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
+    threads = omp_threads()
     rows = m // threads
     if m % threads or rows % BLOCK_M or rows < _MIN_SHARED_ROWS:
         return None
@@ -1246,12 +1245,99 @@ _SPLIT_K_SUM = helion.kernel(
 )
 
 
-def _omp_threads() -> int:
-    """The thread count OpenMP uses at the outermost level: the first entry of
-    ``OMP_NUM_THREADS`` (a list such as ``64,8`` sets nested levels), else
-    the CPU count."""
-    value = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
-    return int(value) if value.isdigit() and int(value) > 0 else os.cpu_count() or 1
+@per_config(backend="mlir", static_shapes=True)
+def _split_k_partials_vnni(a3: Tensor, b3: Tensor) -> Tensor:
+    """:func:`_split_k_partials` of bf16 operands: each tile packs its K chunks into
+    AMX's VNNI layouts, as :func:`_matmul_fused_pack`."""
+    m, splits, chunk = a3.shape
+    n = b3.size(2)
+    chunk = hl.specialize(chunk)
+    hl.specialize(b3.size(1))
+    out = output_pool.empty((splits, m, n), dtype=torch.float32, device=a3.device)
+    for tile_s, tile_m, tile_n in hl.tile([splits, m, n]):
+        acc = hl.zeros([tile_s, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(chunk):
+            a, b = a3[tile_m, tile_s, tile_k], b3[tile_s, tile_k, tile_n]
+            a4 = a.reshape(a.size(0), a.size(1), a.size(2) // 2, 2)
+            b4 = b.reshape(b.size(0), b.size(1) // 2, 2, b.size(2)).permute(0, 1, 3, 2)
+            acc = acc + torch.einsum("mscv,scnv->smn", a4, b4)
+        out[tile_s, tile_m, tile_n] = acc
+    return out
+
+
+# K elements per split of a bf16 split-K GEMM, and per chunk of one: a tile's packed
+# operands then stay in L2, with those of the rest of the tile's K.
+_SPLIT_K_VNNI_CHUNK = 2048
+# Smallest K of a bf16 split-K GEMM and, per unit of K, its most output elements: the
+# partial sums take S x M x N f32, the operands (M + N) x K bf16.
+_SPLIT_K_VNNI_MIN_K = 8192
+_SPLIT_K_VNNI_MAX_OUTPUT = 16
+
+
+def _split_k_vnni_tiles(m: int, n: int, k: int) -> tuple[int, int, int] | None:
+    """Splits and tile (rows, columns) of :func:`_split_k_partials_vnni` for a bf16
+    GEMM of few output elements for its K, or ``None``. Tiles are columns of up to
+    128, as tall as one tile per thread allows, narrower when that leaves less
+    than 64 rows (:func:`_matmul_fused_pack`'s tiles of such outputs are so small
+    that each operand element is read by many of them)."""
+    if (
+        k < _SPLIT_K_VNNI_MIN_K
+        or m * n > _SPLIT_K_VNNI_MAX_OUTPUT * k
+        or m % BLOCK_M
+        or n % BLOCK_N
+    ):
+        return None
+    threads = omp_threads()
+    splits = min(threads, k // _SPLIT_K_VNNI_CHUNK)
+    while splits > 1 and k % (splits * 2 * BLOCK_K):
+        splits -= 1
+    if splits < 2:
+        return None
+    tile_m, tile_n = m, next(c for c in (4 * BLOCK_N, 64, BLOCK_N) if n % c == 0)
+
+    def short() -> bool:
+        idle = (m // tile_m) * (n // tile_n) * splits < threads
+        return idle or tile_m * tile_n > 1 << 18  # 1 MiB of f32
+
+    while short() and tile_m % 64 == 0 and tile_m > 64:
+        tile_m //= 2
+    while short() and tile_n > BLOCK_N:
+        tile_n //= 2
+    while short() and tile_m % 64 == 0:
+        tile_m //= 2
+    return splits, tile_m, tile_n
+
+
+def _split_k_vnni_call(
+    a: Tensor, b: Tensor, tiles: tuple[int, int, int]
+) -> Callable[[Tensor, Tensor], Tensor]:
+    """``a @ b`` as :func:`_matmul_split_k`, of bf16 operands on
+    :func:`_split_k_vnni_tiles`, with its host work done once where the backend
+    has native calls."""
+    splits, tile_m, tile_n = tiles
+    m, k = map(int, a.shape)
+    n, part = int(b.shape[1]), k // splits
+    chunk = _SPLIT_K_VNNI_CHUNK if part % _SPLIT_K_VNNI_CHUNK == 0 else part
+    kernel = _split_k_partials_vnni((1, tile_m, tile_n, chunk))
+
+    def partials(a: Tensor, b: Tensor) -> Tensor:
+        a, b = a.contiguous(), b.contiguous()
+        return kernel(a.view(m, splits, part), b.view(splits, part, n))
+
+    def total(parts: Tensor) -> Tensor:
+        return _SPLIT_K_SUM(parts, a.dtype)
+
+    if _prepared_call is not None and a.is_contiguous() and b.is_contiguous():
+        args = (a.view(m, splits, part), b.view(splits, part, n))
+        partials = (
+            _prepared_call(
+                kernel.bind(args), args, [0, 1], partials, views=[(m, k), (k, n)]
+            )
+            or partials
+        )
+        args = (partials(a, b), a.dtype)
+        total = _prepared_call(_SPLIT_K_SUM.bind(args), args, [0], total) or total
+    return lambda a, b: total(partials(a, b))
 
 
 def _split_k(
@@ -1274,7 +1360,7 @@ def _split_k(
         return 0
     if m % _SPLIT_K_TILE_M or n % _SPLIT_K_TILE_N:
         return 0
-    threads = _omp_threads()
+    threads = omp_threads()
     tiles = (m // _SPLIT_K_TILE_M) * (n // _SPLIT_K_TILE_N)
     splits = 1
     while (
@@ -1396,7 +1482,7 @@ def _f32_fused_tiles(m: int, n: int, k: int) -> tuple[int, int, int] | None:
     tile_m, tile_n = side(m), side(n)
     if tile_m is None or tile_n is None:
         return None
-    threads = _omp_threads()
+    threads = omp_threads()
     while (m // tile_m) * (n // tile_n) < threads:
         if tile_m >= tile_n and tile_m > _F32_MIN_TILE:
             tile_m //= 2
@@ -1419,7 +1505,7 @@ def _matmul_f32_fused(
     m = int(a.shape[1]) if trans_a else int(a.shape[0])
     n = int(b.shape[0]) if trans_b else int(b.shape[1])
     k = int(a.shape[0]) if trans_a else int(a.shape[1])
-    key = ("f32", m, n, k, trans_a, trans_b, _omp_threads(), epilogue)
+    key = ("f32", m, n, k, trans_a, trans_b, omp_threads(), epilogue)
     if (cached := _FUSED_PACK_BOUND.get(key)) is None:
         tiles = _f32_fused_tiles(m, n, k)
         if tiles is None:
@@ -1497,9 +1583,27 @@ def matmul(
     k_pad = _round_up(k, BLOCK_K)
 
     if a.dtype == torch.bfloat16:
+        if (
+            bias is None
+            and scale is None
+            and shift is None
+            and epilogue is identity_epilogue
+            and block_sizes is None
+            and not (trans_a or trans_b)
+            and m * n <= _SPLIT_K_VNNI_MAX_OUTPUT * k
+        ):
+            key = ("split_k", m, n, k, omp_threads())
+            if (cached := _FUSED_PACK_BOUND.get(key)) is not None:
+                _FUSED_PACK_BOUND.move_to_end(key)
+                return cached[0](a, b)
+            if (split := _split_k_vnni_tiles(m, n, k)) is not None:
+                cached = _FUSED_PACK_BOUND[key] = (_split_k_vnni_call(a, b, split), ())
+                if len(_FUSED_PACK_BOUND) > _FUSED_PACK_BOUND_SIZE:
+                    _FUSED_PACK_BOUND.popitem(last=False)
+                return cached[0](a, b)
         scale = _affine_vector(scale, n, n, a)
         shift = _affine_vector(shift, n, n, a)
-        if min(m, n) >= BLOCK_M and k >= 2 * BLOCK_K:
+        if min(m, n) >= BLOCK_M and (k == BLOCK_K or k >= 2 * BLOCK_K):
             bound, consts = _matmul_fused_pack_bound(
                 a,
                 b,
@@ -1512,8 +1616,8 @@ def matmul(
                 shift=shift,
             )
             return bound(a, b, bias, scale, shift, epilogue, *consts)
-        # Smaller than one tile: padded to one (K to pairs of AMX steps of 32).
-        k_fused = _round_up(k, 2 * BLOCK_K)
+        # Smaller than one tile: padded to one (K to one AMX step of 32, or pairs).
+        k_fused = k_pad if k_pad == BLOCK_K else _round_up(k, 2 * BLOCK_K)
         a_p = pad_2d(a, k_fused, m_pad) if trans_a else pad_2d(a, m_pad, k_fused)
         b_p = pad_2d(b, n_pad, k_fused) if trans_b else pad_2d(b, k_fused, n_pad)
         bias_p, scale_p, shift_p = (
@@ -1898,14 +2002,8 @@ def _bmm_batched_tiles(batch: int, m: int, n: int, k: int) -> tuple[int, ...] | 
     :data:`_BMM_MAX_ACC_BYTES`, or the tile is one AMX block; K in chunks up to
     :data:`_BMM_MAX_K_CHUNK`. ``None`` for few slices (:data:`_BMM_MIN_BATCH`) or where the
     tiles wouldn't be whole AMX blocks."""
-    threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
-    if (
-        threads < 1
-        or batch < _BMM_MIN_BATCH
-        or m % BLOCK_M
-        or n % BLOCK_N
-        or k % (2 * BLOCK_K)
-    ):
+    threads = omp_threads()
+    if batch < _BMM_MIN_BATCH or m % BLOCK_M or n % BLOCK_N or k % (2 * BLOCK_K):
         return None
     tile_m, tile_n = m, n
     while (
@@ -1921,7 +2019,7 @@ def _bmm_batched_tiles(batch: int, m: int, n: int, k: int) -> tuple[int, ...] | 
         else:
             break  # Idle threads cost less than a parallel kernel per small slice.
     if tile_m == BLOCK_M and tile_n == BLOCK_N:
-        # K in chunks on a tile of one AMX block doesn't reach AMX.
+        # One AMX block accumulates in tile registers over all of K.
         return (1, tile_m, tile_n, k)
     chunk = next(c for c in range(_BMM_MAX_K_CHUNK, 0, -2 * BLOCK_K) if k % c == 0)
     return (1, tile_m, tile_n, chunk)
