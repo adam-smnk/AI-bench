@@ -282,6 +282,24 @@ def _write_rows(output, indices, starts, contents, offsets):
     return (out,)
 
 
+def _top_k_top_p(logits, k, p):
+    out = logits.clone()
+    for i, row in enumerate(logits.double().tolist()):
+        order = sorted(range(len(row)), key=lambda j: (row[j], -j))
+        kth = row[order[len(row) - min(max(k[i].item(), 1), len(row))]]
+        kept = [j for j in order if row[j] >= kth]
+        mass = [math.exp(row[j] - row[kept[-1]]) for j in kept]
+        total, acc, cut = sum(mass), 0.0, 1 - p[i].item()
+        dropped = {j for j in range(len(row)) if row[j] < kth}
+        for n, j in enumerate(kept[:-1]):  # ascending; the largest stays
+            acc += mass[n]
+            if acc / total <= cut:
+                dropped.add(j)
+        for j in dropped:
+            out[i, j] = -INF
+    return (out,)
+
+
 DEFINITIONS = {
     "01_greedy_sample": _greedy,
     "02_sampled_and_rejected": _counts,
@@ -303,6 +321,7 @@ DEFINITIONS = {
     "19_penalties": _penalties,
     "20_bad_words": _bad_words,
     "21_write_rows": _write_rows,
+    "22_top_k_top_p": _top_k_top_p,
 }
 
 
@@ -336,6 +355,12 @@ class TestReferences:
 BACKENDS = [ai_hc.Backend.TRITON, ai_hc.Backend.HELION_MLIR]
 
 
+# Kernels only some backends have.
+ONLY = {"22_top_k_top_p": [ai_hc.Backend.HELION_MLIR]}
+# Logits must be finite or -inf.
+NO_EDGE_ROWS = ["22_top_k_top_p"]
+
+
 def _edge_rows(logits):
     """Rows with special values and ties in place of the first ones."""
     n = logits.shape[1]
@@ -356,12 +381,18 @@ def test_kernels_match_reference(problem, backend):
     pytest.importorskip(
         "triton.backends.cpu" if backend == "triton" else "helion_mlir_backend"
     )
+    if backend not in ONLY.get(problem, BACKENDS):
+        pytest.skip(f"no {backend} kernel")
     cases = zip(_cases(problem), _cases(problem, backend))
     for (ref, inputs), (model, _) in cases:
         expected = _run(ref, inputs)
         _assert_same(_run(model, inputs), expected)
         _assert_same(_run(model, inputs), expected)
-        if inputs[0].is_floating_point() and len(inputs[0]) >= 4:
+        if (
+            inputs[0].is_floating_point()
+            and len(inputs[0]) >= 4
+            and problem not in NO_EDGE_ROWS
+        ):
             edge = [_edge_rows(inputs[0]), *inputs[1:]]
             _assert_same(_run(model, edge), _run(ref, edge))
 
@@ -412,6 +443,16 @@ def _portable_kernel(reference_mode):
     return kernel
 
 
+def _fresh_kernels(monkeypatch):
+    """Empty kernel caches and prepared calls for the helpers the problems
+    call, so that they build their kernels with the patched helion.kernel."""
+    from vllm_cpu_checks import fresh_prepared
+
+    from helion_mlir_cpu_utils import vllm_topk_topp
+
+    fresh_prepared(monkeypatch, vllm_topk_topp)
+
+
 class TestPortable:
     """The kernels are valid Helion, not only what the MLIR backend accepts."""
 
@@ -421,6 +462,7 @@ class TestPortable:
     def test_reference_mode(self, problem, monkeypatch):
         """Test Helion's reference mode, which runs plain torch, gives the result."""
         pytest.importorskip("helion_mlir_backend")
+        _fresh_kernels(monkeypatch)
         monkeypatch.setattr("helion.kernel", _portable_kernel(reference_mode=True))
         for (ref, inputs), (model, _) in zip(
             _cases(problem), _cases(problem, ai_hc.Backend.HELION_MLIR)
@@ -431,6 +473,7 @@ class TestPortable:
     def test_triton_code(self, problem, monkeypatch):
         """Test Helion's own code generation takes the kernel and its config."""
         pytest.importorskip("helion_mlir_backend")
+        _fresh_kernels(monkeypatch)
         monkeypatch.setattr("helion.kernel", _portable_kernel(reference_mode=False))
         model, inputs = next(_cases(problem, ai_hc.Backend.HELION_MLIR))
         with pytest.raises(_GeneratedError) as generated:
