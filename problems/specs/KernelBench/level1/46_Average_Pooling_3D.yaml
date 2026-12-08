@@ -33,3 +33,16 @@ simple-cpu:
       KERNEL_SIZE: 3
       STRIDE: 2
       PADDING: 1
+
+bench-cpu:
+  - params: [x]
+    dtype: float32
+    dims:
+      BATCH_SIZE: 2
+      CHANNELS: 32
+      DEPTH: 64
+      HEIGHT: 64
+      WIDTH: 128
+      KERNEL_SIZE: 3
+      STRIDE: 2
+      PADDING: 1

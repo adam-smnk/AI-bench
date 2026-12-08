@@ -25,3 +25,13 @@ simple-cpu:
       HEIGHT: 128
       WIDTH: 128
       KERNEL_SIZE: 3
+
+bench-cpu:
+  - params: [x]
+    dtype: float32
+    dims:
+      BATCH_SIZE: 32
+      CHANNELS: 64
+      HEIGHT: 256
+      WIDTH: 256
+      KERNEL_SIZE: 11

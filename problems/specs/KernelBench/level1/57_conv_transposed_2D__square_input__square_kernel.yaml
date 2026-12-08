@@ -29,3 +29,15 @@ simple-cpu:
       KERNEL_SIZE: 3
       HEIGHT: 64
       WIDTH: 64
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      BATCH_SIZE: 8
+      IN_CHANNELS: 64
+      OUT_CHANNELS: 64
+      KERNEL_SIZE: 3
+      HEIGHT: 256
+      WIDTH: 256
+    flop: "2*BATCH_SIZE*IN_CHANNELS*HEIGHT*WIDTH*OUT_CHANNELS*KERNEL_SIZE*KERNEL_SIZE"
