@@ -19,6 +19,7 @@ from .kernels import per_config
 from .linear import CACHE_PREPACKED_WEIGHTS_ENV
 from .linear import AffineLinearCache
 from .linear import LinearCache
+from .linear import PrepackedLinear
 from .linear import cache_prepacked_weights
 from .linear import linear
 from .linear import linear_affine
@@ -61,6 +62,7 @@ __all__ = [
     "AffineLinearCache",
     "ConvCache",
     "LinearCache",
+    "PrepackedLinear",
     "avg_pool_nd",
     "bmm",
     "cache_prepacked_weights",

@@ -31,7 +31,9 @@ costs one kernel instead of a matmul kernel followed by an elementwise one.
 from __future__ import annotations
 
 from collections import OrderedDict
+import functools
 import os
+import threading
 from typing import TYPE_CHECKING
 from typing import Callable
 
@@ -88,6 +90,57 @@ def _pad_kernel(x: Tensor, rows: hl.constexpr, cols: hl.constexpr) -> Tensor:
 def pad_2d(x: Tensor, rows: int, cols: int) -> Tensor:
     """Contiguous ``x`` zero-padded to ``[rows, cols]``."""
     return _pad_kernel(x, hl.constexpr(rows), hl.constexpr(cols))
+
+
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[32, 32]))
+def _stage_kernel(x: Tensor, stage: Tensor) -> Tensor:
+    """``x`` copied into the top-left corner of ``stage``; the rest of
+    ``stage`` is left as it is."""
+    rows, cols = x.shape
+    for tr, tc in hl.tile([rows, cols]):
+        stage[tr, tc] = x[tr, tc]
+    return stage
+
+
+@helion.kernel(
+    backend="mlir", static_shapes=False, config=helion.Config(block_sizes=[32, 32])
+)
+def stage_rows_kernel(x: Tensor, stage: Tensor) -> None:
+    """:func:`_stage_kernel` with the row count a runtime size (``x`` and
+    ``stage`` of the same rows; the columns fixed)."""
+    rows, cols = x.shape
+    cols = hl.specialize(cols)
+    hl.specialize(stage.size(1))
+    for tr, tc in hl.tile([rows, cols]):
+        stage[tr, tc] = x[tr, tc]
+
+
+def _stage_copy(x: Tensor, stage: Tensor) -> Callable[[Tensor], object]:
+    """A call copying an activation like ``x`` into ``stage``'s corner: on
+    this thread if the corner is contiguous rows, else (an odd K) by
+    :func:`_stage_kernel`, natively where the backend allows it: the kernel
+    writes the stage in parallel tiles, as the GEMM after it reads it, not
+    all of it from this thread."""
+    m, k = map(int, x.shape)
+    corner = stage[:m, :k]
+    if corner.is_contiguous():
+        return corner.copy_
+    bound = _stage_kernel.bind((x, stage))
+
+    def call(v: Tensor) -> Tensor:
+        return bound(v, stage)
+
+    if _prepared_call is None:
+        return call
+    call(x)  # the native run is recorded by a first call
+    native = _prepared_call(bound, (x, stage), [0, 1], lambda v, st: bound(v, st))
+    if native is None:
+        return call
+
+    def native_call(v: Tensor) -> object:
+        return native(v, stage)
+
+    return native_call
 
 
 @helion.kernel(backend="mlir", config=_PACK_CONFIG)
@@ -340,8 +393,27 @@ _MAX_K_CHUNK = 2048
 _MAX_K_SINGLE = 3072
 # bf16 elements of a cache line.
 _LINE_ELEMENTS = 32
+# Bytes of a tile's f32 accumulator, a per-thread buffer that K chunks reload
+# and store: half of the 2 MiB per-core L2 of SPR/EMR, so that it stays in L2
+# next to a chunk of the operands it accumulates.
+_ACC_BYTES = 1 << 20
+_ACC_ELEMENTS = _ACC_BYTES // 4
 # Rows of a tile below which packing its B chunks costs more than sharing them.
 _MIN_SHARED_ROWS = 256
+# Rows below which :func:`_prepacked_tile_m` does not shorten a tile to balance
+# the threads' rounds of tiles (each row tile reads its panels once more).
+_MIN_BALANCED_TILE_ROWS = 128
+# Few-row tiles keep all rows (each panel read by one thread) while their panels
+# give at least a 1/_WHOLE_ROW_THREAD_SHARE share of the threads a tile. A weight
+# read once per call comes from DRAM, whose bandwidth a part of a socket's cores
+# reach; tiles that split a panel's rows read it once per row tile, at the same
+# time (k2's model-shape page). A quarter: not timed at its boundary.
+_WHOLE_ROW_THREAD_SHARE = 4
+# A dividing tile replaces the default one where it finishes at least
+# 1/_FINISH_MARGIN sooner: the estimate (rounds of tiles times their rows)
+# leaves out that shorter tiles read their panels once more per row tile, so
+# a smaller gain is within its error.
+_FINISH_MARGIN = 8
 # Columns of a VNNI panel of :func:`pack_b_vnni_t` (literal in its pack kernel).
 _VNNI_PANEL = 64
 # K pairs per tile of :func:`pack_b_vnni_t` (literal in its pack kernel).
@@ -410,7 +482,7 @@ def _fused_pack_heuristic(
         tile_m = min(
             _round_up(-(-m // tiles_m), BLOCK_M),
             m // BLOCK_M * BLOCK_M,
-            (1 << 18) // tile_n,
+            _ACC_ELEMENTS // tile_n,
         )
         return tiles_m, tile_m
 
@@ -740,6 +812,10 @@ def _matmul_prepacked_vnni_call(
     panels, pairs_b, panel, vnni = map(int, b4.shape)
     m, k = map(int, a.shape)
     n_pad = panels * panel
+    if k % 2 and a.dtype == torch.bfloat16:
+        # A weight packed with a zero K column (linear's _pack_weight).
+        a = pad_2d(a.contiguous(), m, k + 1)
+        k += 1
     if (
         a.dtype != torch.bfloat16
         or b4.dtype != a.dtype
@@ -753,6 +829,9 @@ def _matmul_prepacked_vnni_call(
             f"VNNI-packed RHS {tuple(b4.shape)} {b4.dtype} is incompatible with "
             f"a.shape={tuple(a.shape)} {a.dtype} and n={n}"
         )
+    if m == 0:
+        # No rows: no tile (a row tile of 0 rows divides by zero below).
+        return torch.empty((0, n), dtype=a.dtype, device=a.device)
     a3 = a.contiguous().view(m, k // 2, 2)
 
     def panels2(vector: Tensor | None) -> Tensor | None:
@@ -790,14 +869,44 @@ def _matmul_prepacked_vnni_call(
 def _prepacked_tile_m(m: int, panels: int, panel: int) -> int:
     """Rows of a :func:`_matmul_prepacked_vnni` tile: every thread a tile, the
     f32 accumulator within 1 MiB, whole register tiles (a ragged row tile loses
-    AMX: 768-column panels gave 341 rows)."""
+    AMX: 768-column panels gave 341 rows); for rows of whole register tiles,
+    one that divides them and leaves no round of tiles mostly idle."""
     threads = omp_threads()
     tiles_m = max(1, threads // panels)
-    return min(
+    if m < _MIN_SHARED_ROWS and panels >= threads // _WHOLE_ROW_THREAD_SHARE:
+        # Few rows: tiles of all rows, so each panel is read by one thread
+        # (see _whole_row_panel), while the panels keep enough threads busy.
+        tiles_m = 1
+    limit = max(_ACC_ELEMENTS // panel // BLOCK_M * BLOCK_M, BLOCK_M)
+    tile_m = min(
         _round_up(-(-m // tiles_m), BLOCK_M),
         max(m // BLOCK_M * BLOCK_M, BLOCK_M),
-        max((1 << 18) // panel // BLOCK_M * BLOCK_M, BLOCK_M),
+        limit,
     )
+    if m % BLOCK_M:
+        return tile_m
+
+    # Rows of whole register tiles: rows past the last whole tile would run as
+    # a second kernel of one row of tiles after the bulk, and a last round of
+    # tiles that leaves most threads idle costs a whole round. So a tile that
+    # divides the rows replaces a tile that does not, and one that finishes
+    # _FINISH_MARGIN's share sooner replaces one that does: finishing time is the rounds of
+    # tiles over the threads times the tile's rows; the taller tile of a tie.
+    def finish(rows: int) -> int:
+        return -(-(m // rows) * panels // threads) * rows
+
+    low = min(tile_m, _MIN_BALANCED_TILE_ROWS)
+    divisors = [r for r in range(low, min(m, limit) + 1, BLOCK_M) if not m % r]
+    if not divisors:
+        # No dividing tile of at least that many rows within the accumulator
+        # limit (e.g. 1184 = 32 x 37 rows on 256-column panels).
+        return tile_m
+    best = min(divisors, key=lambda rows: (finish(rows), -rows))
+    if m % tile_m or _FINISH_MARGIN * finish(best) < (_FINISH_MARGIN - 1) * finish(
+        tile_m
+    ):
+        return best
+    return tile_m
 
 
 def _prepacked_k_chunk(pairs_even: int, panel: int, tile_m: int) -> int:
@@ -1007,6 +1116,41 @@ def _one_tile_per_thread_panel(n: int, threads: int) -> int | None:
     return None
 
 
+def _whole_row_panel(m: int, n: int, threads: int, panel: int) -> int | None:
+    """For tiles of few rows on ``panel`` columns that leave threads without a
+    tile or split the rows of a panel between threads: the widest panel, down
+    to ``BLOCK_N`` columns, of at least one tile of all ``m`` rows per thread,
+    if one exists; else, for one row of tiles, ``BLOCK_N`` columns.
+
+    Tiles that split the rows of a panel read that panel once per row tile, at
+    the same time on different cores; with a weight not in cache (each layer's
+    weight is read once per forward pass) one tile of all rows reads it from
+    memory once instead. Idle threads leave their share of the memory
+    bandwidth unused."""
+    panels = -(-n // panel)
+    row_tiles = -(-m // _prepacked_tile_m(m, panels, panel))
+    if panels * row_tiles >= threads and row_tiles == 1:
+        return None
+    for wide in (256, 128, _VNNI_PANEL, BLOCK_N):
+        if (
+            -(-n // wide) >= threads
+            and _round_up(m, BLOCK_M) * wide <= _ACC_ELEMENTS
+            and -(-m // _prepacked_tile_m(m, -(-n // wide), wide)) == 1
+        ):
+            return wide
+    # No panel gives every thread a tile: tiles of all rows on the narrowest
+    # panel keep the most threads busy, where its panels are enough for
+    # _prepacked_tile_m to keep rows whole or there is one row of tiles. A
+    # single tile stays one: two tiles of half its columns each read all of A
+    # (k2's model-shape page).
+    narrow = -(-n // BLOCK_N)
+    if narrow >= threads // _WHOLE_ROW_THREAD_SHARE or (
+        row_tiles == 1 and 1 < panels < narrow
+    ):
+        return BLOCK_N
+    return None
+
+
 def _fallback_panel(
     m: int, n: int, k: int | None, threads: int, cost: Callable[[int], int]
 ) -> int:
@@ -1060,8 +1204,10 @@ def vnni_panel(m: int, n: int, k: int | None = None) -> int:
     Given ``k``, the widest of those whose K runs as one chunk
     (:func:`_single_k_chunk`) comes first.
     Few rows with a large K and at least 1.5 MiB of A: one tile per thread
-    (:func:`_one_tile_per_thread_panel`). Where no panel gives every thread
-    tiles of ``_MIN_SHARED_ROWS`` rows: 64 columns, unless a wider panel that
+    (:func:`_one_tile_per_thread_panel`); other few rows whose tiles would
+    leave threads idle or split a panel's rows: :func:`_whole_row_panel`.
+    Where no panel gives every thread tiles of ``_MIN_SHARED_ROWS`` rows: 64
+    columns, unless a wider panel that
     adds no rest rows and no padding saves a quarter of the operand bytes per
     tile, or removes 64 columns' rest rows."""
     threads = omp_threads()
@@ -1085,7 +1231,8 @@ def vnni_panel(m: int, n: int, k: int | None = None) -> int:
                 return panel
         # One row tile does not give every thread a tile, so the threads split
         # the rows too.
-        return min((_VNNI_PANEL, 128, 256), key=cost)
+        panel = min((_VNNI_PANEL, 128, 256), key=cost)
+        return _whole_row_panel(m, n, threads, panel) or panel
     row_tiles = max(1, m // _MIN_SHARED_ROWS)
     fits = [panel for panel in (256, 128) if -(-n // panel) * row_tiles >= threads]
     single = [panel for panel in fits if k is not None and _single_k_chunk(panel, k)]
@@ -1106,7 +1253,7 @@ def tall_output_tiles(m: int, n: int, k: int) -> tuple[int, int, int] | None:
     threads = omp_threads()
     if n <= 0 or n % BLOCK_N or k <= 0 or k % (2 * BLOCK_K) or n * k * 2 > 1 << 20:
         return None
-    rows = 1 << (((1 << 18) // n).bit_length() - 1) if n <= 1 << 18 else 0
+    rows = 1 << ((_ACC_ELEMENTS // n).bit_length() - 1) if n <= _ACC_ELEMENTS else 0
     if rows < _MIN_SHARED_ROWS or m % rows or m // rows < threads:
         return None
     return rows, n, k
@@ -1119,7 +1266,7 @@ def whole_row_tiles(m: int, n: int, panel: int | None = None) -> tuple[int, int]
     innermost), so each row of A is read by one core. ``None`` unless the rows
     split evenly into tiles of at least ``_MIN_SHARED_ROWS`` and a panel of 256,
     128 or 64 columns (of ``panel`` columns, if given) divides ``n``, with the
-    f32 accumulator within the 1 MiB stack limit.
+    f32 accumulator within ``_ACC_BYTES``.
 
     For an A that a later kernel rewrites: lines that several cores cached
     while reading it make that rewrite slow, as when a layer's output is the
@@ -1129,7 +1276,7 @@ def whole_row_tiles(m: int, n: int, panel: int | None = None) -> tuple[int, int]
     if m % threads or rows % BLOCK_M or rows < _MIN_SHARED_ROWS:
         return None
     for columns in (256, 128, 64) if panel is None else (panel,):
-        if not n % columns and rows * columns * 4 <= 1 << 20:
+        if not n % columns and rows * columns <= _ACC_ELEMENTS:
             return rows, columns
     return None
 
@@ -1297,7 +1444,7 @@ def _split_k_vnni_tiles(m: int, n: int, k: int) -> tuple[int, int, int] | None:
 
     def short() -> bool:
         idle = (m // tile_m) * (n // tile_n) * splits < threads
-        return idle or tile_m * tile_n > 1 << 18  # 1 MiB of f32
+        return idle or tile_m * tile_n > _ACC_ELEMENTS
 
     while short() and tile_m % 64 == 0 and tile_m > 64:
         tile_m //= 2
@@ -1775,6 +1922,18 @@ def matmul_prepacked_b(
     return out4.reshape(m_pad, n_pad)[:m, :n]
 
 
+# Rows of one AMX tile register (TMUL's maximum; a BLOCK_M register tile is two):
+# activations of fewer than 2 * _HALF_TILE_ROWS rows run in one tile of their
+# rows (the backend pads a rest of rows to a whole AMX tile); one row is staged
+# into this many.
+_HALF_TILE_ROWS = 16
+# Bytes of x up to which a prepared call stages it (copies it into a buffer of
+# whole row tiles, kept with the call) on every call; larger x take the general
+# path, which pads only the rest rows. An eighth of the 2 MiB L2: the copy and
+# the GEMM's reads of it stay in the calling core's L2 next to the panels.
+_MAX_STAGE_BYTES = 256 << 10
+
+
 def prepacked_b_call(
     a: Tensor,
     b4: Tensor,
@@ -1796,7 +1955,16 @@ def prepacked_b_call(
     in-place change through ``.data``, which leaves ``_version`` unchanged,
     is not seen in every layout). Valid while ``OMP_NUM_THREADS`` stays the
     same. ``tile_m`` sets the rows of a bf16 VNNI tile (a multiple of
-    ``BLOCK_M`` dividing ``a``'s rows; e.g. from :func:`whole_row_tiles`)."""
+    ``BLOCK_M`` dividing ``a``'s rows; e.g. from :func:`whole_row_tiles`).
+
+    Without ``tile_m``, activations of 2 to 31 rows run in one tile of their
+    rows. bf16 activations of up to ``_MAX_STAGE_BYTES`` of one row, of rows
+    that aren't whole tiles, or of an odd K, are staged: each call copies
+    ``x`` into a zeroed buffer of whole tiles of rows (16 for one row) and
+    even K, owned by the prepared call, and the result is a view of the
+    first rows of the result. Calls on one prepared call are
+    serialized by a lock around the copy and the GEMM; the buffer is a normal
+    tensor, so calls in and out of ``torch.inference_mode()`` both work."""
 
     def general(x: Tensor) -> Tensor:
         return matmul_prepacked_b(x, b4, n, bias, epilogue, scale, shift)
@@ -1814,21 +1982,55 @@ def prepacked_b_call(
     ):
         return general
     m, k = map(int, a.shape)
+    if m == 0:  # no rows: no tile to prepare; the general path returns [0, n]
+        return general
     shape, dtype = a.shape, a.dtype
     a = a.contiguous()
+    stage = None
     if b4.shape[-1] == 2:
         panels, pairs_b, panel, _ = map(int, b4.shape)
         n_pad = panels * panel
         if tile_m is None:
             tile_m = _prepacked_tile_m(m, panels, panel)
+            if 1 < m < 2 * _HALF_TILE_ROWS:
+                # Few rows in one tile of their rows, read in place. A single
+                # row is a rank-reduced product the backend keeps off AMX, so
+                # it is staged into one tile of rows below.
+                tile_m = m
+            if (m % tile_m or k % 2) and m * k * a.element_size() <= _MAX_STAGE_BYTES:
+                # One row, rows past 32 short of a whole tile, or an odd K (a
+                # weight packed with a zero K column, see linear's
+                # _pack_weight): each call copies x into a zeroed buffer,
+                # kept with the call, and runs on that: one row into 16 rows,
+                # 2-31 rows as they are (odd K only), more rows into whole
+                # 32-row tiles; K made even. A partial row tile of a grid
+                # would be masked; the general path pads and splits the rows
+                # on every call.
+                if m == 1:
+                    m_stage = tile_m = _HALF_TILE_ROWS
+                elif m < 2 * _HALF_TILE_ROWS:
+                    m_stage = tile_m = m
+                else:
+                    m_stage = _round_up(m, BLOCK_M)
+                    tile_m = _prepacked_tile_m(m_stage, panels, panel)
+                if m_stage % tile_m == 0 and dtype == torch.bfloat16:
+                    # Not an inference tensor, so that calls in and out of
+                    # torch.inference_mode() may write it.
+                    with torch.inference_mode(False):
+                        stage = torch.zeros(
+                            (m_stage, k + k % 2), dtype=dtype, device=a.device
+                        )
         elif tile_m <= 0 or tile_m % BLOCK_M:
             raise ValueError(f"tile_m must be a positive multiple of {BLOCK_M}")
+        k_even = k + k % 2 if stage is not None else k
+        m_run = int(stage.shape[0]) if stage is not None else m
         if (
             dtype != torch.bfloat16
-            or k % 2
+            or k_even % 2
             or panel % BLOCK_N
-            or m % tile_m
-            or 2 * pairs_b != _round_up(k, 2 * _PANEL_PAIRS)
+            or m_run % tile_m
+            or (tile_m % BLOCK_M and tile_m != m_run)
+            or 2 * pairs_b != _round_up(k_even, 2 * _PANEL_PAIRS)
             or _round_up(n, panel) != n_pad
         ):
             return general
@@ -1843,6 +2045,37 @@ def prepacked_b_call(
         bias2 = panels2(bias)
         scale2 = panels2(_affine_vector(scale, n, n, a))
         shift2 = panels2(_affine_vector(shift, n, n, a))
+        if stage is not None:
+            with torch.inference_mode(False):
+                stage3 = stage.view(m_run, k_even // 2, 2)
+            bound, consts = _prepacked_bound(
+                stage3, b4, bias2, scale2, shift2, epilogue, tile_m
+            )
+            args = (stage3, b4, bias2, scale2, shift2, epilogue, *consts)
+
+            def gemm(staged3: Tensor) -> Tensor:
+                return bound(staged3, *args[1:])
+
+            if _prepared_call is not None:
+                gemm(stage3)  # the native run is recorded by a first call
+                gemm = _prepared_call(bound, args, [0], gemm) or gemm
+            with torch.inference_mode(False):
+                copy_in = _stage_copy(a, stage)
+            # The stage is shared by every call of this prepared call: one
+            # call at a time writes and reads it.
+            lock = threading.Lock()
+
+            def staged(x: Tensor) -> Tensor:
+                if x.shape != shape or x.dtype is not dtype or not x.is_contiguous():
+                    return general(x)
+                with lock:
+                    copy_in(x)
+                    out = gemm(stage3)
+                # The first m rows of a result of whole row tiles: the view
+                # keeps all of them alive.
+                return out.view(m_run, n_pad)[:m, :n]
+
+            return staged
         pairs = (m, k // 2, 2)
         bound, consts = _prepacked_bound(
             a.view(pairs), b4, bias2, scale2, shift2, epilogue, tile_m
@@ -1990,8 +2223,8 @@ _BMM_MAX_K_CHUNK = 512
 """K elements per chunk of :func:`_bmm_batched`: the best of the chunks tried on EMR."""
 
 
-_BMM_MAX_ACC_BYTES = 1 << 20
-"""Bytes of a tile's f32 accumulator: half of an EMR core's L2."""
+_BMM_MAX_ACC_BYTES = _ACC_BYTES
+"""Bytes of a tile's f32 accumulator (:data:`_ACC_BYTES`)."""
 _BMM_MIN_BATCH = 4
 """Slices below which the per-slice kernels stay: the batched form wins from here on EMR."""
 
@@ -2102,3 +2335,74 @@ def bmm(a: Tensor, b: Tensor) -> Tensor:
         if out is not None:
             return out
     return torch.stack([matmul(a[i], b[i]) for i in range(a.shape[0])])
+
+
+def _matmul_prepacked_vnni_bias(
+    a3: Tensor,
+    b4: Tensor,
+    bias2: Tensor,
+    pairs_chunked: hl.constexpr,
+    pairs_even: hl.constexpr,
+) -> Tensor:
+    """:func:`_matmul_prepacked_vnni` with a bias (zeros for none) and the
+    row count a runtime size: every other dim fixed by hl.specialize, with
+    no branch in the host code (which keeps its call native)."""
+    m, pairs, _ = a3.shape
+    panels, _, panel, _ = b4.shape
+    pairs = hl.specialize(pairs)
+    panel = hl.specialize(panel)
+    hl.specialize(b4.size(1))
+    hl.specialize(a3.size(2))
+    hl.specialize(b4.size(3))
+    hl.specialize(bias2.size(0))
+    hl.specialize(bias2.size(1))
+    result = output_pool.empty((m, panels, panel), dtype=a3.dtype, device=a3.device)
+    for tile_m, tile_p in hl.tile([m, panels]):
+        acc = hl.zeros([tile_m, tile_p, panel], dtype=torch.float32)
+        if pairs_chunked > 0:
+            for tile_kp in hl.tile(pairs_chunked):
+                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_kp)
+        if pairs_even > pairs_chunked:
+            for tile_rest in hl.tile(pairs_chunked, pairs_even):
+                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_rest)
+        if pairs > pairs_even:
+            for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
+                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_tail)
+        acc = acc + bias2[tile_p, :]
+        result[tile_m, tile_p, :] = acc.to(a3.dtype)
+    return result
+
+
+# Its kernels per tile config (one compile serves every row count).
+@functools.cache
+def _matmul_prepacked_vnni_rows(tiles: tuple[int, ...]) -> helion.Kernel:
+    return helion.kernel(
+        _matmul_prepacked_vnni_bias,
+        backend="mlir",
+        static_shapes=False,
+        config=helion.Config(block_sizes=list(tiles)),
+        ignore_warnings=_OUT_CHECK_WARNINGS,
+    )
+
+
+def prepacked_rows_kernel(
+    panel: int, k: int, tile_m: int
+) -> tuple[helion.Kernel, tuple[hl.constexpr, ...]]:
+    """The kernel and constexpr arguments of ``x @ B + bias`` for bf16 ``x``
+    ``[M, k]`` (k even, viewed ``[M, k/2, 2]``) of any row count M and B
+    packed by :func:`pack_b_vnni_t` in ``panel``-column panels: one
+    :func:`_matmul_prepacked_vnni` compile with M a runtime size and tiles of
+    ``tile_m`` rows (the last one partial: the backend pads AMX rests of
+    rows), called as ``kernel(x3, b4, bias2, *consts)`` with ``bias2``
+    ``[N_pad/P, P]`` (zeros for none). K is chunked as the static kernel's
+    (:func:`_prepacked_k_chunk`)."""
+    if k % 2:
+        raise ValueError(f"the rows kernel needs an even K, got {k}")
+    pairs_even = k // 2 // BLOCK_K * BLOCK_K
+    chunk = _prepacked_k_chunk(pairs_even, panel, tile_m)
+    pairs_chunked = pairs_even // chunk * chunk
+    tiles = (tile_m, 1, chunk, max(pairs_even - pairs_chunked, BLOCK_K))
+    return (
+        _matmul_prepacked_vnni_rows(tiles),
+        (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even)),
+    )
