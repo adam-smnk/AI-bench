@@ -1,0 +1,38 @@
+# SwiGLU activation on the output of the fused gate+up linear:
+# WIDTH = 2 * intermediate size, the output has WIDTH / 2 columns.
+inputs:
+  x:
+    shape: [ROWS, WIDTH]
+    dtype: inherit
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        WIDTH: 80
+      - ROWS: 3
+        WIDTH: 150
+      - ROWS: 9
+        WIDTH: 56
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # Llama-3.1-8B, intermediate size 14336.
+      - ROWS: 2048
+        WIDTH: 28672
+      - ROWS: 64
+        WIDTH: 28672
+      - ROWS: 12
+        WIDTH: 28672
+      # Qwen3-4B, intermediate size 9728.
+      - ROWS: 2048
+        WIDTH: 19456
+      - ROWS: 64
+        WIDTH: 19456
+      - ROWS: 12
+        WIDTH: 19456
+    atol: 2.e-2 # products of two unit-scale inputs; two bf16 roundings
+    mem_bytes: "(ROWS*WIDTH + ROWS*WIDTH/2) * 2" # bf16

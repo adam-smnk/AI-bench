@@ -172,6 +172,28 @@ ai-bench-compare --problem level1/1_Square_matrix_multiplication_ --backends pyt
 ai-bench-compare --problem level1/1_Square_matrix_multiplication_ --dtype bfloat16
 ```
 
+### vLLM CPU problem suite
+
+Next to KernelBench, `problems/specs/vllm_cpu/` holds the first LLM motifs
+that vLLM executes on CPU: linear layers, the LM head, RMSNorm (also fused
+with the residual add), gated activations, and a gated MLP. Specs are in
+`problems/specs/vllm_cpu/{motif,fused}/`, and their PyTorch references, written
+from the definitions or adapted from vLLM's PyTorch-native functions
+(Apache-2.0, see `references/vllm_cpu/NOTICE`), in `references/vllm_cpu/`.
+Other backends keep their models in `backends/<backend>/<device>/vllm_cpu/`.
+Select the suite with `--suite`; KernelBench is the default.
+
+```bash
+# Run all problems of the suite on the tiny 'ci' variants
+ai-bench --suite vllm_cpu --ci
+
+# Run the bfloat16 benchmark variants
+ai-bench --suite vllm_cpu --bench
+
+# Compare backends on one problem
+ai-bench-compare --suite vllm_cpu --problem motif/04_rms_norm --ci
+```
+
 Optionally, custom CLI autocompletion is available for certain scripts. It can be activated using:
 ```bash
 activate-global-python-argcomplete --user

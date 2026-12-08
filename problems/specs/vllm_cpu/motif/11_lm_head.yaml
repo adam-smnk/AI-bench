@@ -1,0 +1,50 @@
+# Language model head: one row per sequence that samples a token.
+# Rows: 16 (prefill of 16 prompts), 64 and 12 (decode).
+inputs:
+  x:
+    shape: [ROWS, HIDDEN]
+    dtype: inherit
+
+inits:
+  - dim: HIDDEN
+  - dim: VOCAB
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 3
+        HIDDEN: 40
+        VOCAB: 211
+      - ROWS: 7
+        HIDDEN: 72
+        VOCAB: 130
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # Llama-3.1-8B.
+      - ROWS: 16
+        HIDDEN: 4096
+        VOCAB: 128256
+      - ROWS: 64
+        HIDDEN: 4096
+        VOCAB: 128256
+      # Qwen3-4B.
+      - ROWS: 64
+        HIDDEN: 2560
+        VOCAB: 151936
+      - ROWS: 12
+        HIDDEN: 2560
+        VOCAB: 151936
+      # Gemma-3-4B.
+      - ROWS: 64
+        HIDDEN: 2560
+        VOCAB: 262208
+      - ROWS: 12
+        HIDDEN: 2560
+        VOCAB: 262208
+    atol: 2.e-2 # outputs have std 0.6; fp32 accumulation, one bf16 rounding
+    flop: "2*ROWS*HIDDEN*VOCAB"
+    mem_bytes: "(ROWS*HIDDEN + HIDDEN*VOCAB + ROWS*VOCAB) * 2" # bf16

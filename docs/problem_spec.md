@@ -1,7 +1,7 @@
 # Problem Spec YAML Reference
 
 A quick reference for hand-writing problem spec files (for examples, see files in
-`problems/specs/KernelBench/level*/*.yaml`).
+`problems/specs/KernelBench/level*/*.yaml` and `problems/specs/vllm_cpu/*/*.yaml`).
 
 ## Annotated template
 
@@ -225,6 +225,19 @@ other files by the same names:
 
 The reference is a `Model(torch.nn.Module)` whose constructor takes the
 spec's `inits`; its own `get_inputs` and `get_init_inputs` are not used.
+
+The `vllm_cpu` suite has the groups `motif` (one problem per operation of a
+decoder layer, numbered as in the motif list) and `fused` (chains of them).
+Its references are plain PyTorch, written from the definitions or adapted from
+vLLM's PyTorch-native functions; `references/vllm_cpu/NOTICE` names the sources
+and the license. Its variants:
+
+- `ci`: float32 and tiny, with odd row counts and sizes that are not
+  multiples of 32;
+- `bench-cpu`: bfloat16 with the shapes of Llama-3.1-8B, Qwen3-4B and
+  Gemma-3-4B at 2048 rows (prefill), and 64 and 12 rows (decode). Dims that
+  select a variant of the operation, such as `EPS` and `GEMMA` of the RMSNorm
+  problems, are passed to the constructor through `inits` like sizes.
 
 Integer and boolean outputs have to be equal; tolerances apply to floating-point
 ones. A reference may return several tensors; `ai-bench-compare` checks every one of

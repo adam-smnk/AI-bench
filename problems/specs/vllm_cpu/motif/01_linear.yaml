@@ -1,0 +1,56 @@
+# Dense linear layer of a decoder layer; the instance is set by the dims.
+# Rows: 2048 (prefill, 16 prompts of 128 tokens), 64 and 12 (decode).
+inputs:
+  x:
+    shape: [ROWS, IN_FEATURES]
+    dtype: inherit
+
+inits:
+  - dim: IN_FEATURES
+  - dim: OUT_FEATURES
+
+ci:
+  - params: [x]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        IN_FEATURES: 40
+        OUT_FEATURES: 72
+      - ROWS: 1
+        IN_FEATURES: 50
+        OUT_FEATURES: 33
+      - ROWS: 33
+        IN_FEATURES: 96
+        OUT_FEATURES: 130
+
+bench-cpu:
+  - params: [x]
+    dtype: bfloat16
+    dims:
+      # Llama-3.1-8B gate+up, prefill.
+      - ROWS: 2048
+        IN_FEATURES: 4096
+        OUT_FEATURES: 28672
+      # Qwen3-4B down, prefill.
+      - ROWS: 2048
+        IN_FEATURES: 9728
+        OUT_FEATURES: 2560
+      # Llama-3.1-8B QKV, decode.
+      - ROWS: 64
+        IN_FEATURES: 4096
+        OUT_FEATURES: 6144
+      # Gemma-3-4B gate+up, decode.
+      - ROWS: 64
+        IN_FEATURES: 2560
+        OUT_FEATURES: 20480
+      # Qwen3-4B O, decode.
+      - ROWS: 12
+        IN_FEATURES: 4096
+        OUT_FEATURES: 2560
+      # Llama-3.1-8B down, decode.
+      - ROWS: 12
+        IN_FEATURES: 14336
+        OUT_FEATURES: 4096
+    atol: 2.e-2 # outputs have std 0.6; fp32 accumulation, one bf16 rounding
+    flop: "2*ROWS*IN_FEATURES*OUT_FEATURES"
+    mem_bytes: "(ROWS*IN_FEATURES + IN_FEATURES*OUT_FEATURES + ROWS*OUT_FEATURES) * 2" # bf16
