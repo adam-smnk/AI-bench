@@ -96,6 +96,9 @@ class TestSuiteHarness:
             "ops/03_gelu_fast",
             "ops/04_gelu_quick",
             "ops/05_fused_gdn_gating",
+            "ops/10_causal_conv1d_update",
+            "ops/11_causal_conv1d_fwd",
+            "ops/12_gdn_decode",
             "runner/01_greedy_sample",
             "runner/02_sampled_and_rejected",
             "runner/03_temperature",
@@ -346,6 +349,66 @@ def _mlp64(model, x):
     return (gate / (1 + torch.exp(-gate)) * up) @ model.down_proj.weight.double().T
 
 
+def _conv_update64(model, x, state, weight, bias, idx):
+    """A loop over rows and taps; the state as it was before the step."""
+    out, new = torch.empty(x.shape, dtype=torch.float64), state.double().clone()
+    width = weight.size(1)
+    for r, slot in enumerate(idx.tolist()):
+        taps = [state[slot, :, j].double() for j in range(width - 1)] + [x[r].double()]
+        y = bias.double() + sum(weight[:, j].double() * taps[j] for j in range(width))
+        out[r] = y / (1 + torch.exp(-y))
+        new[slot] = torch.stack(taps[1:], dim=1)
+    return out, new
+
+
+def _conv_fwd64(model, x, weight, bias, state, starts, slots, init):
+    """A loop over tokens and taps; positions before a sequence read its
+    initial state or zeros."""
+    width = weight.size(1)
+    out = torch.empty(int(starts[-1]), x.size(1), dtype=torch.float64)
+    new = state.double().clone()
+    for s, slot in enumerate(slots.tolist()):
+        a, b = int(starts[s]), int(starts[s + 1])
+        old = (
+            state[slot].double()
+            if init[s]
+            else torch.zeros(x.size(1), width - 1, dtype=torch.float64)
+        )
+
+        def tap(i, a=a, old=old):
+            return x[i].double() if i >= a else old[:, width - 1 + i - a]
+
+        for t in range(a, b):
+            y = bias.double() + sum(
+                weight[:, j].double() * tap(t - width + 1 + j) for j in range(width)
+            )
+            out[t] = y / (1 + torch.exp(-y))
+        new[slot] = torch.stack(
+            [tap(b - width + 1 + j) for j in range(width - 1)], dim=1
+        )
+    return out, new
+
+
+def _gdn_decode64(model, q, k, v, a, b, A_log, dt_bias, state, idx):
+    """Per row and value head, with the state as a K x V matrix."""
+    heads, group = v.size(2), v.size(2) // q.size(2)
+    out = torch.empty(v.size(1), 1, heads, v.size(3), dtype=torch.float64)
+    new = state.double().clone()
+    for r, slot in enumerate(idx.tolist()):
+        for h in range(heads):
+            x = float(a[r, h]) + float(dt_bias[h])
+            g = -math.exp(float(A_log[h])) * (x if x > 20 else math.log1p(math.exp(x)))
+            beta = 1 / (1 + math.exp(-float(b[r, h])))
+            qv, kv = q[0, r, h // group].double(), k[0, r, h // group].double()
+            qv = qv / torch.sqrt(qv @ qv + 1e-5) / math.sqrt(q.size(-1))
+            kv = kv / torch.sqrt(kv @ kv + 1e-5)
+            m = state[slot, h].double() * math.exp(g)
+            m = m + torch.outer(kv, (v[0, r, h].double() - kv @ m) * beta)
+            out[r, 0, h] = qv @ m
+            new[slot, h] = m
+    return out, new
+
+
 SECOND_FORMULATIONS = {
     "motif/01_linear": _linear64,
     "motif/01_linear_bias": _linear_bias64,
@@ -359,6 +422,9 @@ SECOND_FORMULATIONS = {
     "ops/03_gelu_fast": _gelu_fast64,
     "ops/04_gelu_quick": _gelu_quick64,
     "ops/05_fused_gdn_gating": _gdn_gating64,
+    "ops/10_causal_conv1d_update": _conv_update64,
+    "ops/11_causal_conv1d_fwd": _conv_fwd64,
+    "ops/12_gdn_decode": _gdn_decode64,
     "fused/mlp_swiglu": _mlp64,
 }
 
@@ -366,6 +432,7 @@ SECOND_FORMULATIONS = {
 # Outputs whose dtype isn't the inputs' (by output index).
 F32_OUTPUTS = {
     "ops/05_fused_gdn_gating": {0: torch.float32},
+    "ops/12_gdn_decode": {1: torch.float32},
 }
 
 
@@ -383,7 +450,7 @@ class TestAgainstF64:
         for index in range(len(ai_hc.expand_variants(spec["ci"]))):
             model, inputs, _ = _build(problem, "ci", index)
             with torch.no_grad():
-                out = model(*inputs)
+                out = model(*[x.clone() for x in inputs])  # some update inputs
             expected = SECOND_FORMULATIONS[problem](model, *inputs)
             outs = out if isinstance(out, tuple) else (out,)
             exps = expected if isinstance(expected, tuple) else (expected,)
@@ -399,7 +466,7 @@ class TestAgainstF64:
         bench = ai_hc.expand_variants(spec["bench-cpu"])[0]
         model, inputs, _ = _build(problem, "ci", 0, dtype="bfloat16")
         with torch.no_grad():
-            out = model(*inputs)
+            out = model(*[x.clone() for x in inputs])  # some update inputs
         expected = SECOND_FORMULATIONS[problem](model, *inputs)
         outs = out if isinstance(out, tuple) else (out,)
         exps = expected if isinstance(expected, tuple) else (expected,)
