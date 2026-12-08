@@ -1,9 +1,13 @@
-"""Tests for SYCL compiler error propagation."""
+"""Tests for the SYCL compiler: error propagation and its build directory."""
 
+import gc
 from pathlib import Path
 import subprocess
+import tempfile
 from unittest import mock
 
+from ai_bench.harness import core as ai_hc
+from ai_bench.harness import runner
 from ai_bench.sycl.compiler import SYCLCompiler
 
 
@@ -160,3 +164,73 @@ class TestCompileAndRunErrorPropagation:
 
         assert not result.success
         assert result.error == "Compilation failed"
+
+
+def _compiled(cmd, **kwargs):
+    """Stand-in for the compiler: writes the binary named by -o."""
+    Path(cmd[cmd.index("-o") + 1]).write_text("binary")
+    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+
+class TestBuildDir:
+    def test_made_by_the_first_compile_only(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        SYCLCompiler()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_removed_on_leaving_the_block(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        with SYCLCompiler() as compiler:
+            with mock.patch("subprocess.run", side_effect=_compiled):
+                binary = compiler.compile(Path("/tmp/kernel.cpp"))
+            assert binary.is_file()
+            assert binary.parent.name.startswith("aibench_sycl_")
+        assert list(tmp_path.iterdir()) == []
+
+    def test_close_twice_and_compile_again(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        compiler = SYCLCompiler()
+        with mock.patch("subprocess.run", side_effect=_compiled):
+            compiler.compile(Path("/tmp/kernel.cpp"))
+            compiler.close()
+            compiler.close()
+            assert list(tmp_path.iterdir()) == []
+            assert compiler.compile(Path("/tmp/kernel.cpp")).is_file()
+        compiler.close()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_removed_when_collected(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        compiler = SYCLCompiler()
+        with mock.patch("subprocess.run", side_effect=_compiled):
+            compiler.compile(Path("/tmp/kernel.cpp"))
+        del compiler
+        gc.collect()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_runner_removes_it(self, tmp_path, monkeypatch):
+        """The native runner leaves no build dir behind."""
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+        (tmp_path / "tmp").mkdir()
+        kernel = tmp_path / "1_gemm.cpp"
+        kernel.write_text("")
+        spec = tmp_path / "1_gemm.yaml"
+        spec.write_text("ci:\n  - dims: {M: 8, N: 8, K: 8}\n")
+        with mock.patch("os.path.isdir", return_value=True):
+            kb_runner = runner.KernelBenchRunner(
+                spec_type=ai_hc.SpecKey.V_CI, backend=ai_hc.Backend.SYCL
+            )
+        ran = []
+
+        def run(cmd, **kwargs):
+            if "-o" in cmd:
+                return _compiled(cmd)
+            ran.append(Path(cmd[0]).is_file())
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout="Disposition: Passed", stderr=""
+            )
+
+        with mock.patch("subprocess.run", side_effect=run):
+            kb_runner.run_kernel_spec(kernel, spec)
+        assert ran == [True]
+        assert list((tmp_path / "tmp").iterdir()) == []

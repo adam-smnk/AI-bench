@@ -227,76 +227,79 @@ class KernelBenchRunner(KernelRunner):
         if self.spec_type not in spec:
             return None
 
-        compiler = SYCLCompiler()
-        binary = compiler.compile(kernel_path)
-        if binary is None:
-            self.logger.error(f"Failed to compile: {kernel_path}")
-            return None
-
-        self.logger.info(
-            f"Kernel: {spec_path.parent.name} / {spec_path.name} [{self.backend}]"
-        )
-
-        variants = self.get_spec_variants(spec)
-        stats = []
-        for variant in variants:
-            dims = variant.get("dims", {})
-            m = dims.get("M", dims.get("N", 128))
-            n = dims.get("N", m)
-            k = dims.get("K", m)
-            dtype = variant.get(ai_hc.VKey.TYPE)
-
-            is_ci = self.is_validation_run()
-            iterations = 0 if is_ci else 20
-
-            self.logger.info(f"{'Validating' if is_ci else 'Benchmarking'}: {variant}")
-
-            result = compiler.run(
-                binary,
-                m=m,
-                n=n,
-                k=k,
-                iterations=iterations,
-                verify=1,
-                dtype=dtype,
-            )
-
-            if not result.success:
-                self.logger.error(f"Execution failed: {result.error}")
-                if result.raw_output:
-                    self.logger.error(f"Output:\n{result.raw_output}")
-                continue
-
-            if result.passed is False:
-                self.logger.error("Correctness check FAILED")
-                continue
-
-            if is_ci:
-                self.logger.info("  Disposition: Passed")
-                continue
-
-            time_us = (result.time_ms * 1000) if result.time_ms else 0.0
-            flop = ai_hc.get_flop(variant)
-            flops_val = result.tflops
-            flops_unit = str(config.FlopsUnit.TFLOPS) if flops_val else None
+        # The binary lives in the compiler's build dir, removed on leaving the block.
+        with SYCLCompiler() as compiler:
+            binary = compiler.compile(kernel_path)
+            if binary is None:
+                self.logger.error(f"Failed to compile: {kernel_path}")
+                return None
 
             self.logger.info(
-                f"  time [us]: {time_us:.6f} {flops_unit or ''}: {flops_val or ''}"
+                f"Kernel: {spec_path.parent.name} / {spec_path.name} [{self.backend}]"
             )
 
-            stats.append(
-                KernelStats(
-                    variant=variant,
-                    meas_us=time_us,
-                    flop=flop,
-                    flops=flops_val,
-                    flops_unit=flops_unit,
-                    flops_note=None,
-                    mem_bytes=ai_hc.get_mem_bytes(variant),
-                    mem_bw=None,
-                    mem_bw_unit=None,
-                    mem_note=None,
+            variants = self.get_spec_variants(spec)
+            stats = []
+            for variant in variants:
+                dims = variant.get("dims", {})
+                m = dims.get("M", dims.get("N", 128))
+                n = dims.get("N", m)
+                k = dims.get("K", m)
+                dtype = variant.get(ai_hc.VKey.TYPE)
+
+                is_ci = self.is_validation_run()
+                iterations = 0 if is_ci else 20
+
+                self.logger.info(
+                    f"{'Validating' if is_ci else 'Benchmarking'}: {variant}"
                 )
-            )
 
-        return stats if stats else None
+                result = compiler.run(
+                    binary,
+                    m=m,
+                    n=n,
+                    k=k,
+                    iterations=iterations,
+                    verify=1,
+                    dtype=dtype,
+                )
+
+                if not result.success:
+                    self.logger.error(f"Execution failed: {result.error}")
+                    if result.raw_output:
+                        self.logger.error(f"Output:\n{result.raw_output}")
+                    continue
+
+                if result.passed is False:
+                    self.logger.error("Correctness check FAILED")
+                    continue
+
+                if is_ci:
+                    self.logger.info("  Disposition: Passed")
+                    continue
+
+                time_us = (result.time_ms * 1000) if result.time_ms else 0.0
+                flop = ai_hc.get_flop(variant)
+                flops_val = result.tflops
+                flops_unit = str(config.FlopsUnit.TFLOPS) if flops_val else None
+
+                self.logger.info(
+                    f"  time [us]: {time_us:.6f} {flops_unit or ''}: {flops_val or ''}"
+                )
+
+                stats.append(
+                    KernelStats(
+                        variant=variant,
+                        meas_us=time_us,
+                        flop=flop,
+                        flops=flops_val,
+                        flops_unit=flops_unit,
+                        flops_note=None,
+                        mem_bytes=ai_hc.get_mem_bytes(variant),
+                        mem_bw=None,
+                        mem_bw_unit=None,
+                        mem_note=None,
+                    )
+                )
+
+            return stats if stats else None

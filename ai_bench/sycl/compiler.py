@@ -16,8 +16,10 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
+import weakref
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,12 @@ class SYCLRunResult:
 
 
 class SYCLCompiler:
-    """Compile and execute SYCL C++ kernel sources."""
+    """Compile and execute SYCL C++ kernel sources.
+
+    Binaries go to a temporary build directory, made by the first compile and
+    removed by :meth:`close` (or on leaving a ``with`` block, or when the
+    compiler is garbage collected). Binaries can't be run after that.
+    """
 
     _DEFAULT_DEFINES = ["-DCUTLASS_ENABLE_SYCL", "-DSYCL_INTEL_TARGET"]
     _DEFAULT_FLAGS = ["-O2", "-std=c++17", "-fno-sycl-instrument-device-code"]
@@ -60,8 +67,30 @@ class SYCLCompiler:
             env_flags = os.environ.get("AIBENCH_SYCL_FLAGS", "")
             self.flags = env_flags.split() if env_flags else list(self._DEFAULT_FLAGS)
 
-        self._build_dir = Path(tempfile.mkdtemp(prefix="aibench_sycl_"))
+        self._build_dir: Path | None = None
+        self._remove_build_dir: weakref.finalize | None = None
         self.last_compile_error: str = ""
+
+    def __enter__(self) -> "SYCLCompiler":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Remove the build directory and the binaries in it."""
+        if self._remove_build_dir is not None:
+            self._remove_build_dir()
+        self._build_dir = self._remove_build_dir = None
+
+    def build_dir(self) -> Path:
+        """The build directory, made on first use."""
+        if self._build_dir is None:
+            self._build_dir = Path(tempfile.mkdtemp(prefix="aibench_sycl_"))
+            self._remove_build_dir = weakref.finalize(
+                self, shutil.rmtree, self._build_dir, ignore_errors=True
+            )
+        return self._build_dir
 
     def compile(self, source_path: Path) -> Path | None:
         """Compile a SYCL C++ source file into an executable.
@@ -72,7 +101,7 @@ class SYCLCompiler:
             Path to compiled binary, or None on failure
         """
         binary_name = source_path.stem
-        binary_path = self._build_dir / binary_name
+        binary_path = self.build_dir() / binary_name
 
         cmd = [self.compiler, "-fsycl"]
         cmd.extend(self._DEFAULT_DEFINES)
