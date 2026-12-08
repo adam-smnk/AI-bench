@@ -84,6 +84,7 @@ class TestSuiteHarness:
         assert PROBLEMS == [
             "fused/mlp_swiglu",
             "motif/01_linear",
+            "motif/01_linear_bias",
             "motif/04_fused_add_rms_norm",
             "motif/04_rms_norm",
             "motif/06_gelu_and_mul",
@@ -296,6 +297,10 @@ def _linear64(model, x):
     return x.double() @ weight.T
 
 
+def _linear_bias64(model, x):
+    return x.double() @ model.linear.weight.double().T + model.linear.bias.double()
+
+
 def _silu64(model, x):
     a, b = x.double().chunk(2, dim=-1)
     return a / (1 + torch.exp(-a)) * b
@@ -341,6 +346,7 @@ def _mlp64(model, x):
 
 SECOND_FORMULATIONS = {
     "motif/01_linear": _linear64,
+    "motif/01_linear_bias": _linear_bias64,
     "motif/04_rms_norm": _rms64,
     "motif/04_fused_add_rms_norm": _rms64,
     "motif/06_gelu_and_mul": _gelu64,
