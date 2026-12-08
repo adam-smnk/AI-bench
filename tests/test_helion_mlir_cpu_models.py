@@ -398,6 +398,7 @@ _WINDOW_MODELS = [
         (5, 5, 3, 7, 2, 1, 1, 3, 1, 2, 1, True),
         (2, 5, 13, 30),
     ),
+    ("86_conv_depthwise_separable_2D", (5, 7, 3, 1, 1, 1, True), (2, 5, 13, 30)),
 ]
 _WINDOW_MODELS_FALLBACK = [
     ("41_Max_Pooling_1D", (3, 2, 1, 1, True), (2, 3, 60)),
@@ -423,6 +424,7 @@ _WINDOW_MODELS_FALLBACK = [
         (2, 2, 13, 13),
         (1, 2, 20, 20),
     ),
+    ("86_conv_depthwise_separable_2D", (2, 3, 13, 1, 6), (1, 2, 20, 20)),
 ]
 
 

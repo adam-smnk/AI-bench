@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from .conv import ConvCache
+from .conv import conv_layer
+from .conv import conv_nd
+from .conv import correlation
+from .conv_transposed import conv_transpose_nd
+from .conv_transposed import conv_transposed
+from .conv_transposed import supports_conv_transposed
 from .depthwise import depthwise_nd
 from .depthwise import supports_depthwise
 from .elementwise import leaky_relu
@@ -51,11 +58,17 @@ from .window import pad_nd
 __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
     "AffineLinearCache",
+    "ConvCache",
     "LinearCache",
     "avg_pool_nd",
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
+    "conv_layer",
+    "conv_nd",
+    "conv_transpose_nd",
+    "conv_transposed",
+    "correlation",
     "cumprod",
     "cumsum",
     "depthwise_nd",
@@ -87,6 +100,7 @@ __all__ = [
     "scalar_mul",
     "softmax",
     "supports",
+    "supports_conv_transposed",
     "supports_depthwise",
     "supports_matvec",
     "supports_pair_sum",
