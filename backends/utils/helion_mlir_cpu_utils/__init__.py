@@ -11,6 +11,7 @@ from .conv_transposed import conv_transposed
 from .conv_transposed import supports_conv_transposed
 from .depthwise import depthwise_nd
 from .depthwise import supports_depthwise
+from .elementwise import gated_activation
 from .elementwise import leaky_relu
 from .elementwise import relu
 from .elementwise import scalar_mul
@@ -72,6 +73,7 @@ __all__ = [
     "cumprod",
     "cumsum",
     "depthwise_nd",
+    "gated_activation",
     "group_norm",
     "identity_epilogue",
     "in_format_of",

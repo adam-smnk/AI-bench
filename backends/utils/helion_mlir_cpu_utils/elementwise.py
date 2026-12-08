@@ -1,6 +1,9 @@
-"""Elementwise Helion MLIR CPU kernels (ReLU, LeakyReLU, scalar multiply)."""
+"""Elementwise Helion MLIR CPU kernels (ReLU, LeakyReLU, scalar multiply, gated
+activations)."""
 
 from __future__ import annotations
+
+from typing import Callable
 
 import helion
 import helion.language as hl
@@ -38,6 +41,18 @@ def _scalar_mul_kernel(a: Tensor, s: hl.constexpr) -> Tensor:
     return out
 
 
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[1, 512]))
+def _gated_activation_kernel(
+    halves: Tensor, activation: Callable[[Tensor], Tensor]
+) -> Tensor:
+    rows, _, cols = halves.shape
+    out = output_pool.empty([rows, cols], dtype=halves.dtype, device=halves.device)
+    for r, c in hl.tile([rows, cols]):
+        gate = halves[r, 0, c].to(torch.float32)
+        out[r, c] = (activation(gate) * halves[r, 1, c].to(torch.float32)).to(out.dtype)
+    return out
+
+
 def relu(x: Tensor) -> Tensor:
     """Elementwise ``max(x, 0)``."""
     return _relu_kernel(x)
@@ -53,3 +68,8 @@ def scalar_mul(a: Tensor, s: float | Tensor) -> Tensor:
     if isinstance(s, Tensor):
         s = float(s)
     return _scalar_mul_kernel(a, hl.constexpr(s))
+
+
+def gated_activation(x: Tensor, activation: Callable[[Tensor], Tensor]) -> Tensor:
+    """``activation(x[:, :d]) * x[:, d:]`` of ``[rows, 2 * d]``, in f32."""
+    return _gated_activation_kernel(x.unflatten(-1, (2, -1)), activation)
