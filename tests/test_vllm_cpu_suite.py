@@ -41,6 +41,7 @@ FILTERS = [
     "runner/12_logit_bias",
     "runner/18_grammar_bitmask",
     "runner/20_bad_words",
+    "runner/22_top_k_top_p",
 ]
 MODEL_PROBLEMS = [p for p in PROBLEMS if p not in RUNNER_PROBLEMS]
 RUNNER = ai_hr.KernelRunner(spec_type=ai_hc.SpecKey.V_CI)
@@ -116,6 +117,7 @@ class TestSuiteHarness:
             "runner/19_penalties",
             "runner/20_bad_words",
             "runner/21_write_rows",
+            "runner/22_top_k_top_p",
         ]
 
     def test_runner_directories(self, tmp_path):
