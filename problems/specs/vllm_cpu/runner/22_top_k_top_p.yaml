@@ -1,0 +1,43 @@
+# Top-k then top-p masks of f32 logits, in place (vLLM's sampler).
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+    inplace: true
+  k: # tokens kept per row; at least the vocab size: no top-k
+    shape: [ROWS]
+    dtype: int32
+    choices: [1, 2, 20, 99, 1000000000]
+  p: # probability mass kept per row; 1: no top-p
+    shape: [ROWS]
+    dtype: float32
+    choices: [0.1, 0.5, 0.9, 1.0]
+
+ci:
+  - params: [logits, k, p]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        VOCAB: 1000
+      - ROWS: 1
+        VOCAB: 1500
+      - ROWS: 17
+        VOCAB: 2048
+
+bench-cpu:
+  - params: [logits, k, p]
+    dtype: float32
+    dims:
+      - ROWS: 1
+        VOCAB: 128256
+      - ROWS: 32
+        VOCAB: 128256
+      - ROWS: 64
+        VOCAB: 151936
+      - ROWS: 200
+        VOCAB: 151936
+      - ROWS: 12
+        VOCAB: 262208
+      - ROWS: 1024
+        VOCAB: 32000
+    mem_bytes: "2*ROWS*VOCAB * 4"
