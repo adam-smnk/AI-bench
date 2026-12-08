@@ -1,5 +1,3 @@
-import math
-
 import helion
 import helion.language as hl
 import helion_mlir_backend  # noqa: F401
@@ -58,9 +56,8 @@ class Model(nn.Module):
         b, c = x.shape[:2]
         x2 = x.contiguous().view(b * c, -1)
         m, n = x2.shape
-        # Masked lanes would enter the centered sums: chunks divide the row.
         # 256-wide chunks swept best; rows per tile stay in L2 between passes
         # (<= 256 KiB of f32), at most 16, and every thread gets a tile.
-        block_n = math.gcd(n, 256)
+        block_n = min(n, 256)
         rows = max(1, min(16, (1 << 16) // n, m // torch.get_num_threads()))
         return _kernel(block_n, rows)(x2, hl.constexpr(norm.eps)).view_as(x)

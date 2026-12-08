@@ -30,9 +30,13 @@ from .normalization import group_norm
 from .normalization import softmax
 from .reduction import column_sum
 from .reduction import matvec
+from .reduction import pair_sum
+from .reduction import reduce_dim
 from .reduction import row_dot
 from .reduction import row_sum
 from .reduction import supports_matvec
+from .reduction import supports_pair_sum
+from .reduction import supports_reduce_dim
 
 __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
@@ -57,7 +61,9 @@ __all__ = [
     "pack_b_blocked_vnni",
     "pack_b_blocked_vnni_t",
     "pack_b_vnni_t",
+    "pair_sum",
     "per_config",
+    "reduce_dim",
     "relu",
     "row_dot",
     "row_sum",
@@ -65,5 +71,7 @@ __all__ = [
     "softmax",
     "supports",
     "supports_matvec",
+    "supports_pair_sum",
+    "supports_reduce_dim",
     "tall_output_tiles",
 ]

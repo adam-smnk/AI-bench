@@ -1,14 +1,18 @@
-"""Matrix-vector product (gemv) on Helion's MLIR backend.
+"""Reductions on Helion's MLIR backend: matrix-vector products (gemv) and sums
+over rows and columns, reductions over any dimension but the last, and sums of an
+elementwise term of two tensors.
 
-A memory-bound row reduction: each tile of rows multiplies its K-wide slices
-by the vector's and sums them, in f32. No matrix unit: a gemv reads every
-element of A once, so its speed is A's bandwidth.
+They read every element once. For a bf16 gemv that costs less than converting the
+elements to f32, so whole AMX blocks go to AMX: the vector is broadcast over the
+columns of one tile. The others are vector code, bound by the memory's bandwidth on
+large inputs.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
-import os
+import functools
+import math
 from typing import Callable
 
 import helion
@@ -17,7 +21,9 @@ from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
+from .kernels import omp_threads
 from .kernels import per_config
+from .matmul import _prepared_call
 from .matmul import identity_epilogue
 
 
@@ -35,6 +41,67 @@ def _matvec_kernel(a: Tensor, x: Tensor) -> Tensor:
             acc = acc + a[tile_m, tile_k].float() * x[tile_k].float()[None, :]
         out[tile_m] = acc.sum(-1).to(a.dtype)
     return out
+
+
+@per_config(backend="mlir")
+def _matvec_amx_kernel(a: Tensor, x: Tensor) -> Tensor:
+    """``a @ x`` of bf16 ``[M, K]`` and ``[K]`` on AMX tiles: a GEMM with ``x``
+    repeated in all 16 columns of its second operand, so all columns of the
+    accumulator are equal. Their average is one of them: scaling by a power of two
+    first keeps it exact and in range."""
+    m, k = a.shape
+    k = hl.specialize(k)
+    out = output_pool.empty([m], dtype=a.dtype, device=a.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, 16], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a_tile, x_tile = a[tile_m, tile_k], x[tile_k]
+            a3 = a_tile.reshape(a_tile.size(0), a_tile.size(1) // 2, 2)
+            x3 = x_tile.reshape(x_tile.size(0) // 2, 1, 2).expand(-1, 16, -1)
+            acc = acc + torch.einsum("mcv,cnv->mn", a3, x3)
+        out[tile_m] = (acc * 0.0625).sum(-1).to(a.dtype)
+    return out
+
+
+# K elements per chunk of _matvec_amx_kernel: the repeated vector is 16 times as
+# large as the K elements it holds, 16 KiB here, and stays in L1 with its A tiles.
+_MATVEC_K_CHUNK = 512
+# Least recently used prepared calls, evicted past _MATVEC_CALLS_SIZE.
+_MATVEC_CALLS: OrderedDict[tuple, Callable[[Tensor, Tensor], Tensor]] = OrderedDict()
+_MATVEC_CALLS_SIZE = 64
+
+
+@functools.cache
+def _has_amx() -> bool:
+    return bool(torch.cpu.get_capabilities().get("amx_bf16"))
+
+
+def _matvec_kernel_of(m: int, k: int, dtype: torch.dtype) -> helion.Kernel:
+    """The AMX kernel for a bf16 problem of whole AMX blocks (32 rows, 64 K) on a
+    host with AMX, else the f32 one."""
+    if dtype != torch.bfloat16 or m % 32 or k % 64 or not _has_amx():
+        return _matvec_kernel
+    chunk = next(c for c in (_MATVEC_K_CHUNK, 256, 128, 64) if k % c == 0)
+    return _matvec_amx_kernel((32, chunk))
+
+
+def _matvec_call(a: Tensor, b: Tensor) -> Callable[[Tensor, Tensor], Tensor]:
+    """``matvec`` of operands like ``a`` ``[M, K]`` and ``b`` ``[K, 1]``, its host
+    work done once where the backend has native calls."""
+    m, k = a.shape
+    kernel = _matvec_kernel_of(m, k, a.dtype)
+
+    def general(a: Tensor, b: Tensor) -> Tensor:
+        return kernel(a, b.reshape(k)).reshape(m, 1)
+
+    if _prepared_call is None or not (a.is_contiguous() and b.is_contiguous()):
+        return general
+    args = (a, b.reshape(k))
+    bound = kernel.bind(args)
+    call = _prepared_call(
+        bound, args, [0, 1], general, views=[None, (k, 1)], result_shape=(m, 1)
+    )
+    return general if call is None else call
 
 
 def supports_matvec(a: Tensor, b: Tensor) -> bool:
@@ -63,8 +130,14 @@ def matvec(a: Tensor, b: Tensor) -> Tensor:
             "float32 or bfloat16, both on cpu. Check supports_matvec() before "
             "calling, or use torch.matmul directly for unsupported cases."
         )
-    m, k = a.shape
-    return _matvec_kernel(a, b.reshape(k)).reshape(m, 1)
+    key = (a.shape, a.dtype, a.is_contiguous(), b.is_contiguous())
+    if (call := _MATVEC_CALLS.get(key)) is None:
+        call = _MATVEC_CALLS[key] = _matvec_call(a, b)
+        if len(_MATVEC_CALLS) > _MATVEC_CALLS_SIZE:
+            _MATVEC_CALLS.popitem(last=False)
+    else:
+        _MATVEC_CALLS.move_to_end(key)
+    return call(a, b)
 
 
 def _row_tile(m: int, threads: int) -> int:
@@ -104,7 +177,7 @@ def row_sum(
     if x.dim() != 2:
         raise ValueError(f"row_sum() expects a 2-D tensor, got {tuple(x.shape)}")
     m, n = map(int, x.shape)
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     # The column block is registered first.
     block_sizes = (min(n, 512), _row_tile(m, threads))
     x = x.contiguous()
@@ -149,7 +222,7 @@ def column_sum(x: Tensor) -> Tensor:
     if m == 1:
         # New memory, as the sum is, and +0.0 where the row has -0.0, as a sum has.
         return x[0].to(torch.float32) + 0.0
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     block_sizes = (min(m, 32), max(1, min(512, -(-n // threads))))
     x = x.contiguous()
     key = (block_sizes, m, n, x.dtype, x.device)
@@ -198,7 +271,7 @@ def row_dot(
     if v.dtype != torch.float32:
         raise ValueError(f"row_dot() expects an f32 vector, got {v.dtype}")
     m, n = map(int, x.shape)
-    threads = int(os.environ.get("OMP_NUM_THREADS", torch.get_num_threads()))
+    threads = omp_threads()
     block_sizes = (min(n, 512), _row_tile(m, threads))
     x = x.contiguous()
     key = (block_sizes, m, n, x.dtype, x.device, epilogue)
@@ -210,3 +283,257 @@ def row_dot(
     else:
         _ROW_DOT_BOUND.move_to_end(key)
     return bound(x, v, epilogue)
+
+
+# Columns per tile: the running values of a tile stay in L1.
+_REDUCE_COLUMNS = 4096
+# Rows per f32 running sum. The groups' sums are added in f64, so the rounding
+# error doesn't grow with the number of rows.
+_REDUCE_GROUP = 32
+
+
+def _sum_rows(x: Tensor) -> Tensor:
+    return x.sum(1)
+
+
+def _amax_rows(x: Tensor) -> Tensor:
+    return x.amax(1)
+
+
+def _amin_rows(x: Tensor) -> Tensor:
+    return x.amin(1)
+
+
+@per_config(backend="mlir")
+def _reduce_middle_kernel(
+    x: Tensor,
+    parts: hl.constexpr,
+    rows: hl.constexpr,
+    chain: hl.constexpr,
+    reduce_rows: Callable[[Tensor], Tensor],
+    combine: Callable[[Tensor, Tensor], Tensor],
+    unit: hl.constexpr,
+    divisor: hl.constexpr,
+) -> Tensor:
+    """``[B, M, N]`` reduced over M, over ``divisor``, as ``[B, N]``. Each batch
+    entry is split into ``parts`` of ``rows`` rows for the threads, and a part into
+    groups of ``chain`` rows, reduced in f32 and combined in f64."""
+    b, m, n = x.shape
+    hl.specialize(m)
+    hl.specialize(n)
+    partial = torch.empty([b, parts, n], dtype=torch.float64, device=x.device)
+    out = output_pool.empty([b, n], dtype=x.dtype, device=x.device)
+    block_n = hl.register_block_size(n)
+    for tile_b, tile_p, tile_n in hl.tile([b, parts, n], block_size=[1, 1, block_n]):
+        acc = hl.full([tile_b, tile_n], unit, dtype=torch.float64)
+        begin = tile_p.begin * rows
+        end = min(begin + rows, m)
+        for group in hl.grid((rows + chain - 1) // chain):
+            start = begin + group * chain
+            inner = hl.full([tile_b, tile_n], unit, dtype=torch.float32)
+            for i in hl.grid(start, min(start + chain, end)):
+                inner = combine(inner, x[tile_b, i, tile_n].to(torch.float32))
+            acc = combine(acc, inner.to(torch.float64))
+        partial[tile_b, tile_p, tile_n] = acc[:, None, :]
+    hl.barrier()
+    for tile_b, tile_n in hl.tile([b, n]):
+        total = reduce_rows(partial[tile_b, :, tile_n])
+        out[tile_b, tile_n] = (total / divisor).to(x.dtype)
+    return out
+
+
+def _takes(
+    v: Tensor, best: Tensor, better: Callable[[Tensor, Tensor], Tensor]
+) -> Tensor:
+    """1 where ``v`` replaces ``best``: it is better, or the first NaN. i32, as a
+    boolean tile with two users goes through memory one element at a time; so
+    the two users also compare it differently (``!= 0``, ``> 0``)."""
+    take = (better(v, best) | (v != v)) & (best == best)
+    return torch.where(take, 1, 0).to(torch.int32)
+
+
+@per_config(backend="mlir")
+def _arg_middle_kernel(
+    x: Tensor,
+    parts: hl.constexpr,
+    rows: hl.constexpr,
+    better: Callable[[Tensor, Tensor], Tensor],
+    unit: hl.constexpr,
+) -> Tensor:
+    """Over M of ``[B, M, N]``, the first row of the best value per column, or of
+    the first NaN, as i64 ``[B, N]``; split like :func:`_reduce_middle_kernel`."""
+    b, m, n = x.shape
+    hl.specialize(m)
+    hl.specialize(n)
+    best_part = torch.empty([b, parts, n], dtype=torch.float32, device=x.device)
+    row_part = torch.empty([b, parts, n], dtype=torch.int32, device=x.device)
+    out = output_pool.empty([b, n], dtype=torch.int64, device=x.device)
+    block_n = hl.register_block_size(n)
+    for tile_b, tile_p, tile_n in hl.tile([b, parts, n], block_size=[1, 1, block_n]):
+        begin = tile_p.begin * rows
+        best = hl.full([tile_b, tile_n], unit, dtype=torch.float32)
+        row = hl.zeros([tile_b, tile_n], dtype=torch.int32)
+        for i in hl.grid(min(rows, m - begin)):
+            v = x[tile_b, begin + i, tile_n].to(torch.float32)
+            take = _takes(v, best, better)
+            best = torch.where(take != 0, v, best)
+            row = torch.where(take > 0, i, row)
+        best_part[tile_b, tile_p, tile_n] = best[:, None, :]
+        row_part[tile_b, tile_p, tile_n] = (row + begin)[:, None, :]
+    hl.barrier()
+    for tile_b, tile_n in hl.tile([b, n]):
+        best = best_part[tile_b, 0, tile_n]
+        row = row_part[tile_b, 0, tile_n]
+        for i in hl.grid(1, parts):
+            v = best_part[tile_b, i, tile_n]
+            take = _takes(v, best, better)
+            best = torch.where(take != 0, v, best)
+            row = torch.where(take > 0, row_part[tile_b, i, tile_n], row)
+        out[tile_b, tile_n] = row.to(torch.int64)
+    return out
+
+
+def _split(b: int, m: int) -> tuple[int, int]:
+    """Parts per batch entry, and rows per part, for reductions over M of
+    ``[B, M, N]``: every thread gets the same number of parts, of at least 8 rows."""
+    threads = omp_threads()
+    parts = 1 if b >= 4 * threads else threads // math.gcd(b, threads)
+    rows = -(-m // min(parts, max(1, m // 8)))
+    return -(-m // rows), rows
+
+
+# Per reduction: over the parts, of two values, the start value.
+_REDUCTIONS = {
+    "sum": (_sum_rows, torch.add, 0.0),
+    "mean": (_sum_rows, torch.add, 0.0),
+    "amax": (_amax_rows, torch.maximum, -math.inf),
+    "amin": (_amin_rows, torch.minimum, math.inf),
+}
+_ARG_REDUCTIONS = {"argmax": (torch.gt, -math.inf), "argmin": (torch.lt, math.inf)}
+
+
+def supports_reduce_dim(x: Tensor, dim: int) -> bool:
+    """Whether :func:`reduce_dim` can reduce ``x`` over ``dim``: a non-empty f32 or
+    bf16 CPU tensor with elements after ``dim``, which the kernels vectorize over."""
+    return (
+        x.device.type == "cpu"
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.numel() > 0
+        and -x.dim() <= dim < x.dim()
+        and math.prod(x.shape[dim % x.dim() + 1 :]) > 1
+    )
+
+
+def reduce_dim(x: Tensor, dim: int, kind: str, *, keepdim: bool = False) -> Tensor:
+    """``sum``, ``mean``, ``amax``, ``amin``, ``argmax`` or ``argmin`` of ``x`` over
+    ``dim``. NaN, and the first of equal values, win as in torch."""
+    if not supports_reduce_dim(x, dim):
+        raise ValueError(
+            f"reduce_dim() does not support dim {dim} of {tuple(x.shape)} {x.dtype} "
+            f"on {x.device}; check supports_reduce_dim() first"
+        )
+    dim %= x.dim()
+    m = x.shape[dim]
+    outer, inner = x.shape[:dim], x.shape[dim + 1 :]
+    b, n = math.prod(outer), math.prod(inner)
+    parts, rows = _split(b, m)
+    columns = min(n, _REDUCE_COLUMNS)
+    x3 = x.contiguous().view(b, m, n)
+    split = (hl.constexpr(parts), hl.constexpr(rows))
+    block_sizes = (columns, 1, columns)
+    if kind in _ARG_REDUCTIONS:
+        better, unit = _ARG_REDUCTIONS[kind]
+        kernel = _arg_middle_kernel(block_sizes)
+        out = kernel(x3, *split, better, hl.constexpr(unit))
+    else:
+        over_parts, combine, unit = _REDUCTIONS[kind]
+        divisor = float(m) if kind == "mean" else 1.0
+        kernel = _reduce_middle_kernel(block_sizes)
+        out = kernel(
+            x3,
+            *split,
+            hl.constexpr(_REDUCE_GROUP),
+            over_parts,
+            combine,
+            hl.constexpr(unit),
+            hl.constexpr(divisor),
+        )
+    return out.view(*outer, *((1,) if keepdim else ()), *inner)
+
+
+# Lanes of a running sum: 16 registers, enough to hide the latency of an add.
+_MEAN_LANES = 256
+
+
+@helion.kernel(backend="mlir", config=helion.Config(block_sizes=[_MEAN_LANES]))
+def _pair_sum_kernel(
+    a: Tensor,
+    b: Tensor,
+    term: Callable[[Tensor, Tensor], Tensor],
+    chunks: hl.constexpr,
+    size: hl.constexpr,
+    divisor: hl.constexpr,
+    dtype: torch.dtype,
+) -> Tensor:
+    """The f32 sum of ``term(a, b)`` over two ``[N]``, over ``divisor``, as ``[1]``:
+    a running sum per lane of a chunk of ``size`` elements, then the chunks in f64."""
+    (n,) = a.shape
+    hl.specialize(n)
+    lanes = hl.register_block_size(size)
+    partial = torch.empty([chunks], dtype=torch.float32, device=a.device)
+    out = torch.empty([1], dtype=dtype, device=a.device)
+    for chunk in hl.grid(chunks):
+        acc = hl.zeros([lanes], dtype=torch.float32)
+        end = min((chunk + 1) * size, n)
+        for tile in hl.tile(chunk * size, end, block_size=lanes):
+            acc = acc + term(a[tile].to(torch.float32), b[tile].to(torch.float32))
+        partial[chunk] = acc.sum()
+    hl.barrier()
+    for i in hl.grid(1):
+        total = partial[:].to(torch.float64).sum()
+        out[i] = (total / divisor).to(dtype)
+    return out
+
+
+def supports_pair_sum(a: Tensor, b: Tensor) -> bool:
+    """Whether :func:`pair_sum` can handle this pair: non-empty f32 or bf16 CPU
+    tensors of one shape and dtype."""
+    return (
+        a.device.type == "cpu"
+        and b.device.type == "cpu"
+        and a.dtype == b.dtype
+        and a.dtype in (torch.float32, torch.bfloat16)
+        and a.shape == b.shape
+        and a.numel() > 0
+    )
+
+
+def pair_sum(
+    a: Tensor,
+    b: Tensor,
+    term: Callable[[Tensor, Tensor], Tensor],
+    divisor: float = 1.0,
+    dtype: torch.dtype | None = None,
+) -> Tensor:
+    """``term(a, b).sum() / divisor`` as a 0-d tensor of ``dtype``, or of the operands'.
+    ``term`` is elementwise and gets f32 tiles."""
+    if not supports_pair_sum(a, b):
+        raise ValueError(
+            f"pair_sum() does not support {tuple(a.shape)} {a.dtype} and "
+            f"{tuple(b.shape)} {b.dtype}; check supports_pair_sum() first"
+        )
+    n = a.numel()
+    threads = omp_threads()
+    # Sixteen chunks per thread balance the load; at most 32K elements each keep
+    # the running sums short.
+    size = min(32768, max(_MEAN_LANES, -(-n // (16 * threads))))
+    size = -(-size // _MEAN_LANES) * _MEAN_LANES
+    return _pair_sum_kernel(
+        a.contiguous().view(n),
+        b.contiguous().view(n),
+        term,
+        hl.constexpr(-(-n // size)),
+        hl.constexpr(size),
+        hl.constexpr(float(divisor)),
+        dtype or a.dtype,
+    ).view(())

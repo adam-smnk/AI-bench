@@ -9,8 +9,9 @@ import torch.nn as nn
 def _hardsigmoid(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.shape):
-        v = x[tile].to(torch.float32)
-        out[tile] = torch.clamp(v * (1.0 / 6.0) + 0.5, 0.0, 1.0).to(x.dtype)
+        # Exact near -3, where the result is small.
+        v = torch.clamp(x[tile].to(torch.float32) + 3.0, 0.0, 6.0)
+        out[tile] = (v * (1.0 / 6.0)).to(x.dtype)
     return out
 
 
