@@ -369,6 +369,104 @@ def test_matmul_avgpool_pooled_weights_follow_updates():
         assert _error(model(x), ref(x)) < 1e-5
 
 
+# Problem, constructor arguments, input shape: one configuration the Helion kernels
+# take, and one that the models give to PyTorch.
+_WINDOW_MODELS = [
+    ("41_Max_Pooling_1D", (8, 1, 4, 3), (2, 3, 60)),
+    ("42_Max_Pooling_2D", (3, 2, 1, 2), (2, 3, 13, 30)),
+    ("43_Max_Pooling_3D", (3, 2, 1, 3), (1, 3, 9, 10, 20)),
+    ("44_Average_Pooling_1D", (8, 3, 4), (2, 3, 60)),
+    ("45_Average_Pooling_2D", (5,), (2, 3, 17, 33)),
+    ("46_Average_Pooling_3D", (3, 2, 1), (1, 3, 8, 9, 20)),
+    (
+        "82_conv_depthwise_2D_square_input_square_kernel",
+        (5, 3, 2, 1, True),
+        (2, 5, 13, 30),
+    ),
+    (
+        "83_conv_depthwise_2D_square_input_asymmetric_kernel",
+        (5, 3, 1, 1, 2, True),
+        (2, 5, 13, 30),
+    ),
+    (
+        "84_conv_depthwise_2D_asymmetric_input_square_kernel",
+        (5, 5, 3, 1, 1, True),
+        (2, 5, 13, 30),
+    ),
+    (
+        "85_conv_depthwise_2D_asymmetric_input_asymmetric_kernel",
+        (5, 5, 3, 7, 2, 1, 1, 3, 1, 2, 1, True),
+        (2, 5, 13, 30),
+    ),
+]
+_WINDOW_MODELS_FALLBACK = [
+    ("41_Max_Pooling_1D", (3, 2, 1, 1, True), (2, 3, 60)),
+    ("42_Max_Pooling_2D", (3, 1, 1, 1), (2, 3, 0, 30)),
+    ("43_Max_Pooling_3D", (3, 2, 1, 1, False, True), (1, 3, 8, 8, 10)),
+    (
+        "82_conv_depthwise_2D_square_input_square_kernel",
+        (2, 13, 1, 6),
+        (1, 2, 20, 20),
+    ),
+    (
+        "83_conv_depthwise_2D_square_input_asymmetric_kernel",
+        (2, 129, 1, 0),
+        (1, 2, 130, 8),
+    ),
+    (
+        "84_conv_depthwise_2D_asymmetric_input_square_kernel",
+        (4, 8, 3, 1, 1),
+        (2, 4, 9, 17),
+    ),
+    (
+        "85_conv_depthwise_2D_asymmetric_input_asymmetric_kernel",
+        (2, 2, 13, 13),
+        (1, 2, 20, 20),
+    ),
+]
+
+
+@pytest.mark.parametrize("channels_last", [False, True], ids=["nchw", "nhwc"])
+@pytest.mark.parametrize(("name", "inits", "shape"), _WINDOW_MODELS)
+@kernel_test
+def test_window_models_match_reference(name, inits, shape, channels_last):
+    """Pooling and depthwise models: values, shape and memory format."""
+    formats = {4: torch.channels_last, 5: torch.channels_last_3d}
+    if channels_last and len(shape) not in formats:
+        pytest.skip("no channels-last format")
+    ref, model = _pair(f"level1/{name}", inits, torch.float32)
+    torch.manual_seed(0)
+    x = torch.randn(shape)
+    if channels_last:
+        x = x.contiguous(memory_format=formats[len(shape)])
+    with torch.no_grad():
+        out, expected = model(x), ref(x)
+    assert out.shape == expected.shape
+    assert out.stride() == expected.stride()
+    assert _error(out, expected) < 1e-5
+
+
+@pytest.mark.parametrize(("name", "inits", "shape"), _WINDOW_MODELS_FALLBACK)
+def test_window_models_leave_other_configurations_to_torch(name, inits, shape):
+    """Returned indices, ``ceil_mode``, channel multipliers, many taps, no elements."""
+    ref, model = _pair(f"level1/{name}", inits, torch.float32)
+    torch.manual_seed(0)
+    x = torch.randn(shape)
+    with torch.no_grad():
+        try:
+            expected = ref(x)
+        except RuntimeError as error:
+            with pytest.raises(RuntimeError) as raised:
+                model(x)
+            assert str(raised.value) == str(error)
+            return
+        out = model(x)
+    if not isinstance(expected, tuple):
+        out, expected = (out,), (expected,)
+    assert len(out) == len(expected)
+    assert all(map(torch.equal, out, expected))
+
+
 @pytest.mark.parametrize(
     "key,inits",
     [

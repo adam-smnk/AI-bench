@@ -1,0 +1,27 @@
+import torch
+import torch.nn as nn
+
+from helion_mlir_cpu_utils import max_pool_nd
+from helion_mlir_cpu_utils import supports_pooling
+
+
+class Model(nn.Module):
+    def __init__(
+        self,
+        kernel_size: int,
+        stride: int = None,
+        padding: int = 0,
+        dilation: int = 1,
+        return_indices: bool = False,
+    ):
+        super().__init__()
+        self.maxpool = nn.MaxPool1d(
+            kernel_size, stride, padding, dilation, return_indices=return_indices
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pool = self.maxpool
+        window = (pool.kernel_size, pool.stride, pool.padding, pool.dilation)
+        if pool.return_indices or not supports_pooling(x, 1, *window):
+            return pool(x)
+        return max_pool_nd(x, 1, *window)
