@@ -1,0 +1,44 @@
+# Gating of Gated DeltaNet (Qwen3-Next): per token and value head, g (f32) and
+# beta (the dtype of b). vLLM's CPU kernel test (test_cpu_gdn_ops.py) uses 1
+# and 9 tokens, 4 and 8 heads, inputs from torch.rand.
+inputs:
+  A_log:
+    shape: [HEADS]
+    dtype: float32
+  a:
+    shape: [ROWS, HEADS]
+    dtype: inherit
+  b:
+    shape: [ROWS, HEADS]
+    dtype: inherit
+  dt_bias:
+    shape: [HEADS]
+    dtype: inherit
+
+ci:
+  - params: [A_log, a, b, dt_bias]
+    dtype: float32
+    dims:
+      - ROWS: 1
+        HEADS: 4
+      - ROWS: 9
+        HEADS: 8
+      - ROWS: 33
+        HEADS: 13
+
+bench-cpu:
+  - params: [A_log, a, b, dt_bias]
+    dtype: bfloat16
+    dims:
+      # vLLM's CPU kernel test shapes.
+      - ROWS: 1
+        HEADS: 4
+      - ROWS: 9
+        HEADS: 8
+      # Qwen3-Next-80B: 32 value heads; decode and a prefill chunk.
+      - ROWS: 12
+        HEADS: 32
+      - ROWS: 2048
+        HEADS: 32
+    atol: 5.e-3 # beta is rounded to bf16
+    mem_bytes: "ROWS*HEADS*(2 + 2 + 4 + 2) + HEADS*(4 + 2)"
