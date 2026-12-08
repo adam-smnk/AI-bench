@@ -1097,7 +1097,7 @@ def _same(out, expected, exact):
     )
 
 
-# The dim the kernel reduces, and one that falls back to torch.
+# The dim the kernel reduces or scans, and one that falls back to torch.
 @pytest.mark.parametrize(
     ("key", "shape", "dims", "exact"),
     [
@@ -1107,12 +1107,19 @@ def _same(out, expected, exact):
         ("level1/51_Argmax_over_a_dimension", (3, 20, 17), (1, 2), True),
         ("level1/52_Argmin_over_a_dimension", (3, 20, 17), (1, 2), True),
         ("level1/53_Min_reduction_over_a_dimension", (3, 20, 17), (1, 2), True),
+        ("level1/89_cumsum", (5, 19), (1, 0), False),
+        ("level1/90_cumprod", (5, 19), (1, 0), False),
+        ("level1/91_cumsum_reverse", (5, 19), (1, 0), False),
+        ("level1/92_cumsum_exclusive", (5, 19), (1, 0), False),
+        ("level1/93_masked_cumsum", (5, 19), (1, 0), False),
     ],
 )
 @kernel_test
 def test_reductions_and_scans_as_the_reference(key, shape, dims, exact):
     torch.manual_seed(0)
     args = [torch.randn(shape)]
+    if key.endswith("93_masked_cumsum"):
+        args.append(torch.rand(shape) > 0.5)
     for dim in dims:
         ref, model = _pair(key, (dim,), torch.float32)
         _same(model(*args), ref(*args), exact)

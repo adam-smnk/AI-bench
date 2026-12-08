@@ -37,6 +37,9 @@ from .reduction import row_sum
 from .reduction import supports_matvec
 from .reduction import supports_pair_sum
 from .reduction import supports_reduce_dim
+from .scan import cumprod
+from .scan import cumsum
+from .scan import supports_scan
 
 __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
@@ -45,6 +48,8 @@ __all__ = [
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
+    "cumprod",
+    "cumsum",
     "group_norm",
     "identity_epilogue",
     "leaky_relu",
@@ -73,5 +78,6 @@ __all__ = [
     "supports_matvec",
     "supports_pair_sum",
     "supports_reduce_dim",
+    "supports_scan",
     "tall_output_tiles",
 ]
