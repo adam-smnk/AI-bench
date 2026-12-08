@@ -1,0 +1,64 @@
+# Tokens that a grammar forbids, for the MASKS requests that have one. WORDS is
+# the vocabulary over 32, rounded up.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+    inplace: true
+  logits_indices: # request of every mask
+    shape: [MASKS]
+    dtype: int32
+    range: [0, ROWS]
+    distinct: true
+  cu_num_logits: # one row of logits per request
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, 2]
+    inits: [offsets]
+  bitmask:
+    shape: [MASKS, WORDS]
+    dtype: int32
+    range: [-2147483648, 2147483647]
+
+ci:
+  - params: [logits, logits_indices, cu_num_logits, bitmask]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        MASKS: 3
+        VOCAB: 1000
+        WORDS: 32
+      - ROWS: 1
+        MASKS: 1
+        VOCAB: 1500
+        WORDS: 47
+      - ROWS: 17
+        MASKS: 17
+        VOCAB: 2048
+        WORDS: 64
+
+bench-cpu:
+  - params: [logits, logits_indices, cu_num_logits, bitmask]
+    dtype: float32
+    dims:
+      - ROWS: 12
+        MASKS: 12
+        VOCAB: 128256
+        WORDS: 4008
+      - ROWS: 64
+        MASKS: 64
+        VOCAB: 128256
+        WORDS: 4008
+      - ROWS: 64
+        MASKS: 8
+        VOCAB: 151936
+        WORDS: 4748
+      - ROWS: 200
+        MASKS: 200
+        VOCAB: 151936
+        WORDS: 4748
+      - ROWS: 12
+        MASKS: 12
+        VOCAB: 262208
+        WORDS: 8194
+    mem_bytes: "MASKS*VOCAB * 4 + MASKS*WORDS * 4"

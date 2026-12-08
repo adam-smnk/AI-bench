@@ -1,0 +1,89 @@
+# Commit of a step's sampled tokens to the request state: one token per request
+# at most, none for a request in chunked prefill.
+inputs:
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  num_computed:
+    shape: [SLOTS]
+    dtype: int32
+    range: [0, 4096]
+    inplace: true
+  last_sampled:
+    shape: [SLOTS, 1]
+    dtype: int64
+    range: [0, VOCAB]
+    inplace: true
+  output_counts:
+    shape: [SLOTS, VOCAB]
+    dtype: int32
+    choices: [0, 0, 0, 1, 2]
+    inplace: true
+  sampled:
+    shape: [ROWS, 1]
+    dtype: int64
+    range: [0, VOCAB]
+  num_sampled:
+    shape: [ROWS]
+    dtype: int32
+    choices: [1, 1, 1, 0]
+  num_rejected:
+    shape: [ROWS]
+    dtype: int32
+    choices: [0]
+  query_start_loc: # first token of every request in the step
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_QUERY + 1]
+    inits: [offsets]
+  all_token_ids:
+    shape: [SLOTS, MAX_LEN]
+    dtype: int32
+    range: [0, VOCAB]
+    inplace: true
+  total_len:
+    shape: [SLOTS]
+    dtype: int32
+    range: [1, MAX_LEN]
+    inplace: true
+
+ci:
+  - params: [idx_mapping, num_computed, last_sampled, output_counts, sampled, num_sampled, num_rejected, query_start_loc, all_token_ids, total_len]
+    dims:
+      - ROWS: 5
+        SLOTS: 32
+        MAX_QUERY: 4
+        VOCAB: 1000
+        MAX_LEN: 64
+      - ROWS: 1
+        SLOTS: 32
+        MAX_QUERY: 4
+        VOCAB: 1000
+        MAX_LEN: 64
+      - ROWS: 17
+        SLOTS: 32
+        MAX_QUERY: 4
+        VOCAB: 1000
+        MAX_LEN: 64
+
+bench-cpu:
+  - params: [idx_mapping, num_computed, last_sampled, output_counts, sampled, num_sampled, num_rejected, query_start_loc, all_token_ids, total_len]
+    dims:
+      - ROWS: 12
+        SLOTS: 256
+        MAX_QUERY: 1
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 64
+        SLOTS: 256
+        MAX_QUERY: 1
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 200
+        SLOTS: 256
+        MAX_QUERY: 1
+        VOCAB: 128256
+        MAX_LEN: 4096
+    mem_bytes: "ROWS * 72"

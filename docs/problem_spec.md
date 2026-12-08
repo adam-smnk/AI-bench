@@ -227,7 +227,8 @@ The reference is a `Model(torch.nn.Module)` whose constructor takes the
 spec's `inits`; its own `get_inputs` and `get_init_inputs` are not used.
 
 The `vllm_cpu` suite has the groups `motif` (one problem per operation of a
-decoder layer, numbered as in the motif list) and `fused` (chains of them).
+decoder layer, numbered as in the motif list), `fused` (chains of them), and
+`runner` (the work around the model: sampling and batch preparation).
 Its references are plain PyTorch, written from the definitions or adapted from
 vLLM's PyTorch-native functions; `references/vllm_cpu/NOTICE` names the sources
 and the license. Its variants:
@@ -238,6 +239,11 @@ and the license. Its variants:
   Gemma-3-4B at 2048 rows (prefill), and 64 and 12 rows (decode). Dims that
   select a variant of the operation, such as `EPS` and `GEMMA` of the RMSNorm
   problems, are passed to the constructor through `inits` like sizes.
+
+The `runner` problems have the inputs and outputs of the functions that vLLM
+calls, which run Triton kernels on x86 CPUs. Their variants use the dtypes vLLM
+passes: bfloat16 logits from the LM head, float32 after logits processors, and
+integers. The Triton backend holds copies of vLLM's kernels.
 
 Integer and boolean outputs have to be equal; tolerances apply to floating-point
 ones. A reference may return several tensors; `ai-bench-compare` checks every one of

@@ -1,0 +1,71 @@
+# Sampling with Gumbel noise, vLLM's gumbel_sample at temperature 1, its default:
+# bf16 logits come from the LM head directly. f32 ones come from processors.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  temperature: # of the request; the logits are already divided by it
+    shape: [SLOTS]
+    dtype: float32
+    choices: [1.0, 1.0, 1.0, 0.0]
+  seeds:
+    shape: [SLOTS]
+    dtype: int64
+    range: [-9223372036854775808, 9223372036854775807]
+  pos:
+    shape: [ROWS]
+    dtype: int64
+    range: [0, 4096]
+
+ci:
+  - params: [logits, idx_mapping, temperature, seeds, pos]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        VOCAB: 1000
+        SLOTS: 32
+      - ROWS: 1
+        VOCAB: 1500
+        SLOTS: 32
+      - ROWS: 17
+        VOCAB: 2048
+        SLOTS: 32
+  - params: [logits, idx_mapping, temperature, seeds, pos]
+    dtype: bfloat16
+    dims:
+      - ROWS: 5
+        VOCAB: 1000
+        SLOTS: 32
+
+bench-cpu:
+  - params: [logits, idx_mapping, temperature, seeds, pos]
+    dtype: bfloat16
+    dims:
+      - ROWS: 12
+        VOCAB: 128256
+        SLOTS: 256
+      - ROWS: 64
+        VOCAB: 128256
+        SLOTS: 256
+      - ROWS: 200
+        VOCAB: 151936
+        SLOTS: 256
+      - ROWS: 12
+        VOCAB: 262208
+        SLOTS: 256
+      - ROWS: 200
+        VOCAB: 262208
+        SLOTS: 256
+    mem_bytes: "2*ROWS*VOCAB"
+  - params: [logits, idx_mapping, temperature, seeds, pos]
+    dtype: float32
+    dims:
+      - ROWS: 64
+        VOCAB: 151936
+        SLOTS: 256
+    mem_bytes: "4*ROWS*VOCAB"

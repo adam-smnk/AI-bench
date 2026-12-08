@@ -1,0 +1,42 @@
+# Rank of the sampled token of every row among the logits.
+inputs:
+  logits:
+    shape: [ROWS, VOCAB]
+    dtype: inherit
+  token_ids:
+    shape: [ROWS]
+    dtype: int64
+    range: [0, VOCAB]
+
+ci:
+  - params: [logits, token_ids]
+    dtype: float32
+    dims:
+      - ROWS: 5
+        VOCAB: 1000
+      - ROWS: 1
+        VOCAB: 1500
+      - ROWS: 17
+        VOCAB: 2048
+
+bench-cpu:
+  - params: [logits, token_ids]
+    dtype: bfloat16
+    dims:
+      - ROWS: 12
+        VOCAB: 128256
+      - ROWS: 64
+        VOCAB: 128256
+      - ROWS: 200
+        VOCAB: 151936
+      - ROWS: 12
+        VOCAB: 262208
+      - ROWS: 200
+        VOCAB: 262208
+    mem_bytes: "2*ROWS*VOCAB"
+  - params: [logits, token_ids]
+    dtype: float32
+    dims:
+      - ROWS: 64
+        VOCAB: 151936
+    mem_bytes: "4*ROWS*VOCAB"

@@ -1,0 +1,65 @@
+# Token after every prompt position of a step, for the log-probabilities of a
+# prompt.
+inputs:
+  query_start_loc: # first token of every request in the step
+    shape: [ROWS + 1]
+    dtype: int32
+    range: [1, MAX_QUERY + 1]
+    inits: [offsets]
+  idx_mapping: # state slot of every row
+    shape: [ROWS]
+    dtype: int64
+    range: [0, SLOTS]
+    distinct: true
+  num_computed:
+    shape: [SLOTS]
+    dtype: int32
+    range: [0, "MAX_LEN - MAX_QUERY"]
+  all_token_ids:
+    shape: [SLOTS, MAX_LEN]
+    dtype: int32
+    range: [0, VOCAB]
+
+ci:
+  - params: [query_start_loc, idx_mapping, num_computed, all_token_ids]
+    dims:
+      - ROWS: 5
+        MAX_QUERY: 4
+        SLOTS: 32
+        VOCAB: 1000
+        MAX_LEN: 64
+      - ROWS: 1
+        MAX_QUERY: 40
+        SLOTS: 32
+        VOCAB: 1000
+        MAX_LEN: 64
+      - ROWS: 17
+        MAX_QUERY: 30
+        SLOTS: 32
+        VOCAB: 1000
+        MAX_LEN: 64
+
+bench-cpu:
+  - params: [query_start_loc, idx_mapping, num_computed, all_token_ids]
+    dims:
+      - ROWS: 1
+        MAX_QUERY: 2048
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 4
+        MAX_QUERY: 1024
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 12
+        MAX_QUERY: 341
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+      - ROWS: 64
+        MAX_QUERY: 64
+        SLOTS: 256
+        VOCAB: 128256
+        MAX_LEN: 4096
+    mem_bytes: "ROWS*MAX_QUERY * 12"
