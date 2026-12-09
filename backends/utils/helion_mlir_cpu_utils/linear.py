@@ -15,6 +15,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from .matmul import _HALF_TILE_ROWS
 from .matmul import _prepacked_tile_m
+from .matmul import decode_slice_columns
 from .matmul import identity_epilogue
 from .matmul import matmul
 from .matmul import matmul_prepacked_b
@@ -382,7 +383,9 @@ class PrepackedLinear:
     prepared native call (without native calls, the same kernel through
     Helion); a strided ``x`` is copied first. A bucket's tiles follow the
     static rules (:func:`~.matmul.vnni_panel`, :func:`~.matmul._prepacked_tile_m`)
-    at its top row count and the thread count of its first call. Other
+    at its top row count and the thread count of its first call; decode
+    buckets may run tiles of slices of the panels
+    (:func:`~.matmul.decode_slice_columns`). Other
     dtypes take :func:`matmul` with the weight converted per call. An odd K is
     copied per call into a buffer with a zero K column (the weight is packed
     with one). No rows: an empty ``[0, N]`` result.
@@ -434,13 +437,16 @@ class PrepackedLinear:
                     if top < 2 * _HALF_TILE_ROWS
                     else _prepacked_tile_m(top, panels, panel)
                 )
-                kernel, consts = prepacked_rows_kernel(panel, self.k_even, tile_m)
+                cols = decode_slice_columns(top, self.n, panel)
+                kernel, consts = prepacked_rows_kernel(
+                    cols or panel, self.k_even, tile_m, panel
+                )
                 packed = self._packed.get(panel)
                 if packed is None:
                     packed = self._packed[panel] = _pack_weight(
                         self.weight.to(torch.bfloat16), top, panel
                     )
-                key = (panel, tile_m, *(int(c) for c in consts))
+                key = (panel, cols, tile_m, *(int(c) for c in consts))
                 tiles = self._tiles[top] = _Tiles(
                     key, packed, kernel, consts, panels, panel, tile_m
                 )

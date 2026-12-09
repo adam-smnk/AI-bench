@@ -604,6 +604,19 @@ def _panel_dot(
     )
 
 
+def _panel_cols_dot(
+    a3: Tensor,
+    b4: Tensor,
+    tile_m: object,
+    tile_p: object,
+    tile_c: object,
+    tile_kp: object,
+) -> Tensor:
+    return torch.einsum(
+        "mcv,bcnv->mbn", a3[tile_m, tile_kp, :], b4[tile_p, tile_kp, tile_c, :]
+    )
+
+
 @per_config(backend="mlir", ignore_warnings=_OUT_CHECK_WARNINGS)
 def _matmul_prepacked_vnni(
     a3: Tensor,
@@ -1195,6 +1208,28 @@ def _fallback_panel(
     if even_tiles and chunks(_VNNI_PANEL) == 1 < chunks(best):
         return _VNNI_PANEL
     return best
+
+
+def decode_slice_columns(m: int, n: int, panel: int) -> int | None:
+    """``BLOCK_N`` for tiles of fewer than ``BLOCK_M`` rows whose ``panel``-column
+    panels leave the last round of panels part idle, where tiles of
+    ``BLOCK_N``-column slices of the same panels (read in place) finish at
+    least 1/_FINISH_MARGIN sooner; else ``None``.
+
+    Such a GEMM streams its weight once from memory, and a thread's share of
+    the weight's columns sets the finishing time: 96 panels of 64 columns on
+    64 threads leave half the threads idle for the second round, 192 slices
+    of 32 columns make three even rounds. The packed weight stays as is."""
+    if m >= BLOCK_M or panel <= BLOCK_N or panel % BLOCK_N:
+        return None
+    threads = omp_threads()
+
+    def finish(cols: int) -> int:
+        return -(-(-(-n // cols)) // threads) * cols
+
+    if _FINISH_MARGIN * finish(BLOCK_N) <= (_FINISH_MARGIN - 1) * finish(panel):
+        return BLOCK_N
+    return None
 
 
 def vnni_panel(m: int, n: int, k: int | None = None) -> int:
@@ -2373,6 +2408,53 @@ def _matmul_prepacked_vnni_bias(
     return result
 
 
+def _matmul_prepacked_vnni_cols_bias(
+    a3: Tensor,
+    b4: Tensor,
+    bias2: Tensor,
+    pairs_chunked: hl.constexpr,
+    pairs_even: hl.constexpr,
+) -> Tensor:
+    """:func:`_matmul_prepacked_vnni_bias` with tiles of a slice of a panel's
+    columns (the third block size), read in place: B packed in wide panels
+    serves narrower tiles. Per output element the K order is the same."""
+    m, pairs, _ = a3.shape
+    panels, _, panel, _ = b4.shape
+    pairs = hl.specialize(pairs)
+    panel = hl.specialize(panel)
+    hl.specialize(b4.size(1))
+    hl.specialize(a3.size(2))
+    hl.specialize(b4.size(3))
+    hl.specialize(bias2.size(0))
+    hl.specialize(bias2.size(1))
+    result = output_pool.empty((m, panels, panel), dtype=a3.dtype, device=a3.device)
+    for tile_m, tile_p, tile_c in hl.tile([m, panels, panel]):
+        acc = hl.zeros([tile_m, tile_p, tile_c], dtype=torch.float32)
+        if pairs_chunked > 0:
+            for tile_kp in hl.tile(pairs_chunked):
+                acc = acc + _panel_cols_dot(a3, b4, tile_m, tile_p, tile_c, tile_kp)
+        if pairs_even > pairs_chunked:
+            for tile_rest in hl.tile(pairs_chunked, pairs_even):
+                acc = acc + _panel_cols_dot(a3, b4, tile_m, tile_p, tile_c, tile_rest)
+        if pairs > pairs_even:
+            for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
+                acc = acc + _panel_cols_dot(a3, b4, tile_m, tile_p, tile_c, tile_tail)
+        acc = acc + bias2[tile_p, tile_c]
+        result[tile_m, tile_p, tile_c] = acc.to(a3.dtype)
+    return result
+
+
+@functools.cache
+def _matmul_prepacked_vnni_cols_rows(tiles: tuple[int, ...]) -> helion.Kernel:
+    return helion.kernel(
+        _matmul_prepacked_vnni_cols_bias,
+        backend="mlir",
+        static_shapes=False,
+        config=helion.Config(block_sizes=list(tiles)),
+        ignore_warnings=_OUT_CHECK_WARNINGS,
+    )
+
+
 # Its kernels per tile config (one compile serves every row count).
 @functools.cache
 def _matmul_prepacked_vnni_rows(tiles: tuple[int, ...]) -> helion.Kernel:
@@ -2386,7 +2468,7 @@ def _matmul_prepacked_vnni_rows(tiles: tuple[int, ...]) -> helion.Kernel:
 
 
 def prepacked_rows_kernel(
-    panel: int, k: int, tile_m: int
+    panel: int, k: int, tile_m: int, packed: int | None = None
 ) -> tuple[helion.Kernel, tuple[hl.constexpr, ...]]:
     """The kernel and constexpr arguments of ``x @ B + bias`` for bf16 ``x``
     ``[M, k]`` (k even, viewed ``[M, k/2, 2]``) of any row count M and B
@@ -2395,13 +2477,23 @@ def prepacked_rows_kernel(
     ``tile_m`` rows (the last one partial: the backend pads AMX rests of
     rows), called as ``kernel(x3, b4, bias2, *consts)`` with ``bias2``
     ``[N_pad/P, P]`` (zeros for none). K is chunked as the static kernel's
-    (:func:`_prepacked_k_chunk`)."""
+    (:func:`_prepacked_k_chunk`). With B packed in wider panels of ``packed``
+    columns (a multiple of ``panel``), tiles of ``panel`` columns read their
+    slice of a wide panel in place."""
     if k % 2:
         raise ValueError(f"the rows kernel needs an even K, got {k}")
     pairs_even = k // 2 // BLOCK_K * BLOCK_K
     chunk = _prepacked_k_chunk(pairs_even, panel, tile_m)
     pairs_chunked = pairs_even // chunk * chunk
-    tiles = (tile_m, 1, chunk, max(pairs_even - pairs_chunked, BLOCK_K))
+    rest = max(pairs_even - pairs_chunked, BLOCK_K)
+    if packed is not None and packed != panel:
+        if packed % panel:
+            raise ValueError(f"{panel}-column tiles of {packed}-column panels")
+        return (
+            _matmul_prepacked_vnni_cols_rows((tile_m, 1, panel, chunk, rest)),
+            (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even)),
+        )
+    tiles = (tile_m, 1, chunk, rest)
     return (
         _matmul_prepacked_vnni_rows(tiles),
         (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even)),
