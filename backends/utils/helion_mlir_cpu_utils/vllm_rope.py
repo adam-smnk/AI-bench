@@ -11,8 +11,10 @@ a row, sin in the second, in the model dtype; its values carry any scaling
 (llama3 changes only the inverse frequencies), so one kernel serves plain and
 llama3 RoPE. Math in f32, one rounding per output. Here ``rotary_dim ==
 head_size`` (full rotary); partial rotary is refused. dtypes: bf16 and f32
-qkv (f16 is refused); int64 or int32 positions, checked to be in range on
-every call (vLLM raises for out-of-range positions too)."""
+qkv (f16 is refused); int64 or int32 positions, checked to be in range
+(vLLM raises for out-of-range positions too) once per positions tensor and
+version (see ``_check_positions``); the kernel reads row 0 for positions out of
+range, never outside the cache."""
 
 from __future__ import annotations
 
@@ -21,8 +23,8 @@ import helion_mlir_backend  # noqa: F401
 import torch
 from torch import Tensor
 
-from .kernels import omp_threads
 from .kernels import per_config
+from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import REFUSED
 from .vllm_prepared import ArgumentError
 from .vllm_prepared import Prepared
@@ -34,29 +36,18 @@ from .vllm_prepared import is_dense
 _DTYPES = (torch.bfloat16, torch.float32)
 
 
-# Up to this many elements of q (or k), one tile: no parallel region, whose
-# start costs more than such small work.
-_ONE_TILE_ELEMENTS = 16384
+# Tokens per chunk (a grid iteration): about this many elements of q (or
+# k); a call of one chunk runs on the calling thread (no parallel region,
+# whose start costs more than such small work).
+_CHUNK_ELEMENTS = 16384
 
 
-def _tiles(tokens: int, heads: int, head_size: int = 0) -> tuple[int, int]:
-    """One token and all heads per tile when tokens are many (one gather of
-    cos/sin per token serves every head); few tokens: fewer heads per tile so
-    threads get work; tiny grids: one tile."""
-    if tokens * heads * head_size <= _ONE_TILE_ELEMENTS and head_size:
-        return 1 << max(0, tokens - 1).bit_length(), 1 << max(0, heads - 1).bit_length()
-    # One token per tile: the token's cos/sin rows are gathered once for the
-    # heads of its tile; with fewer tokens than threads, fewer heads a tile
-    # so that the threads get tiles.
-    threads = omp_threads()
-    bt = 1
-    bh = (
-        heads
-        if tokens >= threads
-        else max(1, heads // max(1, threads // max(tokens, 1)))
-    )
-    bh = 1 << (max(1, bh).bit_length() - 1)  # power of two
-    return bt, bh
+def _tiles(heads: int, head_size: int) -> tuple[int, int, int]:
+    """(tokens per chunk, tokens per tile, heads per tile) of q or k: the same
+    for every token count. A tile is one token and all its heads (one gather
+    of cos/sin per token serves every head)."""
+    chunk = max(1, _CHUNK_ELEMENTS // max(heads * head_size, 1))
+    return 1 << (chunk.bit_length() - 1), 1, 1 << max(0, heads - 1).bit_length()
 
 
 def _check(qkv, positions, cache, q_heads, kv_heads, head_size, q_weight, k_weight):
@@ -99,7 +90,7 @@ def _check(qkv, positions, cache, q_heads, kv_heads, head_size, q_weight, k_weig
             raise ArgumentError(f"{name}: [head_size], bf16 or f32")
 
 
-@per_config(backend="mlir")
+@per_config(backend="mlir", static_shapes=False)
 def _rope_qk_kernel(
     x4: Tensor,
     positions: Tensor,
@@ -116,41 +107,93 @@ def _rope_qk_kernel(
     # (dense; the k heads are read at h + q_heads, since strided views of q
     # or k as arguments would leave the native call path), cache3 [P, 2,
     # half], qw / kw [2, half], oq [T, Hq, 2, half], ok [T, Hkv, 2, half].
+    # The token count is a runtime size (one compile for every batch), tied
+    # across the tensors that have it (torch._check in the loops: one size,
+    # checked by every prepared call); every other size is fixed.
     tokens = x4.shape[0]
-    half = x4.shape[3]
-    kv_heads = ok.shape[1]
-    hl.specialize(half)
-    for t, h in hl.tile([tokens, q_heads]):
-        cos = cache3[positions[t], 0, :].to(torch.float32)[:, None, :]
-        sin = cache3[positions[t], 1, :].to(torch.float32)[:, None, :]
-        x1 = x4[t, h, 0, :].to(torch.float32)
-        x2 = x4[t, h, 1, :].to(torch.float32)
-        if norm:
-            ms = ((x1 * x1).sum(-1, keepdim=True) + (x2 * x2).sum(-1, keepdim=True)) * (
-                0.5 / half
-            )
-            r = torch.rsqrt(ms + eps)
-            x1 = x1 * r * qw[0, :].to(torch.float32)[None, None, :]
-            x2 = x2 * r * qw[1, :].to(torch.float32)[None, None, :]
-        oq[t, h, 0, :] = (x1 * cos - x2 * sin).to(oq.dtype)
-        oq[t, h, 1, :] = (x2 * cos + x1 * sin).to(oq.dtype)
-    for tk, hk in hl.tile([tokens, kv_heads]):
-        kcos = cache3[positions[tk], 0, :].to(torch.float32)[:, None, :]
-        ksin = cache3[positions[tk], 1, :].to(torch.float32)[:, None, :]
-        kx1 = x4[tk, hk.index + q_heads, 0, :].to(torch.float32)
-        kx2 = x4[tk, hk.index + q_heads, 1, :].to(torch.float32)
-        if norm:
-            kms = (
-                (kx1 * kx1).sum(-1, keepdim=True) + (kx2 * kx2).sum(-1, keepdim=True)
-            ) * (0.5 / half)
-            kr = torch.rsqrt(kms + eps)
-            kx1 = kx1 * kr * kw[0, :].to(torch.float32)[None, None, :]
-            kx2 = kx2 * kr * kw[1, :].to(torch.float32)[None, None, :]
-        ok[tk, hk, 0, :] = (kx1 * kcos - kx2 * ksin).to(ok.dtype)
-        ok[tk, hk, 1, :] = (kx2 * kcos + kx1 * ksin).to(ok.dtype)
+    half = hl.specialize(x4.size(3))
+    hl.specialize(x4.size(1))
+    hl.specialize(x4.size(2))
+    hl.specialize(cache3.size(0))
+    hl.specialize(cache3.size(1))
+    hl.specialize(cache3.size(2))
+    hl.specialize(qw.size(0))
+    hl.specialize(qw.size(1))
+    hl.specialize(kw.size(0))
+    hl.specialize(kw.size(1))
+    hl.specialize(oq.size(1))
+    hl.specialize(oq.size(2))
+    hl.specialize(oq.size(3))
+    kv_heads = hl.specialize(ok.size(1))
+    hl.specialize(ok.size(2))
+    hl.specialize(ok.size(3))
+    for chunk in hl.tile(tokens):
+        torch._check(positions.size(0) == tokens)
+        torch._check(oq.size(0) == tokens)
+        torch._check(ok.size(0) == tokens)
+        for t, h in hl.tile([chunk.begin, 0], [chunk.end, q_heads]):
+            # Positions outside the cache read row 0: whatever the host's check saw,
+            # the kernel reads nothing outside cache3 (the host raises for them).
+            p = positions[t]
+            p = torch.where((p >= 0) & (p < cache3.size(0)), p, 0)
+            cos = cache3[p, 0, :].to(torch.float32)[:, None, :]
+            sin = cache3[p, 1, :].to(torch.float32)[:, None, :]
+            x1 = x4[t, h, 0, :].to(torch.float32)
+            x2 = x4[t, h, 1, :].to(torch.float32)
+            if norm:
+                ms = (
+                    (x1 * x1).sum(-1, keepdim=True) + (x2 * x2).sum(-1, keepdim=True)
+                ) * (0.5 / half)
+                r = torch.rsqrt(ms + eps)
+                x1 = x1 * r * qw[0, :].to(torch.float32)[None, None, :]
+                x2 = x2 * r * qw[1, :].to(torch.float32)[None, None, :]
+            oq[t, h, 0, :] = (x1 * cos - x2 * sin).to(oq.dtype)
+            oq[t, h, 1, :] = (x2 * cos + x1 * sin).to(oq.dtype)
+    for chunk_k in hl.tile(tokens):
+        torch._check(positions.size(0) == tokens)
+        torch._check(ok.size(0) == tokens)
+        for tk, hk in hl.tile([chunk_k.begin, 0], [chunk_k.end, kv_heads]):
+            pk = positions[tk]
+            pk = torch.where((pk >= 0) & (pk < cache3.size(0)), pk, 0)
+            kcos = cache3[pk, 0, :].to(torch.float32)[:, None, :]
+            ksin = cache3[pk, 1, :].to(torch.float32)[:, None, :]
+            kx1 = x4[tk, hk.index + q_heads, 0, :].to(torch.float32)
+            kx2 = x4[tk, hk.index + q_heads, 1, :].to(torch.float32)
+            if norm:
+                kms = (
+                    (kx1 * kx1).sum(-1, keepdim=True)
+                    + (kx2 * kx2).sum(-1, keepdim=True)
+                ) * (0.5 / half)
+                kr = torch.rsqrt(kms + eps)
+                kx1 = kx1 * kr * kw[0, :].to(torch.float32)[None, None, :]
+                kx2 = kx2 * kr * kw[1, :].to(torch.float32)[None, None, :]
+            ok[tk, hk, 0, :] = (kx1 * kcos - kx2 * ksin).to(ok.dtype)
+            ok[tk, hk, 1, :] = (kx2 * kcos + kx1 * ksin).to(ok.dtype)
 
 
 _CALLS = Prepared()
+# The last form used (one tuple, replaced whole): cache, qkv dtype and width, positions
+# dtype, heads, head size, norm, eps, its entry, the norm weights' stand-in.
+_LAST: tuple = (None,) * 11
+# The positions last checked: (tensor, its version, the cache rows), holding the tensor
+# (its id cannot be reused) and compared by identity. A step's layers get the same
+# positions tensor: one range check per step. The version counter sees writes made by
+# torch ops on any view of the tensor (they bump the shared counter), not writes made
+# through numpy views, .data, DLPack or native code: after those the check may be
+# skipped, but the kernel never reads outside the cache (out-of-range positions read
+# row 0), so a skipped check can only miss the error, not read out of bounds.
+_CHECKED: tuple = (None, -1, 0)
+
+
+def _check_positions(positions: Tensor, rows: int) -> None:
+    global _CHECKED
+    last = _CHECKED
+    if positions is last[0] and rows == last[2] and positions._version == last[1]:
+        return
+    check_index_range("positions", positions, rows)
+    # Inference tensors keep no version counter: checked on every call.
+    if not positions.is_inference():
+        _CHECKED = (positions, positions._version, rows)
 
 
 def _ones(head_size: int, dtype: torch.dtype) -> Tensor:
@@ -176,44 +219,90 @@ def qk_norm_rope(
     ``[tokens, heads * head_size]`` tensors in qkv's dtype. Positions out of
     ``[0, max_position)`` raise IndexError.
 
-    The first call of a form (dtype, tokens, heads, head size, cache shape
-    and dtype, positions dtype, norm, eps) with dense tensors records a native
-    prepared call; later calls of the form take it (qkv, positions, the cache,
-    the weights and the outputs vary; anything it refuses takes the checked
-    path)."""
+    One compile and one native prepared call per form (dtype, heads, head
+    size, cache shape and dtype, positions dtype, norm, eps), for any token
+    count (a runtime size of the kernel); calls of the form take it (qkv,
+    positions, the cache, the weights and the outputs vary; anything it
+    refuses takes the checked path)."""
+    global _LAST
     if (q_weight is None) != (k_weight is None):
         raise ArgumentError("q_weight and k_weight: both or neither")
     norm = q_weight is not None
+    key = None
     if (
         isinstance(qkv, Tensor)
         and isinstance(cos_sin_cache, Tensor)
         and isinstance(positions, Tensor)
     ):
-        key = (
-            qkv.dtype,
-            tuple(qkv.shape),
-            q_heads,
-            kv_heads,
-            head_size,
-            tuple(cos_sin_cache.shape),
-            cos_sin_cache.dtype,
-            positions.dtype,
-            norm,
-            eps,
-        )
-        entry = _CALLS.get(key)
-        if entry is not None:
-            check_index_range("positions", positions, cos_sin_cache.shape[0])
-            q = torch.empty((qkv.shape[0], q_heads * head_size), dtype=qkv.dtype)
-            k = torch.empty((qkv.shape[0], kv_heads * head_size), dtype=qkv.dtype)
+        # The layers of a step call with the same cache and form: the last form's entry
+        # is found by comparisons instead of a key (the native call refuses arguments
+        # of another layout; the comparisons cover the bound constants).
+        last = _LAST
+        if (
+            cos_sin_cache is last[0]
+            and qkv.dtype is last[1]
+            and qkv.shape[-1] == last[2]
+            and positions.dtype is last[3]
+            and q_heads == last[4]
+            and kv_heads == last[5]
+            and head_size == last[6]
+            and norm is last[7]
+            and eps == last[8]
+        ):
+            entry, ones = last[9], last[10]
+        else:
+            key = (
+                qkv.dtype,
+                qkv.shape[-1],
+                q_heads,
+                kv_heads,
+                head_size,
+                tuple(cos_sin_cache.shape),
+                cos_sin_cache.dtype,
+                positions.dtype,
+                norm,
+                eps,
+            )
+            entry = _CALLS.get(key)
+            ones = None if norm else _ones(head_size, qkv.dtype)
+            if entry is not None:
+                _LAST = (
+                    cos_sin_cache,
+                    qkv.dtype,
+                    qkv.shape[-1],
+                    positions.dtype,
+                    q_heads,
+                    kv_heads,
+                    head_size,
+                    norm,
+                    eps,
+                    entry,
+                    ones,
+                )
+        if entry is not None and qkv.dim() == 2 and qkv.shape[0]:
+            _check_positions(positions, cos_sin_cache.shape[0])
+            # new_empty: cheaper per call than torch.empty(shape, dtype=)
+            q = qkv.new_empty((qkv.shape[0], q_heads * head_size))
+            k = qkv.new_empty((qkv.shape[0], kv_heads * head_size))
             if norm:
                 qw, kw = q_weight, k_weight
             else:
-                qw = kw = _ones(head_size, qkv.dtype)
+                qw = kw = ones
             if entry.call(qkv, positions, cos_sin_cache, qw, kw, q, k) is not REFUSED:
                 return q, k
-    else:
-        key = None
+        if key is None:  # the checked path prepares the form's entry under its key
+            key = (
+                qkv.dtype,
+                qkv.shape[-1],
+                q_heads,
+                kv_heads,
+                head_size,
+                tuple(cos_sin_cache.shape),
+                cos_sin_cache.dtype,
+                positions.dtype,
+                norm,
+                eps,
+            )
     return _rope_checked(
         qkv,
         positions,
@@ -274,14 +363,10 @@ def _rope_checked(
         k.view(tokens, kv_heads, 2, half),
     )
     bound = (hl.constexpr(q_heads), hl.constexpr(float(eps)), hl.constexpr(norm))
-    kern = _rope_qk_kernel(
-        _tiles(tokens, q_heads, head_size) + _tiles(tokens, kv_heads, head_size)
-    )
+    kern = _rope_qk_kernel(_tiles(q_heads, head_size) + _tiles(kv_heads, head_size))
     plannable = (
         key is not None
         and same_dtype
-        and is_dense(qkv)
-        and is_dense(positions)
         and is_dense(cos_sin_cache)
         and (
             not norm
@@ -292,16 +377,40 @@ def _rope_checked(
             )
         )
     )
-    # The caller's tensors as they are: qkv, the cache, the weights and the
-    # outputs stand for the kernel's views of them.
-    views = [
-        tuple(qkv.shape),
-        None,
-        tuple(cos_sin_cache.shape),
-        (head_size,),
-        (head_size,),
-        (tokens, q_heads * head_size),
-        (tokens, kv_heads * head_size),
-    ]
-    _CALLS.run(key, kern, args, bound, plannable=plannable, views=views)
+    entry = _CALLS.get(key) if plannable else None
+    if entry is None and plannable:
+        # One entry per form (any token count), primed with tokens of its
+        # own. Later calls pass the caller's tensors as they are: qkv, the
+        # cache, the weights and the outputs stand for the kernel's views.
+        width = qkv.shape[1]
+        prime = (
+            torch.zeros(PRIME_ROWS, width, dtype=qkv.dtype).view(
+                PRIME_ROWS, q_heads + 2 * kv_heads, 2, half
+            ),
+            torch.zeros(PRIME_ROWS, dtype=positions.dtype),
+            *args[2:5],
+            torch.empty(PRIME_ROWS, q_heads, 2, half, dtype=qkv.dtype),
+            torch.empty(PRIME_ROWS, kv_heads, 2, half, dtype=qkv.dtype),
+        )
+        views = [
+            (-1, width),
+            None,
+            tuple(cos_sin_cache.shape),
+            (head_size,),
+            (head_size,),
+            (-1, q_heads * head_size),
+            (-1, kv_heads * head_size),
+        ]
+        entry = _CALLS.prepare(key, kern, prime, bound, views=views)
+    caller = (
+        as_dense(qkv),
+        pos,
+        cos_sin_cache,
+        qw,
+        kw,
+        q,
+        k,
+    )
+    if entry is None or entry.call(*caller) is REFUSED:
+        kern(*args, *bound)
     return q, k

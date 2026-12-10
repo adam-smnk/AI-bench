@@ -13,10 +13,11 @@ tensors (the IR op's default overload is functional). Inputs: rank >= 1, the
 last dim normalized; dtypes bf16, f16 and f32 (the weight in any of them);
 other strides go through a dense copy.
 
-Calls (``vllm_prepared``): the first call of an (op, dtype, shape, weight dtype,
-eps, Gemma) form with dense tensors records a native prepared call; later
-calls of the form take it, with x, residual, weight and the outputs varying,
-and anything it refuses takes the checked path. Outputs are fresh tensors per
+Calls (``vllm_prepared``): one compile and one native prepared call per form
+(op, dtype, hidden size, weight dtype, eps, Gemma), for any number of rows
+(tokens): the row count is a runtime size of the kernels. Calls of the form
+take it, with x, residual, weight and the outputs varying, and anything it
+refuses takes the checked path. Outputs are fresh tensors per
 call, so calls take no lock. A missing weight stands for ones (one kept
 tensor per hidden size)."""
 
@@ -27,35 +28,46 @@ import helion_mlir_backend  # noqa: F401
 import torch
 from torch import Tensor
 
-from .kernels import omp_threads
 from .kernels import per_config
+from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import REFUSED
 from .vllm_prepared import ArgumentError
 from .vllm_prepared import Prepared
 from .vllm_prepared import as_dense
 from .vllm_prepared import constant
-from .vllm_prepared import is_dense
 
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
-@per_config(backend="mlir")
-def _rms_norm_kernel(
-    x: Tensor, weight: Tensor, out: Tensor, eps: hl.constexpr, plus_one: hl.constexpr
-) -> None:
+# RMSNorm: the token count (rows) is a runtime size, so one compile serves
+# every batch; the hidden size is fixed with hl.specialize (part of Helion's
+# key). The output is the kernel's own, so x is the only tensor with the row
+# count (a caller's out would be a size of its own: every tile's store
+# clamped to it). Rows are chunks (the grid), each walked a row at a time.
+@per_config(backend="mlir", static_shapes=False)
+def _rms_norm_rows_kernel(
+    x: Tensor, weight: Tensor, eps: hl.constexpr, plus_one: hl.constexpr
+) -> Tensor:
     rows, hidden = x.shape
     hl.specialize(hidden)
-    for tile in hl.tile(rows):
-        v = x[tile, :].to(torch.float32)
-        v = v * torch.rsqrt((v * v).mean(-1, keepdim=True) + eps)
-        w = weight[:].to(torch.float32)
-        if plus_one:
-            w = w + 1.0
-        out[tile, :] = (v * w).to(out.dtype)
+    hl.specialize(weight.size(0))
+    out = torch.empty_like(x)
+    for chunk in hl.tile(rows):
+        for tile in hl.tile(chunk.begin, chunk.end):
+            v = x[tile, :].to(torch.float32)
+            v = v * torch.rsqrt((v * v).mean(-1, keepdim=True) + eps)
+            w = weight[:].to(torch.float32)
+            if plus_one:
+                w = w + 1.0
+            out[tile, :] = (v * w).to(out.dtype)
+    return out
 
 
-@per_config(backend="mlir")
-def _add_rms_norm_kernel(
+# Fused add: x, residual and both outputs share the row count; the ties
+# (torch._check in the loop) make it one size, so no tile is clamped or
+# padded per tensor; every prepared call checks them.
+@per_config(backend="mlir", static_shapes=False)
+def _add_rms_norm_rows_kernel(
     x: Tensor,
     residual: Tensor,
     weight: Tensor,
@@ -66,7 +78,14 @@ def _add_rms_norm_kernel(
 ) -> None:
     rows, hidden = x.shape
     hl.specialize(hidden)
+    hl.specialize(residual.size(1))
+    hl.specialize(weight.size(0))
+    hl.specialize(out.size(1))
+    hl.specialize(total.size(1))
     for tile in hl.tile(rows):
+        torch._check(residual.size(0) == rows)
+        torch._check(out.size(0) == rows)
+        torch._check(total.size(0) == rows)
         v = x[tile, :].to(torch.float32) + residual[tile, :].to(torch.float32)
         total[tile, :] = v.to(total.dtype)
         v = v * torch.rsqrt((v * v).mean(-1, keepdim=True) + eps)
@@ -76,22 +95,21 @@ def _add_rms_norm_kernel(
         out[tile, :] = (v * w).to(out.dtype)
 
 
-# Rows per tile: about this many f32 elements (a tile's rows stay in L1).
-_TILE_ELEMENTS = 4096
-# Up to this many elements in all, one tile: no parallel region, whose start
-# and join cost more than such small work.
-_ONE_TILE_ELEMENTS = 16384
+# Rows per chunk of the runtime-rows kernel: about this many elements (a
+# call of one chunk runs on the calling thread: no parallel region, whose
+# start and join cost more than such small work).
+_CHUNK_ELEMENTS = 16384
 
 
-def _rows_per_tile(rows: int, hidden: int) -> int:
-    if rows * hidden <= _ONE_TILE_ELEMENTS:
-        return 1 << max(0, rows - 1).bit_length()
-    per = max(1, _TILE_ELEMENTS // hidden)
-    threads = omp_threads()
-    while per > 1 and (rows + per - 1) // per < threads:
-        per //= 2
-    return per
+def _chunk_rows(hidden: int) -> tuple[int, int]:
+    """(rows per chunk, rows per tile): the same for every token count."""
+    chunk = max(1, _CHUNK_ELEMENTS // max(hidden, 1))
+    return 1 << (chunk.bit_length() - 1), 1
 
+
+# Fused add: a flat grid of one-row tiles (its four tensors per row keep the
+# threads busy at fewer rows than the chunks of RMSNorm alone would).
+_ADD_TILES = (1,)
 
 _CALLS = Prepared()
 
@@ -141,6 +159,12 @@ def fused_add_rms_norm_supports_args(
     )
 
 
+# The last form each fast path used (one tuple, replaced whole): x dtype, width, weight
+# dtype, epsilon, plus_one, entry.
+_RMS_LAST: tuple = (None,) * 6
+_ADD_LAST: tuple = (None,) * 6
+
+
 def _ones(hidden: int) -> Tensor:
     """The weight a missing one stands for."""
     return constant(
@@ -160,59 +184,55 @@ def rms_norm(
 
 
 def _rms(x, weight, epsilon, variance_size, plus_one) -> Tensor:
-    if variance_size is None and isinstance(x, Tensor) and x.dim():
-        no_weight = weight is None
-        entry = _CALLS.get(
-            (
-                "rms",
-                x.dtype,
-                x.shape,
-                None if no_weight else weight.dtype,
-                epsilon,
-                plus_one,
-            )
-        )
+    if variance_size is None and isinstance(x, Tensor) and x.dim() and x.numel():
+        global _RMS_LAST
+        last = _RMS_LAST
+        hidden = x.shape[-1]
+        wdt = None if weight is None else weight.dtype
+        if (
+            x.dtype is last[0]
+            and hidden == last[1]
+            and wdt is last[2]
+            and epsilon == last[3]
+            and plus_one is last[4]
+        ):
+            entry = last[5]
+        else:
+            entry = _CALLS.get(("rms", x.dtype, hidden, wdt, epsilon, plus_one))
+            if entry is not None:
+                _RMS_LAST = (x.dtype, hidden, wdt, epsilon, plus_one, entry)
         if entry is not None:
-            out = torch.empty_like(x)
-            w = _ones(x.shape[-1]) if no_weight else weight
-            if entry.call(x, w, out) is not REFUSED:
-                return out
+            w = _ones(hidden) if weight is None else weight
+            if x.dim() == 2:
+                out = entry.call(x, w)
+            else:  # the rows' 2-D view (a copy for other strides)
+                out = entry.call(x.reshape(-1, hidden), w)
+            if out is not REFUSED:
+                return out if x.dim() == 2 else out.view(x.shape)
     return _rms_checked(x, weight, epsilon, variance_size, plus_one)
 
 
 def _rms_checked(x, weight, epsilon, variance_size, plus_one) -> Tensor:
     _check(x, weight, variance_size)
     shape, hidden = x.shape, x.shape[-1]
-    out = torch.empty(shape, dtype=x.dtype)
-    if out.numel() == 0:
-        return out
+    if x.numel() == 0:
+        return torch.empty(shape, dtype=x.dtype)
     x2 = as_dense(x).view(-1, hidden)
-    rows = x2.shape[0]
     w = _weight(weight, hidden)
-    kernel = _rms_norm_kernel((_rows_per_tile(rows, hidden),))
+    kernel = _rms_norm_rows_kernel(_chunk_rows(hidden))
     bound = (hl.constexpr(float(epsilon)), hl.constexpr(bool(plus_one)))
     key = (
         "rms",
         x.dtype,
-        shape,
+        hidden,
         weight.dtype if weight is not None else None,
         epsilon,
         plus_one,
     )
-    # Planned only from dense caller tensors: later calls pass them as they
-    # are, standing for the kernel's 2-D views.
-    plannable = is_dense(x) and (weight is None or is_dense(weight))
-    # Rank > 2: the caller's tensors stand for the kernel's 2-D views.
-    views = None if x.dim() == 2 else [tuple(shape), None, tuple(shape)]
-    _CALLS.run(
-        key,
-        kernel,
-        (x2, w, out.view(rows, hidden)),
-        bound,
-        plannable=plannable,
-        views=views,
-    )
-    return out
+    # One entry per form (any row count), primed with rows of its own.
+    prime = (torch.zeros(PRIME_ROWS, hidden, dtype=x.dtype), w)
+    entry = _CALLS.prepare(key, kernel, prime, bound)
+    return entry.run(x2, w).view(shape)
 
 
 def fused_add_rms_norm(
@@ -227,24 +247,56 @@ def fused_add_rms_norm(
     return _add(x, x_residual, weight, epsilon, variance_size, False)
 
 
+def _add_key(x, weight, epsilon, plus_one) -> tuple:
+    """A form: the token count is not part of it."""
+    w = None if weight is None else weight.dtype
+    return ("add", x.dtype, x.shape[-1], w, epsilon, plus_one)
+
+
 def _add(x, x_residual, weight, epsilon, variance_size, plus_one):
-    if variance_size is None and isinstance(x, Tensor) and x.dim():
-        no_weight = weight is None
-        entry = _CALLS.get(
-            (
-                "add",
-                x.dtype,
-                x.shape,
-                None if no_weight else weight.dtype,
-                epsilon,
-                plus_one,
-            )
-        )
+    if (
+        variance_size is None
+        and isinstance(x, Tensor)
+        and isinstance(x_residual, Tensor)
+        and x.dim()
+        and x.numel()
+        and x_residual.shape == x.shape
+    ):
+        # The layers call with one form: the last one's entry is found by comparisons
+        # (dtype, width, weight dtype and the bound constants) instead of a key.
+        global _ADD_LAST
+        last = _ADD_LAST
+        hidden = x.shape[-1]
+        wdt = None if weight is None else weight.dtype
+        if (
+            x.dtype is last[0]
+            and hidden == last[1]
+            and wdt is last[2]
+            and epsilon == last[3]
+            and plus_one is last[4]
+        ):
+            entry = last[5]
+        else:
+            entry = _CALLS.get(_add_key(x, weight, epsilon, plus_one))
+            if entry is not None:
+                _ADD_LAST = (x.dtype, hidden, wdt, epsilon, plus_one, entry)
         if entry is not None:
-            out = torch.empty_like(x)
-            total = torch.empty_like(x)
-            w = _ones(x.shape[-1]) if no_weight else weight
-            if entry.call(x, x_residual, w, out, total) is not REFUSED:
+            # (Cheaper per call than torch.empty(shape) or new_empty; dense, as the
+            # rows' views below need, whatever x's layout.)
+            out = torch.empty_like(x, memory_format=torch.contiguous_format)
+            total = torch.empty_like(x, memory_format=torch.contiguous_format)
+            w = _ones(hidden) if weight is None else weight
+            if x.dim() == 2:
+                done = entry.call(x, x_residual, w, out, total)
+            else:  # the rows' 2-D views (copies for other strides)
+                done = entry.call(
+                    x.reshape(-1, hidden),
+                    x_residual.reshape(-1, hidden),
+                    w,
+                    out.view(-1, hidden),
+                    total.view(-1, hidden),
+                )
+            if done is not REFUSED:
                 return out, total
     return _add_checked(x, x_residual, weight, epsilon, variance_size, plus_one)
 
@@ -266,35 +318,20 @@ def _add_checked(x, x_residual, weight, epsilon, variance_size, plus_one):
     x2 = as_dense(x).view(-1, hidden)
     r2 = as_dense(x_residual).view(-1, hidden)
     if x2.untyped_storage().data_ptr() == r2.untyped_storage().data_ptr():
-        r2 = r2.clone()  # the same memory twice: plan for distinct tensors only
-    rows = x2.shape[0]
+        r2 = r2.clone()  # the same memory twice: distinct tensors only
     w = _weight(weight, hidden)
-    kernel = _add_rms_norm_kernel((_rows_per_tile(rows, hidden),))
+    kernel = _add_rms_norm_rows_kernel(_ADD_TILES)
     bound = (hl.constexpr(float(epsilon)), hl.constexpr(bool(plus_one)))
-    key = (
-        "add",
-        x.dtype,
-        shape,
-        weight.dtype if weight is not None else None,
-        epsilon,
-        plus_one,
+    # One entry per form (any row count), primed with rows of its own.
+    prime = (
+        torch.zeros(PRIME_ROWS, hidden, dtype=x.dtype),
+        torch.zeros(PRIME_ROWS, hidden, dtype=x.dtype),
+        w,
+        torch.empty(PRIME_ROWS, hidden, dtype=x.dtype),
+        torch.empty(PRIME_ROWS, hidden, dtype=x.dtype),
     )
-    plannable = (
-        is_dense(x)
-        and is_dense(x_residual)
-        and (weight is None or is_dense(weight))
-        and x.untyped_storage().data_ptr() != x_residual.untyped_storage().data_ptr()
-    )
-    view = tuple(shape)
-    views = None if x.dim() == 2 else [view, view, None, view, view]
-    _CALLS.run(
-        key,
-        kernel,
-        (x2, r2, w, out.view(rows, hidden), total.view(rows, hidden)),
-        bound,
-        plannable=plannable,
-        views=views,
-    )
+    entry = _CALLS.prepare(_add_key(x, weight, epsilon, plus_one), kernel, prime, bound)
+    entry.run(x2, r2, w, out.view(-1, hidden), total.view(-1, hidden))
     return out, total
 
 

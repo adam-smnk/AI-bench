@@ -184,7 +184,7 @@ def test_norm_odd_first_call_keeps_native_path():
     _close(vn.rms_norm(xs, w, 1e-6), _rms64(xs.double(), w, 1e-6))
     x = xs.contiguous()
     _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
-    key = ("rms", x.dtype, x.shape, w.dtype, 1e-6, False)
+    key = ("rms", x.dtype, 128, w.dtype, 1e-6, False)
     e = vn._CALLS.get(key)
     assert e is not None and e.call is not None
     vn.rms_norm(x, w, 1e-6)
@@ -297,7 +297,7 @@ def test_qk_norm_rope_prepared_and_refused_paths():
     assert torch.equal(q1, q3) and torch.equal(k1, k3)
     key = (
         qkv.dtype,
-        tuple(qkv.shape),
+        qkv.shape[1],
         32,
         8,
         128,
@@ -349,6 +349,35 @@ def test_out_of_range_indices_raise():
 
 
 @kernel_test
+def test_rope_positions_written_untracked_read_inside_the_cache():
+    """Test that positions written out of range where torch's version counter does not
+    see it (a numpy view) after a checked call with the same tensor read row 0, nothing
+    outside the cache (the host check is skipped for an unchanged version); a torch write
+    still raises. Sizes keep the cache small so an unguarded read would leave it."""
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
+    qkv = torch.randn(3, 6 * 64, dtype=torch.bfloat16)
+    cache = torch.randn(16, 64, dtype=torch.bfloat16)
+    pos = torch.tensor([0, 15, 3])
+    for _ in range(2):
+        qk_norm_rope(qkv, pos, cache, 4, 1, 64)
+    version = pos._version
+    view = pos.numpy()
+    for bad in (1 << 40, -(1 << 40), 16, -1):
+        view[1] = bad
+        assert pos._version == version  # the write is invisible to torch
+        q, k = qk_norm_rope(qkv, pos, cache, 4, 1, 64)
+        rq, rk = _rope64(
+            qkv, torch.tensor([0, 0, 3]), cache, 4, 1, 64, None, None, 1e-6
+        )
+        _close(q, rq)
+        _close(k, rk)
+    pos[1] = 16  # a torch write bumps the version: checked again
+    with pytest.raises(IndexError):
+        qk_norm_rope(qkv, pos, cache, 4, 1, 64)
+
+
+@kernel_test
 def test_one_token_odd_strides_keep_native_path():
     """Test that a first call at T = 1 with a size-1 dim of another stride
     (torch calls it contiguous) doesn't fix the slow path: later dense calls
@@ -371,11 +400,11 @@ def test_one_token_odd_strides_keep_native_path():
         _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
         vn.fused_add_rms_norm(x, x.clone(), w, 1e-6)
     assert (
-        vn._CALLS.get(("rms", x.dtype, x.shape, w.dtype, 1e-6, False)).call.native_calls
+        vn._CALLS.get(("rms", x.dtype, 256, w.dtype, 1e-6, False)).call.native_calls
         >= 1
     )
     assert (
-        vn._CALLS.get(("add", x.dtype, x.shape, w.dtype, 1e-6, False)).call.native_calls
+        vn._CALLS.get(("add", x.dtype, 256, w.dtype, 1e-6, False)).call.native_calls
         >= 1
     )
     qkv_wide = torch.randn(1, 2 * 6 * 64, dtype=torch.bfloat16)
@@ -390,14 +419,14 @@ def test_one_token_odd_strides_keep_native_path():
         q, k = vr.qk_norm_rope(qkv, pos, cache, 4, 1, 64)
     rq, rk = _rope64(qkv, pos, cache, 4, 1, 64, None, None, 1e-6)
     _close(q, rq)
-    key = (qkv.dtype, (1, 384), 4, 1, 64, (16, 64), cache.dtype, pos.dtype, False, 1e-6)
+    key = (qkv.dtype, 384, 4, 1, 64, (16, 64), cache.dtype, pos.dtype, False, 1e-6)
     assert vr._CALLS.get(key).call.native_calls >= 1
     table = torch.randn(30, 64, dtype=torch.bfloat16)
     ve.embedding(torch.tensor([[4, 5]])[:, 0], table)
     ids = torch.tensor([4])
     for _ in range(2):
         assert torch.equal(ve.embedding(ids, table), table[ids])
-    key = (ids.dtype, (1,), table.dtype, (30, 64), None)
+    key = (ids.dtype, table.dtype, (30, 64), None)
     assert ve._CALLS.get(key).call.native_calls >= 1
 
 
@@ -457,6 +486,24 @@ def test_same_tensor_twice_after_preparation():
 
 
 @kernel_test
+def test_fused_add_permuted_rank3():
+    """Test fused add RMSNorm on a permuted dense [T, H, d] input after its
+    form is prepared: dense outputs of x's shape, against f64."""
+    vn = _vn()
+    w = torch.randn(64, dtype=torch.bfloat16)
+    x = torch.randn(5, 3, 64, dtype=torch.bfloat16)
+    vn.fused_add_rms_norm(x, x.clone(), w, 1e-6)  # prepares the form
+    x = torch.randn(3, 5, 64, dtype=torch.bfloat16).transpose(0, 1)
+    r = torch.randn(5, 3, 64, dtype=torch.bfloat16)
+    assert not x.is_contiguous()
+    out, total = vn.fused_add_rms_norm(x, r, w, 1e-6)
+    s = x.double() + r.double()
+    assert out.shape == total.shape == x.shape
+    _close(total, s)
+    _close(out, _rms64(total.double(), w, 1e-6))
+
+
+@kernel_test
 def test_rank3_and_empty_hidden():
     """Test the per-head form [T, H, d] (prepared like 2-D) and hidden 0."""
     vn = _vn()
@@ -465,7 +512,7 @@ def test_rank3_and_empty_hidden():
     for _ in range(2):
         _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
     assert (
-        vn._CALLS.get(("rms", x.dtype, x.shape, w.dtype, 1e-6, False)).call.native_calls
+        vn._CALLS.get(("rms", x.dtype, 128, w.dtype, 1e-6, False)).call.native_calls
         >= 1
     )
     assert vn.rms_norm(
@@ -530,21 +577,23 @@ def test_int32_indices():
     assert torch.equal(embedding(ids, table), table[ids.long()])
 
 
-@pytest.mark.parametrize("threads", [8, 32, 64, 128])
-def test_tiles_follow_omp_threads(monkeypatch, threads):
-    """Past the one-tile size, RMSNorm's row tiles and RoPE's head tiles give
-    every thread (OMP_NUM_THREADS, not torch's count) a tile where the rows
-    allow."""
-    from helion_mlir_cpu_utils import vllm_norm as vn
+def test_tiles_do_not_depend_on_the_token_count(monkeypatch):
+    """The tiles of the runtime-size kernels (RMSNorm, fused add, RoPE, the
+    embedding) are a function of the fixed sizes alone, so one compile
+    serves every token count: chunks of rows of about 16384 elements, a
+    power of 2, whatever OMP_NUM_THREADS is."""
+    from helion_mlir_cpu_utils import vllm_embed as ve
     from helion_mlir_cpu_utils import vllm_rope as vr
 
-    monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
-    for rows, hidden in ((64, 4096), (512, 2048), (4096, 896)):
-        per = vn._rows_per_tile(rows, hidden)
-        assert per == 1 or -(-rows // per) >= threads
-    for tokens, heads in ((8, 32), (40, 16), (4096, 8)):
-        _, bh = vr._tiles(tokens, heads, 128)
-        assert tokens * -(-heads // bh) >= min(threads, tokens * heads) // 2
+    vn = _vn()
+    for threads in (8, 64):
+        monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
+        assert vn._chunk_rows(4096) == (4, 1)
+        assert vn._chunk_rows(896) == (16, 1)
+        assert vn._chunk_rows(20000) == (1, 1)
+        assert vr._tiles(32, 128) == (4, 1, 32)
+        assert vr._tiles(8, 64) == (32, 1, 8)
+        assert ve._tiles(2048) == (8, 1, 2048)
 
 
 @kernel_test
@@ -555,5 +604,155 @@ def test_norm_without_weight_takes_the_prepared_path():
     x = torch.randn(5, 256, dtype=torch.bfloat16)
     for _ in range(2):
         _close(vn.rms_norm(x, None, 1e-6), _rms64(x.double(), torch.ones(256), 1e-6))
-    entry = vn._CALLS.get(("rms", x.dtype, x.shape, None, 1e-6, False))
+    entry = vn._CALLS.get(("rms", x.dtype, 256, None, 1e-6, False))
     assert entry is not None and entry.call.native_calls >= 1
+
+
+def _compiles(kernel) -> int:
+    """Compiles of a Helion kernel so far (one per bound kernel and config)."""
+    return sum(len(bk._compile_cache) for bk in kernel._bound_kernels.values())
+
+
+@kernel_test
+def test_one_compile_across_token_counts():
+    """Test that RMSNorm (plain and Gemma) and the embedding compile once per
+    form for any token count (prime included), and that every later call of
+    the form runs natively."""
+    from helion_mlir_cpu_utils import vllm_embed as ve
+
+    vn = _vn()
+    hidden, counts = 352, (1, 3, 23, 130, 1)  # a hidden size of its own
+    norm = vn._rms_norm_rows_kernel(vn._chunk_rows(hidden))
+    embed = ve._embed_kernel(ve._tiles(hidden))
+    table = torch.randn(77, hidden, dtype=torch.bfloat16)
+    w = torch.randn(hidden, dtype=torch.bfloat16)
+    norm0, embed0 = _compiles(norm), _compiles(embed)
+    for t in counts:
+        x = torch.randn(t, hidden, dtype=torch.bfloat16)
+        _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
+        _close(vn.gemma_rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6, True))
+        ids = torch.randint(0, 77, (t,))
+        assert torch.equal(ve.embedding(ids, table), table[ids])
+    # Two forms of the norm kernel (plain, Gemma), one of the embedding.
+    assert _compiles(norm) - norm0 == 2
+    assert _compiles(embed) - embed0 == 1
+    calls = len(counts) - 1  # the first call of a form prepares it
+    for key in (
+        ("rms", torch.bfloat16, hidden, torch.bfloat16, 1e-6, False),
+        ("rms", torch.bfloat16, hidden, torch.bfloat16, 1e-6, True),
+    ):
+        assert vn._CALLS.get(key).call.native_calls >= calls
+    key = (torch.int64, torch.bfloat16, (77, hidden), None)
+    assert ve._CALLS.get(key).call.native_calls >= calls
+
+
+@kernel_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_runtime_tokens_partial_chunk(dtype):
+    """Test a token count that leaves a partial chunk (hidden 2048: chunks of
+    8 rows; 23 = 2 x 8 + 7), after the form was prepared at another count, on
+    the native path: RMSNorm, Gemma RMSNorm and the scaled embedding."""
+    from helion_mlir_cpu_utils import vllm_embed as ve
+
+    vn = _vn()
+    hidden = 2048
+    assert vn._chunk_rows(hidden)[0] == 8 and ve._tiles(hidden)[0] == 8
+    w = torch.randn(hidden, dtype=dtype)
+    table = torch.randn(300, hidden, dtype=dtype)
+    scale = torch.tensor(1.5, dtype=dtype)
+    for t in (5, 23):
+        x = torch.randn(t, hidden, dtype=dtype)
+        _close(vn.rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6))
+        _close(vn.gemma_rms_norm(x, w, 1e-6), _rms64(x.double(), w, 1e-6, True))
+        ids = torch.randint(0, 300, (t,))
+        _close(ve.embedding(ids, table, scale), table[ids].double() * 1.5)
+    native = vn._CALLS.get(("rms", dtype, hidden, dtype, 1e-6, False)).call
+    assert native.native_calls >= 1
+    key = (torch.int64, dtype, (300, hidden), ())
+    assert ve._CALLS.get(key).call.native_calls >= 1
+
+
+@kernel_test
+def test_one_compile_across_token_counts_add_and_rope():
+    """Test that fused add RMSNorm (plain, Gemma) and the q/k norm + RoPE
+    kernel (with and without the norm) compile once per form for any token
+    count, the row counts of their tensors tied, and run natively later."""
+    from helion_mlir_cpu_utils import vllm_rope as vr
+
+    vn = _vn()
+    hidden, counts = 352, (1, 3, 23, 130, 1)
+    add = vn._add_rms_norm_rows_kernel(vn._ADD_TILES)
+    hq, hkv, d = 6, 2, 32
+    rope = vr._rope_qk_kernel(vr._tiles(hq, d) + vr._tiles(hkv, d))
+    w = torch.randn(hidden, dtype=torch.bfloat16)
+    cache = torch.randn(64, d, dtype=torch.bfloat16)
+    qw, kw = torch.randn(d).bfloat16(), torch.randn(d).bfloat16()
+    add0, rope0 = _compiles(add), _compiles(rope)
+    for t in counts:
+        x = torch.randn(t, hidden, dtype=torch.bfloat16)
+        r = torch.randn(t, hidden, dtype=torch.bfloat16)
+        s = x.double() + r.double()
+        for plus in (False, True):
+            f = vn.gemma_fused_add_rms_norm if plus else vn.fused_add_rms_norm
+            out, total = f(x, r, w, 1e-6)
+            _close(out, _rms64(s, w, 1e-6, plus))
+            _close(total, s)
+        qkv = torch.randn(t, (hq + 2 * hkv) * d, dtype=torch.bfloat16)
+        pos = torch.randint(0, 64, (t,))
+        for weights in ((None, None), (qw, kw)):
+            q, k = vr.qk_norm_rope(qkv, pos, cache, hq, hkv, d, *weights)
+            rq, rk = _rope64(qkv, pos, cache, hq, hkv, d, *weights, 1e-6)
+            _close(q, rq)
+            _close(k, rk)
+    assert _compiles(add) - add0 == 2
+    assert _compiles(rope) - rope0 == 2
+    calls = len(counts) - 1
+    for plus in (False, True):
+        key = ("add", torch.bfloat16, hidden, torch.bfloat16, 1e-6, plus)
+        assert vn._CALLS.get(key).call.native_calls >= calls
+    width = (hq + 2 * hkv) * d
+    for norm in (False, True):
+        key = (
+            torch.bfloat16,
+            width,
+            hq,
+            hkv,
+            d,
+            (64, d),
+            torch.bfloat16,
+            torch.int64,
+            norm,
+            1e-6,
+        )
+        assert vr._CALLS.get(key).call.native_calls >= calls
+
+
+@kernel_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_runtime_tokens_partial_chunk_add_and_rope(dtype):
+    """Test token counts that leave partial chunks after the form was
+    prepared at another count, on the native path: fused add RMSNorm
+    (hidden 2048: chunks of 8 rows; 23 = 2 x 8 + 7) and RoPE (32 x 128 q:
+    chunks of 4 tokens; 8 x 128 k: chunks of 16)."""
+    from helion_mlir_cpu_utils import vllm_rope as vr
+
+    vn = _vn()
+    hidden = 2048
+    w = torch.randn(hidden, dtype=dtype)
+    cache = torch.randn(300, 128, dtype=dtype)
+    for t in (5, 23):
+        x = torch.randn(t, hidden, dtype=dtype)
+        r = torch.randn(t, hidden, dtype=dtype)
+        out, total = vn.fused_add_rms_norm(x, r, w, 1e-6)
+        _close(out, _rms64(x.double() + r.double(), w, 1e-6))
+        _close(total, x.double() + r.double())
+        qkv = torch.randn(t, 48 * 128, dtype=dtype)
+        pos = torch.randint(0, 300, (t,))
+        q, k = vr.qk_norm_rope(qkv, pos, cache, 32, 8, 128)
+        rq, rk = _rope64(qkv, pos, cache, 32, 8, 128, None, None, 1e-6)
+        _close(q, rq)
+        _close(k, rk)
+    key = ("add", dtype, hidden, dtype, 1e-6, False)
+    assert vn._CALLS.get(key).call.native_calls >= 1
+    key = (dtype, 48 * 128, 32, 8, 128, (300, 128), dtype, torch.int64, False, 1e-6)
+    assert vr._CALLS.get(key).call.native_calls >= 1
