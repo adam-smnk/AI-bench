@@ -516,7 +516,7 @@ def _static(handle, x, bias=None):
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
     from helion_mlir_cpu_utils.matmul import matmul_prepacked_b
 
-    tiles = handle._tiles[linear_mod.row_bucket(int(x.shape[0]))]
+    tiles = handle._tiles[linear_mod.tile_rows(int(x.shape[0]))]
     return matmul_prepacked_b(x.contiguous(), tiles.packed, handle.n, bias)
 
 
@@ -566,6 +566,56 @@ def test_one_compile_serves_a_bucket():
     assert count[0] == 0
     entry = h._calls.get((h._tiles[top].key, "none"))
     assert entry.native and entry.call.native_calls >= top - 32
+
+
+def test_tile_rows():
+    """Tile rows: the bucket's top up to 256 rows, then the rows rounded up to
+    an eighth of the bucket's octave."""
+    from helion_mlir_cpu_utils.linear import tile_rows
+
+    rows = (1, 31, 33, 256, 257, 300, 512, 513, 514, 527, 640, 641, 1024, 1025)
+    assert [tile_rows(r) for r in rows] == [
+        16,
+        31,
+        64,
+        256,
+        320,
+        320,
+        512,
+        640,
+        640,
+        640,
+        640,
+        768,
+        1024,
+        1280,
+    ]
+
+
+@kernel_test
+@pytest.mark.parametrize("m", [514, 527, 640, 1000])
+def test_rows_above_a_power_of_two(monkeypatch, m):
+    """Test rows above a power of 2 on 64 threads' rules (48 panels of 128
+    columns, as 8B's qkv): the bucket's panel and packed weight, tiles of
+    fewer rows than the top's (one compile for 514 to 640 rows), against
+    f64 and bit for bit against the static GEMM."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 64)
+    monkeypatch.setattr(linear_mod, "vnni_panel", lambda *_: 128)
+    w, b = _w(6144, 64, seed=70), _w(1, 6144, seed=71)[0]
+    h = PrepackedLinear(w)
+    x = _w(m, 64, seed=m)
+    got = h(x, b)
+    tiles = h._tiles[linear_mod.tile_rows(m)]
+    top = matmul_mod._prepacked_tile_m(1024, 48, 128)
+    assert (tiles.panel, top) == (128, 256)
+    assert tiles.tile_m == (256 if m == 1000 else 160)
+    assert list(h._packed) == [128]
+    assert_close_max(got, _ref(x, w, b), 1e-2)
+    assert torch.equal(got, _static(h, x, b))
 
 
 def test_row_buckets():

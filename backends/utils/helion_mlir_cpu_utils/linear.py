@@ -14,6 +14,7 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from .matmul import _HALF_TILE_ROWS
+from .matmul import _MIN_SHARED_ROWS
 from .matmul import _prepacked_tile_m
 from .matmul import decode_slice_columns
 from .matmul import identity_epilogue
@@ -341,12 +342,34 @@ def row_bucket(rows: int) -> int:
     them (a partial tile of a runtime row count is computed whole, as a
     slower version of the tile); one row in the bucket of one tile register
     of rows (``_HALF_TILE_ROWS``: a single row is a rank-reduced product kept
-    off AMX); from 32 rows the next power of 2. A bucket's tiles are chosen
-    for its top row count, at most twice the rows of a call; buckets whose
-    tiles agree share one compile."""
+    off AMX); from 32 rows the next power of 2. A bucket's panel is chosen
+    for its top row count, its tiles' rows for :func:`tile_rows`; tiles that
+    agree share one compile."""
     if 1 < rows < 2 * _HALF_TILE_ROWS:
         return rows
     return max(_HALF_TILE_ROWS, 1 << (rows - 1).bit_length())
+
+
+# Steps per octave of row counts at which a bucket above _MIN_SHARED_ROWS rows
+# chooses its tiles' rows (:func:`tile_rows`).
+_TILE_ROW_STEPS = 8
+
+
+def tile_rows(rows: int) -> int:
+    """The row count whose tiles a call of ``rows`` rows runs: its bucket's top
+    (:func:`row_bucket`) up to ``_MIN_SHARED_ROWS``, above it ``rows`` rounded
+    up to an eighth of the bucket's octave (e.g. 513 to 640 rows: 640). The
+    bucket's top sets the panel (the packed weight); these rows set the
+    tile's rows, so a call just above a power of 2 doesn't run tiles of twice
+    its rows: tiles sized for the top leave the busiest thread the same rows
+    as at the top (514 rows on 256-row tiles: 3 rounds of 256 rows, against 3
+    of 160 for 640). Fewer rows keep the top's tiles: their tiles of whole
+    rows stream each panel once, and tiles sized for fewer rows split them."""
+    top = row_bucket(rows)
+    if rows <= _MIN_SHARED_ROWS:
+        return top
+    step = top // _TILE_ROW_STEPS
+    return -(-rows // step) * step
 
 
 class _Tiles(NamedTuple):
@@ -379,11 +402,13 @@ class PrepackedLinear:
     values (a weight of another dtype is converted to bf16 for bf16 ``x``).
 
     ``x`` is ``[M, K]`` with the weight's K. bf16 ``x`` of any M runs one
-    compile per row bucket (:func:`row_bucket`) with M a runtime size, as a
+    compile per tile config with M a runtime size, as a
     prepared native call (without native calls, the same kernel through
-    Helion); a strided ``x`` is copied first. A bucket's tiles follow the
-    static rules (:func:`~.matmul.vnni_panel`, :func:`~.matmul._prepacked_tile_m`)
-    at its top row count and the thread count of its first call; decode
+    Helion); a strided ``x`` is copied first. The tiles follow the static
+    rules at the thread count of their first call: the panel
+    (:func:`~.matmul.vnni_panel`) at the top row count of M's bucket
+    (:func:`row_bucket`), the tile's rows (:func:`~.matmul._prepacked_tile_m`)
+    at :func:`tile_rows` of M (above 256 rows up to eight per bucket); decode
     buckets may run tiles of slices of the panels
     (:func:`~.matmul.decode_slice_columns`). Other
     dtypes take :func:`matmul` with the weight converted per call. An odd K is
@@ -419,23 +444,26 @@ class PrepackedLinear:
         self.n, self.k = map(int, weight.shape)
         self.k_even = self.k + self.k % 2
         self._packed: dict[int, Tensor] = {}
-        self._tiles: dict[int, _Tiles] = {}  # by bucket top
+        self._tiles: dict[int, _Tiles] = {}  # by tile_rows()
         self._calls = Prepared()  # by (tiles key, bias mode)
         self._direct: dict[tuple, tuple] = {}  # tiles key -> (bias, data_ptr, entry)
-        self._plain: dict[int, Entry] = {}  # by bucket top: the call without bias
+        self._plain: dict[int, Entry] = {}  # by tile_rows(): the call without bias
         self._dense = (self.k, 1)  # x's strides that the prepared calls take
         self._lock = threading.Lock()
 
-    def _tiles_of(self, top: int) -> _Tiles:
+    def _tiles_of(self, rows: int) -> _Tiles:
+        """The tiles of calls whose :func:`tile_rows` are ``rows``: the panel
+        of their bucket's top, the tile's rows of ``rows``."""
         with self._lock:
-            tiles = self._tiles.get(top)
+            tiles = self._tiles.get(rows)
             if tiles is None:
+                top = row_bucket(rows)
                 panel = vnni_panel(top, self.n, self.k_even)
                 panels = -(-self.n // panel)
                 tile_m = (
                     top
                     if top < 2 * _HALF_TILE_ROWS
-                    else _prepacked_tile_m(top, panels, panel)
+                    else _prepacked_tile_m(rows, panels, panel)
                 )
                 cols = decode_slice_columns(top, self.n, panel)
                 kernel, consts = prepacked_rows_kernel(
@@ -447,7 +475,7 @@ class PrepackedLinear:
                         self.weight.to(torch.bfloat16), top, panel
                     )
                 key = (panel, cols, tile_m, *(int(c) for c in consts))
-                tiles = self._tiles[top] = _Tiles(
+                tiles = self._tiles[rows] = _Tiles(
                     key, packed, kernel, consts, panels, panel, tile_m
                 )
             return tiles
@@ -567,7 +595,7 @@ class PrepackedLinear:
             return torch.empty(0, self.n, dtype=x.dtype, device=x.device)
         if x.stride() != self._dense:
             x = as_dense(x)
-        top = row_bucket(m)
+        top = tile_rows(m)
         if bias is None:
             plain = self._plain.get(top)
             if plain is None:
