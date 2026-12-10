@@ -180,6 +180,48 @@ def test_weight_is_copied_at_construction():
 
 
 @kernel_test
+@pytest.mark.parametrize(("n", "k"), [(4096, 256), (1001, 15)])
+def test_bf16_weight_kept_only_packed(n, k):
+    """Test a bf16 weight is kept as packs only (no copy), every pack equal to
+    packing the original at its width (later widths repacked from a pack),
+    and the unpacked weight equal to the original; ragged N and odd K too."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    weight = _bf16(n, k, seed=12)
+    handle = PrepackedLinear(weight)
+    assert handle._source is None and len(handle._packed) == 1
+    for rows in (1, 300, 1024):
+        _check(handle, _bf16(rows, k, seed=rows), weight, None)
+    used = {t.panel for t in handle._tiles.values()}
+    assert set(handle._packed) == used
+    for panel, packed in handle._packed.items():
+        assert torch.equal(packed, linear_mod._pack_weight(weight, 1, panel))
+    assert torch.equal(handle.unpacked_weight(), weight)
+    assert not hasattr(handle, "weight")
+
+
+@kernel_test
+def test_unused_construction_pack_is_dropped(monkeypatch):
+    """Test the construction's pack (64 columns here) goes when the first
+    call's bucket takes another width (128), and comes back repacked from
+    that one for a later call of its width."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    monkeypatch.setattr(linear_mod, "vnni_panel", lambda m, *_: 64 if m < 32 else 128)
+    weight = _bf16(512, 128, seed=13)
+    handle = PrepackedLinear(weight)
+    assert list(handle._packed) == [64]
+    _check(handle, _bf16(300, 128, seed=14), weight, None)
+    assert list(handle._packed) == [128]
+    _check(handle, _bf16(3, 128, seed=15), weight, None)
+    assert sorted(handle._packed) == [64, 128]
+    for panel, packed in handle._packed.items():
+        assert torch.equal(packed, linear_mod._pack_weight(weight, 1, panel))
+
+
+@kernel_test
 @pytest.mark.parametrize("first_inside", [True, False])
 @pytest.mark.parametrize(
     ("m", "n", "k"), [(17, 1023, 491), (1, 256, 128), (32, 256, 128)]
@@ -560,7 +602,7 @@ def test_one_compile_serves_a_bucket():
     try:
         for rows in range(33, top + 1):
             x = _w(rows, 128, seed=rows)
-            assert_close_max(h(x), _ref(x, h.weight), 1e-2)
+            assert_close_max(h(x), _ref(x, h.unpacked_weight()), 1e-2)
     finally:
         driver.compile_kernel = original
     assert count[0] == 0
@@ -656,7 +698,7 @@ def test_bias_in_place_copied_and_none():
     ragged = PrepackedLinear(_w(100, 64, seed=6))
     b = _w(1, 100, seed=7)[0]
     x = _w(9, 64, seed=8)
-    assert_close_max(ragged(x, b), _ref(x, ragged.weight, b), 1e-2)
+    assert_close_max(ragged(x, b), _ref(x, ragged.unpacked_weight(), b), 1e-2)
 
 
 @kernel_test

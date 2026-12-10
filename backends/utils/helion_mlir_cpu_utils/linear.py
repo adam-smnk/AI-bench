@@ -397,9 +397,12 @@ class PrepackedLinear:
     for ``x @ weight.T + bias``: the form of vLLM's ``create_onednn_mm`` handle
     and ``onednn_mm`` op, with the bias given per call.
 
-    The weight is copied at construction, as vLLM packs it at creation: later
+    The weight is packed at construction, as vLLM packs it at creation: later
     changes of the caller's tensor are not seen, and every path uses the same
-    values (a weight of another dtype is converted to bf16 for bf16 ``x``).
+    values (a weight of another dtype is converted to bf16 for bf16 ``x``). A
+    bf16 weight is kept only packed, as vLLM keeps it: a panel width that no
+    pack has yet is repacked from an existing one (the same values), and
+    :meth:`unpacked_weight` unpacks a copy.
 
     ``x`` is ``[M, K]`` with the weight's K. bf16 ``x`` of any M runs one
     compile per tile config with M a runtime size, as a
@@ -427,10 +430,11 @@ class PrepackedLinear:
     serialized per prepared call; first calls of a bucket hold a handle-wide
     lock while they pack, later calls take no handle-wide lock.
 
-    Memory: the weight's copy, one packed copy per panel width the buckets
-    choose, per tile config up to three prepared calls (no bias, a bias in
-    place, a copied bias), and for an odd K a staging buffer per prepared
-    call of up to twice the largest M. The result is ``[M, N]``, fresh per
+    Memory: one packed copy per panel width the buckets choose (and the
+    construction's pack until a bucket's width replaces it unused), a copy of
+    a weight of another dtype than bf16, per tile config up to three prepared
+    calls (no bias, a bias in place, a copied bias), and for an odd K a
+    staging buffer per prepared call of up to twice the largest M. The result is ``[M, N]``, fresh per
     call (a view of ``[M, N_pad]`` for a ragged N)."""
 
     def __init__(self, weight: Tensor) -> None:
@@ -439,11 +443,18 @@ class PrepackedLinear:
             "PrepackedLinear",
             f"weight must be [N, K], got {tuple(weight.shape)}",
         )
-        with torch.inference_mode(False):
-            self.weight = weight.detach().clone()
         self.n, self.k = map(int, weight.shape)
         self.k_even = self.k + self.k % 2
-        self._packed: dict[int, Tensor] = {}
+        # A weight of another dtype is kept for x of its dtype; bf16 only packed.
+        self._source: Tensor | None = None
+        with torch.inference_mode(False):
+            if weight.dtype != torch.bfloat16:
+                self._source = weight.detach().clone()
+            # The decode buckets' width: few-row calls come first and always.
+            panel = vnni_panel(_HALF_TILE_ROWS, self.n, self.k_even)
+            self._packed: dict[int, Tensor] = {
+                panel: _pack_weight(weight.detach().to(torch.bfloat16), 1, panel)
+            }
         self._tiles: dict[int, _Tiles] = {}  # by tile_rows()
         self._calls = Prepared()  # by (tiles key, bias mode)
         self._direct: dict[tuple, tuple] = {}  # tiles key -> (bias, data_ptr, entry)
@@ -471,14 +482,32 @@ class PrepackedLinear:
                 )
                 packed = self._packed.get(panel)
                 if packed is None:
-                    packed = self._packed[panel] = _pack_weight(
-                        self.weight.to(torch.bfloat16), top, panel
-                    )
+                    packed = _pack_weight(self._unpacked(), top, panel)
+                    # The construction's pack goes if no tiles took it.
+                    used = {t.panel for t in self._tiles.values()}
+                    self._packed = {p: t for p, t in self._packed.items() if p in used}
+                    self._packed[panel] = packed
                 key = (panel, cols, tile_m, *(int(c) for c in consts))
                 tiles = self._tiles[rows] = _Tiles(
                     key, packed, kernel, consts, panels, panel, tile_m
                 )
             return tiles
+
+    def _unpacked(self) -> Tensor:
+        """The bf16 ``[N, K]`` weight from a pack (a new tensor)."""
+        packed = next(iter(self._packed.values()))
+        panels, pairs, panel, vnni = map(int, packed.shape)
+        rows = packed.permute(0, 2, 1, 3).reshape(panels * panel, pairs * vnni)
+        return rows[: self.n, : self.k].contiguous()
+
+    def unpacked_weight(self) -> Tensor:
+        """The ``[N, K]`` weight as constructed: for bf16 a new tensor unpacked
+        from a pack per call (no attribute holds it: a copy kept or made on
+        access would undo the memory saved)."""
+        if self._source is not None:
+            return self._source
+        with self._lock:
+            return self._unpacked()
 
     def _entry(self, tiles: _Tiles, mode: str, bias: Tensor | None = None) -> Entry:
         """The prepared call of ``tiles`` for a bias ``mode``: ``none`` (zeros),
@@ -588,7 +617,7 @@ class PrepackedLinear:
                 f"{tuple(bias.shape)} of {bias.dtype} on {bias.device}",
             )
         if x.dtype != torch.bfloat16:
-            weight = self.weight.to(dtype=x.dtype, device=x.device)
+            weight = self.unpacked_weight().to(dtype=x.dtype, device=x.device)
             return matmul(x, weight, trans_b=True, bias=bias)
         m = int(x.shape[0])
         if m == 0:
