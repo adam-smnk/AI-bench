@@ -8,6 +8,7 @@ safety. The kernels compile, so these tests run only with
 
 import math
 import os
+import random
 import threading
 
 import pytest
@@ -440,6 +441,244 @@ def test_plan_reused_for_fp8_cache(isa, d):
     )
 
 
+def test_vnni_cache_layout():
+    """amx bf16 caches hold their blocks in AMX's VNNI layouts: K as [D/2, BS, 2],
+    V as [BS/2, D, 2], in the block's rows of the [NB, HK, BS, D] cache."""
+    pa = _pa()
+    q, kc, vc, ql, kl, cu, kvl, bt = _case(MIXED, (8, 2), 64, 32, torch.bfloat16)
+    pk, pv = _caches(pa, kc, vc, "amx")
+    nb, bs, hk, d = kc.shape
+    k_ref = kc.permute(0, 2, 1, 3).reshape(nb, hk, bs, d // 2, 2).permute(0, 1, 3, 2, 4)
+    v_ref = vc.permute(0, 2, 1, 3).reshape(nb, hk, bs // 2, 2, d).permute(0, 1, 2, 4, 3)
+    assert torch.equal(pk.reshape(nb, hk, d // 2, bs, 2), k_ref)
+    assert torch.equal(pv.reshape(nb, hk, bs // 2, d, 2), v_ref)
+    # fp16 and fp8 amx caches, and blocks walked in sub-blocks, keep the plain layout.
+    kc32 = torch.zeros(1, 2, 32, 64, dtype=torch.float16)
+    assert not pa._vnni_cache("amx", kc32)
+    assert not pa._vnni_cache("amx", kc32.to(torch.uint8))
+    assert not pa._vnni_cache("vec", kc32.to(torch.bfloat16))
+    assert not pa._vnni_cache("amx", torch.zeros(1, 1, 1024, 64, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("heads", [(4, 4), (8, 2)], ids=["one_row", "gqa"])
+def test_vnni_cache_not_a_row_window(heads):
+    """VNNI caches that aren't row windows of one contiguous tensor (here: a
+    strided view) are written and read through contiguous copies, made again
+    for every call (a later call sees what was written since); one plan for
+    both kinds of cache."""
+    pa = _pa()
+    q, kc, vc, ql, kl, cu, kvl, bt = _case(MIXED, heads, 64, 32, torch.bfloat16)
+    nb, bs, hk, d = kc.shape
+    base = torch.zeros(nb, hk, d, bs, 2, dtype=torch.bfloat16)
+    sk = base[..., 0].transpose(2, 3)  # [NB, HK, BS, D], not a row window
+    sv = base[..., 1].transpose(2, 3)
+    md = pa.get_scheduler_metadata(
+        len(kvl), heads[0], hk, d, kvl, q.dtype, cu, True, -1, "amx", True
+    )
+    pk, pv = _caches(pa, kc, vc, "amx")
+    slots = torch.arange(nb * bs, dtype=torch.int64)
+    for scale in (1.0, -0.5, 2.0):
+        k2, v2 = kc * scale, vc * scale
+        pa.reshape_and_cache(
+            k2.reshape(-1, hk, d), v2.reshape(-1, hk, d), sk, sv, slots, "amx"
+        )
+        ref = _reference(q, k2, v2, ql, kl, bt, d**-0.5)
+        out = torch.empty_like(q)
+        pa.attention_with_kv_cache(
+            q, sk, sv, out, cu, kvl, d**-0.5, True, None, -1, bt, 0.0, md, None
+        )
+        _check(out, ref)
+        pa.attention_with_kv_cache(
+            q, pk, pv, out, cu, kvl, d**-0.5, True, None, -1, bt, 0.0, md, None
+        )
+        _check(out, _reference(q, kc, vc, ql, kl, bt, d**-0.5))
+
+
+@pytest.mark.parametrize("case", ["aligned", "offset", "negative", "random"])
+def test_vnni_cache_writes_in_slot_groups(monkeypatch, case):
+    """Groups of 16 tokens whose slots are consecutive from a multiple of 16 are
+    written whole, other groups' tokens one by one (a start inside a group, a
+    negative slot breaking a group, random slots), the tokens past the last
+    group by the token kernel; the caches equal those of token-by-token writes,
+    on a first call and on a repeated one (the fast path)."""
+    pa = _pa()
+    g = torch.Generator().manual_seed(5)
+    nb, hk, bs, d, t = 4, 2, 32, 64, 56
+    key = torch.randn(t, hk, d, generator=g).to(torch.bfloat16)
+    value = torch.randn(t, hk, d, generator=g).to(torch.bfloat16)
+    slots = torch.arange(t, dtype=torch.int64) + (37 if case == "offset" else 32)
+    if case == "negative":
+        slots[20] = -1
+    if case == "random":
+        slots = torch.randperm(nb * bs, generator=g)[:t]
+    caches = []
+    for group in (16, 1 << 30):
+        monkeypatch.setattr(pa, "WRITE_GROUP", group)
+        packed = torch.zeros(nb, hk, 2 * bs, d, dtype=torch.bfloat16)
+        pk, pv = packed.chunk(2, dim=2)
+        pa.reshape_and_cache(key, value, pk, pv, slots, "amx")
+        caches.append(packed.clone())
+        packed.zero_()
+        pa.reshape_and_cache(key, value, pk, pv, slots, "amx")
+        caches.append(packed)
+    for c in caches[1:]:
+        assert torch.equal(c, caches[0])
+    k = caches[0][:, :, :bs].reshape(nb, hk, d // 2, bs, 2)
+    s0 = int(slots[0])
+    assert torch.equal(k[s0 // bs, 1, :, s0 % bs, :], key[0, 1].reshape(d // 2, 2))
+
+
+@pytest.mark.parametrize(
+    "isa,kv", [("amx", "auto"), ("vec", "auto"), ("amx", "fp8_e4m3")]
+)
+def test_decode_step_writes(isa, kv):
+    """A decode step's few tokens (written by one serial program) land as
+    when written with the step's tokens of other steps (a parallel write)."""
+    pa = _pa()
+    g = torch.Generator().manual_seed(11)
+    nb, hk, bs, d, t = 4, 2, 32, 64, 40  # 80 rows: a parallel write
+    key = torch.randn(t, hk, d, generator=g).to(torch.bfloat16).clamp(-1, 1)
+    value = torch.randn(t, hk, d, generator=g).to(torch.bfloat16).clamp(-1, 1)
+    slots = torch.randperm(nb * bs, generator=g)[:t]
+    slots[5] = -1
+    dt = torch.uint8 if kv != "auto" else torch.bfloat16
+    caches = []
+    for step in (t, 2, 1):
+        packed = torch.zeros(nb, hk, 2 * bs, d, dtype=dt)
+        pk, pv = packed.chunk(2, dim=2)
+        for a in range(0, t, step):
+            pa.reshape_and_cache(
+                key[a : a + step],
+                value[a : a + step],
+                pk,
+                pv,
+                slots[a : a + step],
+                isa,
+                kv_cache_dtype=kv,
+            )
+        caches.append(packed)
+    assert torch.equal(caches[1], caches[0])
+    assert torch.equal(caches[2], caches[0])
+
+
+def test_attention_fast_path_across_steps():
+    """As in a model: a new plan per step (vLLM makes its scheduler metadata
+    every step) and several layers, each with its own caches. From the
+    second step on every layer's call takes the fast path (no cache views
+    made again), with the step's plan arrays as arguments; outputs against
+    f64 each step."""
+    pa = _pa()
+    heads, d, bs, layers = (8, 2), 64, 32, 3
+    seq = [(1, 200), (1, 70), (1, 130)]
+    caches = []
+    for i in range(layers):
+        _, kc, vc, _, _, _, _, bt = _case(
+            seq, heads, d, bs, torch.bfloat16, seed=40 + i
+        )
+        caches.append((kc, vc, bt, *_caches(pa, kc, vc, "amx")))
+    made = []
+    views = pa._vnni_views
+    pa._vnni_views = lambda *a: made.append(1) or views(*a)
+    try:
+        for step in range(3):
+            kl = [L - 2 + step for _, L in seq]
+            kvl = torch.tensor(kl, dtype=torch.int32)
+            cu = torch.arange(len(seq) + 1, dtype=torch.int32)
+            q = torch.randn(len(seq), heads[0], d).to(torch.bfloat16)
+            md = pa.get_scheduler_metadata(
+                len(seq), heads[0], heads[1], d, kvl, q.dtype, cu, True, -1, "amx", True
+            )
+            made.clear()
+            for kc, vc, bt, pk, pv in caches:
+                out = torch.empty_like(q)
+                pa.attention_with_kv_cache(
+                    q, pk, pv, out, cu, kvl, d**-0.5, True, None, -1, bt, 0.0, md, None
+                )
+                _check(out, _reference(q, kc, vc, [1] * len(seq), kl, bt, d**-0.5))
+            assert step == 0 or not made
+    finally:
+        pa._vnni_views = views
+
+
+def test_decode_plans_reused_while_block_counts_hold():
+    """Decode steps whose requests keep their block counts reuse the last
+    plan's items (the kernel reads the KV lengths from seq_lens); a step that
+    crosses a block boundary gets new items. Outputs against f64 each step."""
+    pa = _pa()
+    heads, d, bs = (8, 2), 64, 32
+    _, kc, vc, _, _, _, _, bt = _case(
+        [(1, 100), (1, 60)], heads, d, bs, torch.bfloat16, seed=51
+    )
+    pk, pv = _caches(pa, kc, vc, "amx")
+    cu = torch.arange(3, dtype=torch.int32)
+    works = []
+    for kl in ([60, 33], [61, 34], [63, 40], [65, 40]):  # the last crosses a block
+        kvl = torch.tensor(kl, dtype=torch.int32)
+        q = torch.randn(2, heads[0], d).to(torch.bfloat16)
+        md = pa.get_scheduler_metadata(
+            2, heads[0], heads[1], d, kvl, q.dtype, cu, True, -1, "amx", True
+        )
+        out = torch.empty_like(q)
+        pa.attention_with_kv_cache(
+            q, pk, pv, out, cu, kvl, d**-0.5, True, None, -1, bt, 0.0, md, None
+        )
+        _check(out, _reference(q, kc, vc, [1, 1], kl, bt, d**-0.5))
+        works.append(md.work)
+    assert works[1] is works[0] and works[2] is works[0]
+    assert works[3] is not works[0]
+
+
+def _write_natives(pa) -> int:
+    kernels = (pa._write_kernel(), pa._write_kernel(1), pa._write_groups_kernel())
+    if hasattr(pa, "_write_kv_kernel"):  # K and V in one launch
+        kernels += (pa._write_kv_kernel(), pa._write_kv_kernel(1))
+    return sum(
+        e.call.native_calls
+        for key, e in pa._PREPARED.items()
+        if key[0] in kernels and e.native
+    )
+
+
+@pytest.mark.parametrize("t,grouped", [(1, False), (4, False), (16, False), (40, True)])
+def test_writes_of_fused_qkv_rows_run_natively(t, grouped, monkeypatch):
+    """K and V as vLLM passes them, views of its fused qkv projection's rows
+    (Llama 3.1 8B: 32 + 8 + 8 heads of 128, rows strided by all heads), are
+    written by native calls from the second call on, without copies of the
+    rows (a prefill's by groups too), and land as dense rows do."""
+    pa = _pa()
+    g = torch.Generator().manual_seed(13)
+    nb, hq, hk, bs, d = 4, 32, 8, 128, 128
+    qkv = torch.randn(t, (hq + 2 * hk) * d, generator=g).to(torch.bfloat16)
+    key = qkv[:, hq * d : (hq + hk) * d].view(t, hk, d)
+    value = qkv[:, (hq + hk) * d :].view(t, hk, d)
+    assert t == 1 or not value.is_contiguous()
+    if grouped:
+        slots = torch.arange(bs, bs + t)
+    else:
+        slots = torch.randperm(nb * bs, generator=g)[:t]
+    packed = torch.zeros(nb, hk, 2 * bs, d, dtype=torch.bfloat16)
+    pk, pv = packed.chunk(2, dim=2)
+    pa.reshape_and_cache(key, value, pk, pv, slots, "amx")
+    before = _write_natives(pa)
+    copies = []
+    contiguous = torch.Tensor.contiguous
+
+    def counted(x, *args, **kwargs):
+        if x.untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr():
+            copies.append(x.shape)
+        return contiguous(x, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", counted)
+    pa.reshape_and_cache(key, value, pk, pv, slots, "amx")
+    monkeypatch.undo()
+    assert _write_natives(pa) > before
+    assert t == 1 or not copies
+    dense = torch.zeros_like(packed)
+    dk, dv = dense.chunk(2, dim=2)
+    pa.reshape_and_cache(key.contiguous(), value.contiguous(), dk, dv, slots, "amx")
+    assert torch.equal(packed, dense)
+
+
 def test_negative_slots_are_skipped():
     pa = _pa()
     kc = torch.zeros(2, 1, 32, 32, dtype=torch.bfloat16)
@@ -697,11 +936,12 @@ def test_bmm_cpu_refusals():
         mla.convert_weight_packed(torch.zeros(2, 32, 7, dtype=torch.bfloat16))
 
 
-@pytest.mark.parametrize("threads, nsplit", [(8, 4), (64, 16)])
+@pytest.mark.parametrize("threads, nsplit", [(8, 11), (64, 16)])
 def test_kv_split_follows_omp_threads(monkeypatch, threads, nsplit):
-    """The KV split's chunks are about all blocks / OMP_NUM_THREADS (at least
-    SPLIT_MIN_BLOCKS): one request of 32 blocks on 2 KV heads, 64 blocks in
-    all, gives chunks of 8 at 8 threads (4 splits) and of 2 at 64 (16)."""
+    """The KV splits are about all blocks / (OMP_NUM_THREADS x
+    SPLIT_PER_THREAD) (at least SPLIT_MIN_BLOCKS): one request of 32 blocks
+    on 2 KV heads, 64 blocks in all, gives splits of 3 at 8 threads (11
+    splits) and of 2 at 64 (16)."""
     pa = _pa()
     monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
     kvl = torch.tensor([32 * 128], dtype=torch.int32)
@@ -729,6 +969,10 @@ def test_cache_writes_refuse_slots_past_the_cache():
         assert not kp.any() and not vp.any()
         pa.reshape_and_cache(k, k, kc, vc, torch.tensor([31, -1, 0]), isa)
         assert kc.any() and not kp[4].any() and not vp[4].any()
+        # A repeated call (the fast path, no host check) skips a slot past
+        # the cache in the kernels: nothing lands in the guard.
+        pa.reshape_and_cache(k, k, kc, vc, torch.tensor([0, 32, 1]), isa)
+        assert not kp[4].any() and not vp[4].any()
     parent = torch.zeros(3, 4, 24, dtype=torch.bfloat16)
     cache = parent[:2]
     kv_c, k_pe = (
@@ -741,3 +985,285 @@ def test_cache_writes_refuse_slots_past_the_cache():
     mla.concat_and_cache(kv_c, k_pe, cache, torch.tensor([7, -1, 0]))
     assert torch.equal(cache.reshape(-1, 24)[7], torch.cat([kv_c[0], k_pe[0]]))
     assert not parent[2].any()
+
+
+def _guarded(nb, hk, bs, d, kv):
+    """Caches of ``nb`` blocks that are the first blocks of parents with one
+    more (the guard): K and V windows of one base for ``kv``, else two
+    tensors. Returns the caches and the guards."""
+    if kv:
+        base = torch.zeros(nb + 1, hk, 2 * bs, d, dtype=torch.bfloat16)
+        kc, vc = base[:nb].chunk(2, dim=2)
+        return kc, vc, (base[nb],)
+    kp = torch.zeros(nb + 1, hk, bs, d, dtype=torch.bfloat16)
+    vp = torch.zeros_like(kp)
+    return kp[:nb], vp[:nb], (kp[nb], vp[nb])
+
+
+@pytest.mark.parametrize(
+    "case", ["write-amx", "write-vec", "kv-serial", "kv", "groups"]
+)
+def test_slots_past_the_cache_skipped_by_every_write(case):
+    """Each write kernel (_write for VNNI and row-major caches, the serial and
+    parallel K+V writes, the grouped write) skips a slot past the cache once
+    the form's first call (which raises) is done: the later call writes the
+    other tokens as a write without that slot does, natively, and nothing
+    lands in the parents' guard block."""
+    pa = _pa()
+    nb, hk, bs, d = 4, 2, 32, 16
+    t = {"write-amx": 12, "write-vec": 12, "kv-serial": 3, "kv": 12, "groups": 32}
+    t = t[case]
+    isa = "vec" if case == "write-vec" else "amx"
+    kv = case.startswith("kv")
+    g = torch.Generator().manual_seed(17)
+    key = torch.randn(t, hk, d, generator=g).to(torch.bfloat16)
+    value = torch.randn(t, hk, d, generator=g).to(torch.bfloat16)
+    if case == "groups":
+        good = torch.arange(t)
+        bad = torch.cat([torch.arange(16), torch.arange(nb * bs, nb * bs + 16)])
+    else:
+        good = torch.randperm(nb * bs, generator=g)[:t]
+        bad = good.clone()
+        bad[1] = nb * bs
+    kc, vc, guards = _guarded(nb, hk, bs, d, kv)
+    with pytest.raises(IndexError):
+        pa.reshape_and_cache(key, value, kc, vc, bad, isa)
+    assert not kc.any() and not vc.any()
+    pa.reshape_and_cache(key, value, kc, vc, good, isa)
+    keep = bad < nb * bs
+    rk, rv, _ = _guarded(nb, hk, bs, d, kv)
+    pa.reshape_and_cache(key[keep], value[keep], rk, rv, bad[keep], isa)
+    kc.zero_()
+    vc.zero_()
+    before = _write_natives(pa)
+    pa.reshape_and_cache(key, value, kc, vc, bad, isa)
+    assert _write_natives(pa) > before
+    assert all(not x.any() for x in guards)
+    assert torch.equal(kc, rk) and torch.equal(vc, rv)
+
+
+def test_write_forms_key_the_token_count_only_for_groups(monkeypatch):
+    """Writes into row-major caches make one fast form for every token count
+    past a group; VNNI caches written by groups make one per token count.
+    Fast forms are dropped oldest first, one at a time, and
+    clear_fast_paths forgets them all."""
+    pa = _pa()
+    nb, hk, bs, d = 4, 2, 32, 16
+    g = torch.Generator().manual_seed(19)
+    x = torch.randn(40, hk, d, generator=g).to(torch.bfloat16)
+    for isa, forms in (("vec", 1), ("amx", 3)):
+        kc, vc, _ = _guarded(nb, hk, bs, d, False)
+        n0 = len(pa._WRITE_FAST)
+        for t in (16, 24, 32):
+            for _ in range(2):
+                pa.reshape_and_cache(x[:t], x[:t], kc, vc, torch.arange(t), isa)
+        assert len(pa._WRITE_FAST) - n0 == forms
+    monkeypatch.setattr(pa, "FAST_ENTRIES", len(pa._WRITE_FAST))
+    oldest, newest = list(pa._WRITE_FAST)[0], list(pa._WRITE_FAST)[-1]
+    kc, vc, _ = _guarded(nb, hk, bs, d, False)
+    pa.reshape_and_cache(x[:3], x[:3], kc, vc, torch.arange(3), "amx")
+    assert oldest not in pa._WRITE_FAST and newest in pa._WRITE_FAST
+    assert len(pa._WRITE_FAST) == pa.FAST_ENTRIES
+    pa.clear_fast_paths()
+    assert not pa._WRITE_FAST and not pa._ATTN_FAST
+    assert not pa._ATTN_LAYERS and not pa._WRITE_LAYERS
+    pa.reshape_and_cache(x[:3], x[:3], kc, vc, torch.arange(3), "amx")
+    pa.reshape_and_cache(x[:3], x[:3], kc, vc, torch.arange(3), "amx")
+    assert len(pa._WRITE_FAST) == 1
+
+
+def test_attention_into_a_permuted_output():
+    """A transposed (dense, permuted) output is written as a contiguous one,
+    on the first call and later ones, against f64."""
+    pa = _pa()
+    heads, d, bs = (8, 2), 64, 32
+    q, kc, vc, qlens, kvlens, cu, kvl, bt = _case(
+        MIXED, heads, d, bs, torch.bfloat16, seed=53
+    )
+    pk, pv = _caches(pa, kc, vc, "amx")
+    ref = _reference(q, kc, vc, qlens, kvlens, bt, d**-0.5)
+    md = pa.get_scheduler_metadata(
+        len(kvl), heads[0], heads[1], d, kvl, q.dtype, cu, True, -1, "amx", True
+    )
+    for _ in range(2):
+        out = torch.empty(heads[0], q.size(0), d, dtype=q.dtype).transpose(0, 1)
+        pa.attention_with_kv_cache(
+            q, pk, pv, out, cu, kvl, d**-0.5, True, None, -1, bt, 0.0, md, None
+        )
+        _check(out, ref)
+
+
+def test_attention_fast_path_checks_shapes():
+    """After a layer's calls take the fast paths, an output or a query whose
+    shape doesn't match raises as on the first call (a shorter output would
+    be written past its end), and the next good call is still right."""
+    pa = _pa()
+    heads, d, bs = (8, 2), 64, 32
+    q, kc, vc, qlens, kvlens, cu, kvl, bt = _case(
+        DECODE, heads, d, bs, torch.bfloat16, seed=55
+    )
+    pk, pv = _caches(pa, kc, vc, "amx")
+    ref = _reference(q, kc, vc, qlens, kvlens, bt, d**-0.5)
+    md = pa.get_scheduler_metadata(
+        len(kvl), heads[0], heads[1], d, kvl, q.dtype, cu, True, -1, "amx", True
+    )
+
+    def call(query, out):
+        pa.attention_with_kv_cache(
+            query, pk, pv, out, cu, kvl, d**-0.5, True, None, -1, bt, 0.0, md, None
+        )
+
+    for _ in range(3):  # the slow path, the fast path, the layer path
+        out = torch.empty_like(q)
+        call(q, out)
+        _check(out, ref)
+    with pytest.raises(ValueError):
+        call(q, torch.empty(q.size(0) - 1, *q.shape[1:], dtype=q.dtype))
+    with pytest.raises(ValueError):
+        call(q, torch.empty(q.size(0), heads[0] // 2, d, dtype=q.dtype))
+    with pytest.raises(ValueError):
+        call(q[:, : heads[0] // 2], torch.empty_like(q[:, : heads[0] // 2]))
+    out = torch.empty_like(q)
+    call(q, out)
+    _check(out, ref)
+
+
+def _plan_spec(rnd, nreq):
+    seq = []
+    for _ in range(nreq):
+        ql = 1 if rnd.random() < 0.6 else rnd.randint(1, 300)
+        seq.append((ql, ql + (rnd.randint(0, 5000) if rnd.random() < 0.9 else 0)))
+    return seq
+
+
+def test_numpy_plans_equal_the_loop(monkeypatch):
+    """Plans of more than PLAN_LOOP_MAX requests are built in numpy: the same
+    items, tokens, phase-2 tokens and grid order as the Python loop over
+    random steps (mixed lengths, windows, dynamic causal, splits, thread
+    counts, block sizes up to sub-blocks). No kernel runs."""
+    pa = _pa()
+    rnd = random.Random(5)
+    for _ in range(150):
+        monkeypatch.setenv("OMP_NUM_THREADS", str(rnd.choice([1, 8, 64, 96])))
+        seq = _plan_spec(rnd, rnd.randint(pa.PLAN_LOOP_MAX + 1, 60))
+        hq, hk = rnd.choice([(32, 8), (8, 2), (4, 4), (16, 1), (28, 4)])
+        cu = torch.tensor([0] + [s[0] for s in seq]).cumsum(0, dtype=torch.int32)
+        kvl = torch.tensor([s[1] for s in seq], dtype=torch.int32)
+        causal, split = rnd.random() < 0.8, rnd.random() < 0.6
+        window = rnd.choice([-1, -1, 64, 700])
+        dyn = torch.tensor([rnd.random() < 0.5 for _ in seq])
+        dyn = dyn if rnd.random() < 0.2 else None
+        bs = rnd.choice([16, 32, 128, 1024, 2048])
+        a, b = (
+            pa.get_scheduler_metadata(
+                len(seq),
+                hq,
+                hk,
+                64,
+                kvl,
+                torch.bfloat16,
+                cu,
+                causal,
+                window,
+                "amx",
+                split,
+                dyn,
+            )
+            for _ in range(2)
+        )
+        pa._plan_items_loop(a, bs)
+        pa._plan_items_built(b, bs)
+        assert (a.q_tile, a.nsplit) == (b.q_tile, b.nsplit)
+        for x, y in (
+            (a.work, b.work),
+            (a.tok, b.tok),
+            (a.buffers["tok2"], b.buffers["tok2"]),
+            (a.buffers["order"], b.buffers["order"]),
+        ):
+            assert torch.equal(x, y)
+
+
+@pytest.mark.parametrize("isa,dtype", [("amx", torch.bfloat16), ("vec", torch.float32)])
+def test_step_of_many_requests(isa, dtype):
+    """A step of 20 requests (decodes, prefills and extends; its plan built in
+    numpy) against f64."""
+    pa = _pa()
+    heads, d, bs = (8, 2), 64, 32
+    rnd = random.Random(7)
+    seq = []
+    for i in range(20):
+        ql = rnd.randint(1, 40) if i % 3 == 0 else 1
+        seq.append((ql, ql + rnd.randint(0, 300)))
+    q, kc, vc, qlens, kvlens, cu, kvl, bt = _case(seq, heads, d, bs, dtype, seed=57)
+    pk, pv = _caches(pa, kc, vc, isa)
+    out = _run(pa, q, pk, pv, cu, kvl, bt, isa, True)
+    _check(out, _reference(q, kc, vc, qlens, kvlens, bt, d**-0.5))
+
+
+def _compiles(kernel) -> int:
+    """Compiles of a Helion kernel so far (one per bound kernel and config)."""
+    return sum(len(bk._compile_cache) for bk in kernel._bound_kernels.values())
+
+
+@pytest.mark.parametrize("isa,dtype", [("amx", torch.bfloat16), ("vec", torch.float32)])
+def test_one_compile_across_token_counts(isa, dtype):
+    """Test that the cache writes and the attention kernel compile once per
+    form for any token count: decode steps of 1, 3 and 13 requests (with
+    their own KV split counts), then prefill and extend steps of 5, 17 and 2
+    tokens (one form; 17 leaves a partial query tile), against f64, and that
+    later calls of each form run natively."""
+    pa = _pa()
+    heads, d, bs = (8, 2), 80, 32  # a head size of its own in this file
+    attn = pa._attention_kernel()
+    writes = (pa._write_kernel(), pa._write_kernel(1), pa._write_groups_kernel())
+    a0, w0 = _compiles(attn), [_compiles(k) for k in writes]
+    steps = [
+        [(1, 40)],
+        [(1, 213), (1, 1), (1, 129)],
+        [(1, 7 + 31 * i) for i in range(13)],
+        [(5, 5)],
+        [(17, 300)],
+        [(2, 2), (1, 9)],
+    ]
+    for i, seq in enumerate(steps):
+        q, kc, vc, ql, kl, cu, kvl, bt = _case(seq, heads, d, bs, dtype, seed=i)
+        pk, pv = _caches(pa, kc, vc, isa)
+        _check(
+            _run(pa, q, pk, pv, cu, kvl, bt, isa, True),
+            _reference(q, kc, vc, ql, kl, bt, d**-0.5),
+        )
+    # Attention: a decode form and a prefill/extend form; each write kernel
+    # (parallel, serial for a few rows, VNNI groups) one form per cache (K, V).
+    assert _compiles(attn) - a0 == 2
+    for kernel, c0 in zip(writes, w0):
+        assert _compiles(kernel) - c0 <= 2
+    natives = [
+        e.call.native_calls
+        for key, e in pa._PREPARED.items()
+        if key[0] is attn and e.native
+    ]
+    assert sum(natives) >= len(steps) - 2
+
+
+def test_attention_without_options_runs_natively():
+    """Without ALiBi slopes and sinks, the second call of a form takes the
+    native prepared call: the two stand-ins are distinct tensors (a native
+    plan takes no tensor twice; one stand-in for both kept every call on
+    the general path)."""
+    pa = _pa()
+    q, kc, vc, ql, kl, cu, kvl, bt = _case(DECODE, (4, 4), 48, 32, torch.bfloat16)
+    pk, pv = _caches(pa, kc, vc, "amx")
+
+    def native_calls():
+        kernel = pa._attention_kernel()
+        return sum(
+            e.call.native_calls
+            for key, e in pa._PREPARED.items()
+            if key[0] is kernel and e.native
+        )
+
+    _run(pa, q, pk, pv, cu, kvl, bt, "amx", True)
+    before = native_calls()
+    out = _run(pa, q, pk, pv, cu, kvl, bt, "amx", True)
+    assert native_calls() > before
+    _check(out, _reference(q, kc, vc, ql, kl, bt, 48**-0.5))
