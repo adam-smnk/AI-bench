@@ -58,18 +58,37 @@ SERVED = [
 
 
 @functools.cache
-def _weights(shape):
+def _norms(shape):
+    """Weights of a q and a k norm (Qwen3), far from 1 and from each other."""
+    g = torch.Generator().manual_seed(2)
+    return tuple((torch.rand(shape[2], generator=g) * 4 + 0.5).bfloat16() for _ in "qk")
+
+
+@functools.cache
+def _cos_sin(d):
+    """One RoPE table per head dim, from one thread: torch's threaded ``cos()`` may
+    give other values on a process's first call, so two tables may differ."""
+    angles = torch.arange(POSITIONS)[:, None] * 100.0 ** -(
+        torch.arange(d // 2) / (d // 2)
+    )
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        return torch.cat([angles.cos(), angles.sin()], -1).to(torch.bfloat16)
+    finally:
+        torch.set_num_threads(threads)
+
+
+@functools.cache
+def _weights(shape, norm=False):
     from helion_mlir_cpu_utils.vllm_attn_block import FusedAttention
 
     hq, hk, d, k, n, _ = shape
     torch.manual_seed(0)
     qkv = (torch.randn((hq + 2 * hk) * d, k) * k**-0.5).to(torch.bfloat16)
     o = (torch.randn(n, hq * d) * (hq * d) ** -0.5).to(torch.bfloat16)
-    angles = torch.arange(POSITIONS)[:, None] * 100.0 ** -(
-        torch.arange(d // 2) / (d // 2)
-    )
-    cos_sin = torch.cat([angles.cos(), angles.sin()], -1).to(torch.bfloat16)
-    return qkv, o, cos_sin, FusedAttention(qkv, o, hq, hk, d)
+    norms = _norms(shape) if norm else ()
+    return qkv, o, _cos_sin(d), FusedAttention(qkv, o, hq, hk, d, *norms)
 
 
 @functools.cache
@@ -156,7 +175,7 @@ def _fused(shape, step, key_cache, value_cache, block=None, **other):
     return (block or _weights(shape)[3])(**{**args, **other})
 
 
-def _separate(shape, step, key_cache, value_cache):
+def _separate(shape, step, key_cache, value_cache, norm=False):
     from helion_mlir_cpu_utils import vllm_paged_attention as pa
     from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
 
@@ -164,7 +183,8 @@ def _separate(shape, step, key_cache, value_cache):
     rows = step.x.shape[0]
     qkv, o = _linears(shape)
     y = qkv(step.x)
-    q, k = qk_norm_rope(y, step.positions, _weights(shape)[2], hq, hk, d)
+    norms = _norms(shape) if norm else ()
+    q, k = qk_norm_rope(y, step.positions, _weights(shape)[2], hq, hk, d, *norms)
     v = y[:, (hq + hk) * d :].reshape(rows, hk, d)
     pa.reshape_and_cache(
         k.view(rows, hk, d), v, key_cache, value_cache, step.slots, "amx"
@@ -189,14 +209,20 @@ def _separate(shape, step, key_cache, value_cache):
     return o(out.view(rows, hq * d))
 
 
-def _f64(shape, step, whole):
-    """The block in f64; ``whole`` is the cache before the step."""
+def _bf16(z):
+    return z.to(torch.bfloat16).double()
+
+
+def _f64(shape, step, whole, norm=False, stored=lambda z: z):
+    """The block in f64; ``whole`` is the cache before the step. ``stored`` is
+    applied to every value that a bf16 block stores or multiplies by: with
+    :func:`_bf16` this is the best such a block can do."""
     hq, hk, d, _, _, bs = shape
     qkv, o, cos_sin, _ = _weights(shape)
     kc, vc = whole.double().chunk(2, dim=2)
     kc = kc.reshape(BLOCKS, hk, d // 2, bs, 2).permute(0, 1, 3, 2, 4).flatten(3)
     vc = vc.reshape(BLOCKS, hk, bs // 2, d, 2).permute(0, 1, 2, 4, 3).flatten(2, 3)
-    y = step.x.double() @ qkv.double().T
+    y = stored(step.x.double() @ qkv.double().T)
     q, k, v = y.split([hq * d, hk * d, hk * d], -1)
     cos, sin = cos_sin.double()[step.positions][:, None].chunk(2, -1)
 
@@ -204,7 +230,14 @@ def _f64(shape, step, whole):
         a, b = z.unflatten(-1, (-1, d)).chunk(2, -1)
         return torch.cat([a * cos - b * sin, b * cos + a * sin], -1)
 
-    q, k, v = rotate(q), rotate(k), v.unflatten(-1, (hk, d))
+    if norm:
+        q, k = (
+            (z * (z.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * w).flatten(1)
+            for z, w in zip(
+                (q.unflatten(-1, (hq, d)), k.unflatten(-1, (hk, d))), _norms(shape)
+            )
+        )
+    q, k, v = stored(rotate(q)), stored(rotate(k)), v.unflatten(-1, (hk, d))
     outs, at = [], 0
     for r, (ql, kvl) in enumerate(step.requests):
         blocks = step.table[r, : -(-kvl // bs)].long()
@@ -215,10 +248,12 @@ def _f64(shape, step, whole):
         kk, vv = (z.repeat_interleave(hq // hk, 0) for z in (kk, vv))
         s = q[at : at + ql].transpose(0, 1) @ kk.transpose(1, 2) * d**-0.5
         later = torch.arange(kvl)[None] > torch.arange(kvl - ql, kvl)[:, None]
-        weights = s.masked_fill(later, -torch.inf).softmax(-1)
-        outs.append((weights @ vv).transpose(0, 1).flatten(1))
+        s = s.masked_fill(later, -torch.inf)
+        weights = (s - s.amax(-1, keepdim=True)).exp()
+        mean = stored(weights) @ vv / weights.sum(-1, keepdim=True)
+        outs.append(stored(mean).transpose(0, 1).flatten(1))
         at += ql
-    return torch.cat(outs) @ o.double().T
+    return stored(torch.cat(outs) @ o.double().T)
 
 
 def _error(got, ref):
@@ -240,6 +275,43 @@ def test_bits_of_the_separate_kernels_and_f64(shape):
         assert torch.equal(out, _separate(shape, step, *others)), (requests, seed)
         assert torch.equal(fused, separate), (requests, seed)
         assert _error(out, _f64(shape, step, old)) < 2e-2, (requests, seed)
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    "shape,requests",
+    [
+        *((SMALL, r) for r in (DECODES, MIXED, [(1057, 1060)])),
+        *(
+            (shape, r)
+            for shape in (LARGE_BLOCKS, NARROW_HEADS)
+            for r in (DECODES, MIXED)
+        ),
+        *((LLAMA, r) for r in SERVED),
+    ],
+    ids=str,
+)
+def test_q_and_k_norm(shape, requests):
+    """With Qwen3's per-head norm of q and k (Qwen3-8B's block has Llama-3.1-8B's
+    sizes): bit for bit the separate kernels', as near f64 as rounding to bf16 allows
+    (these weights make it a harder case than without the norm, so no fixed bound),
+    and not the block without it."""
+    for seed in (0, 1):
+        step = _Step(shape, requests, seed)
+        old, *_ = _cache(shape)
+        fused, *views = _cache(shape)
+        separate, *others = _cache(shape)
+        plain, *rest = _cache(shape)
+        block = _weights(shape, True)[3]
+        out = _fused(shape, step, *views, block)
+        assert torch.equal(out, _separate(shape, step, *others, norm=True))
+        assert torch.equal(fused, separate)
+        ref = _f64(shape, step, old, norm=True)
+        rounded = _f64(shape, step, old, norm=True, stored=_bf16)
+        assert _error(out, ref) <= 1.3 * _error(rounded, ref)
+        assert _error(_fused(shape, step, *rest), ref) > 5e-2
+        assert not torch.equal(plain, fused)
+    assert all(entry.native for entry in _weights(shape, True)[3]._entries.values())
 
 
 @kernel_test
@@ -439,6 +511,15 @@ def test_refuses_at_construction():
     ):
         with pytest.raises(ValueError, match="FusedAttention"):
             FusedAttention(*bad)
+    w = torch.ones(64, dtype=torch.bfloat16)
+    for norms in ((w,), (None, w), (w, w[:32]), (w[:, None], w[:, None])):
+        with pytest.raises(ValueError, match="q_norm and k_norm"):
+            FusedAttention(qkv, o, 8, 2, 64, *norms)
+    qkv, o = (
+        torch.zeros(s, dtype=torch.bfloat16) for s in ((12 * 96, 256), (256, 768))
+    )
+    with pytest.raises(ValueError, match="power of 2"):
+        FusedAttention(qkv, o, 8, 2, 96, *(torch.ones(96, dtype=torch.bfloat16),) * 2)
 
 
 def test_few_compiles_for_any_prompt():
@@ -453,7 +534,8 @@ def test_few_compiles_for_any_prompt():
 @kernel_test
 @pytest.mark.parametrize("rows,q_tile", [(1, 1), (514, 16), (2048, 16)])
 @pytest.mark.parametrize("shape", [SMALL, NARROW_HEADS, LLAMA], ids=str)
-def test_every_product_reaches_amx(shape, rows, q_tile):
+@pytest.mark.parametrize("norm", [False, True])
+def test_every_product_reaches_amx(shape, rows, q_tile, norm):
     """qkv, scores, values and o, in the decode and the prompt forms, for heads
     wider than a KV block, narrower and equal; and all five phases run in parallel.
     One off AMX or on one thread gives the same values within rounding, only many
@@ -462,7 +544,7 @@ def test_every_product_reaches_amx(shape, rows, q_tile):
 
     from helion_mlir_cpu_utils import vllm_attn_block as ab
 
-    _, _, cos_sin, block = _weights(shape)
+    _, _, cos_sin, block = _weights(shape, norm)
     cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
     key = (ab.row_tiles(rows), cache.shape, cos_sin.shape, shape[5], k_row, v_row)
     _, kernel, prime, bound, *_ = block.form((*key, q_tile, 0.1), cos_sin, cache)
