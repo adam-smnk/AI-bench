@@ -357,7 +357,9 @@ def _attention_block(
             lbuf[pr] = total
     hl.barrier()
     # Tokens whose blocks were split over items, or of a part of a query tile.
-    for e, kh in hl.grid([tok.size(0), kv_heads]):
+    # (One grid dim: the one dummy row of a step without such tokens starts no threads.)
+    for e in hl.grid(tok.size(0)):
+        kh = tok[e, 3]
         w0 = tok[e, 0]
         ns = tok[e, 2]
         token = work[w0, 1] + tok[e, 1]
@@ -533,6 +535,15 @@ def cache_rows(
     return keys.view(nb * hk, -1, 2 * bs), k_row, v_row
 
 
+def _merged(plan: AttentionPlan) -> Tensor:
+    """``_phase2_tokens``' rows once per KV head, the head last."""
+    tok, heads = _phase2_tokens(plan, False), plan.num_kv_heads
+    if tok.size(0) == 1 and tok[0, 2] == 0:
+        return torch.nn.functional.pad(tok, (0, 1))
+    head = torch.arange(heads, dtype=torch.int32).repeat(tok.size(0))
+    return torch.cat([tok.repeat_interleave(heads, 0), head[:, None]], 1)
+
+
 def _step_arrays(plan: AttentionPlan, block: int) -> tuple[Tensor, ...]:
     """``work``, ``tok``, ``order``, ``obuf``, ``mbuf`` and ``lbuf`` of ``plan``'s
     step (:func:`_attention_block`), made at its first layer."""
@@ -543,7 +554,7 @@ def _step_arrays(plan: AttentionPlan, block: int) -> tuple[Tensor, ...]:
                 _plan_items(plan, block)
             arrays = plan.buffers["block_step", block] = (
                 plan.work,
-                _phase2_tokens(plan, False),
+                _merged(plan),
                 plan.buffers["order"],
                 *_scratch(plan),
             )
@@ -646,7 +657,7 @@ class FusedAttention:
             torch.zeros(PRIME_ROWS * heads, 2 * half, dtype=torch.bfloat16),
             torch.zeros(2, 2, **i32),
             work,
-            torch.zeros(2, 3, **i32),
+            torch.zeros(2, 4, **i32),
             torch.tensor([[0, 0], [1, 0]], **i32),  # KV head 0: there may be one
             torch.zeros(partial, 2 * half, dtype=torch.float32),
             torch.zeros(partial, dtype=torch.float32),

@@ -393,6 +393,21 @@ def test_caches_the_block_takes():
         assert cache_rows(*other) is None
 
 
+def test_steps_without_splits_have_one_row_to_merge():
+    """The merge phase's grid: one row, which takes no threads, where no KV blocks are
+    split; else a row per token of a split item and KV head."""
+    pytest.importorskip("helion_mlir_backend")
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    def merged(requests):
+        return ab._step_arrays(_Step(SMALL, requests).plan(SMALL), SMALL[5])[1]
+
+    assert merged([(1, 5), (1, 30)]).tolist() == [[0, 0, 0, 0]]
+    rows = merged([(1, 5), (1, 290)])
+    assert rows[:, 3].tolist() == [0, 1]  # the long request, per KV head
+    assert (rows[:, 2] > 1).all()
+
+
 @kernel_test
 def test_the_priming_call_stays_in_its_buffers():
     """The rows that the priming call's items write, with one KV head."""
