@@ -435,8 +435,20 @@ class _HeldInputs:
                 self._bytes -= freed
                 dropped.append(oldest)
 
+    def clear(self) -> None:
+        """Gives all of them back."""
+        with self._lock:
+            held, self._held = self._held, OrderedDict()
+            self._bytes = 0
+        held.clear()  # freed after the lock
+
 
 _HELD_INPUTS = _HeldInputs(min_bytes=1 << 20, max_bytes=64 << 20)
+
+
+def drop_held_inputs() -> None:
+    """Frees the inputs that :class:`PrepackedLinear` keeps from reuse."""
+    _HELD_INPUTS.clear()
 
 
 class PrepackedLinear:
@@ -627,10 +639,10 @@ class PrepackedLinear:
             entry = self._calls.prepare(("stage",), stage_rows_kernel, prime)
         entry.run(x, stage)
 
-    def _staged_rows(self, m: int, tile_m: int) -> int:
+    def _staged_rows(self, m: int) -> int:
         """Rows a call of ``m`` rows runs on staged (copied into the entry's
         buffer: an odd K, whose buffer has the zero K column), or 0 for x
-        read in place (rows short of a whole tile too)."""
+        read in place."""
         return m if self.k % 2 else 0
 
     def _run(self, entry: Entry, x: Tensor, staged: int) -> Tensor:
@@ -677,12 +689,11 @@ class PrepackedLinear:
             _HELD_INPUTS.hold(x)
         top = tile_rows(m)
         if bias is None:
-            plain = self._plain.get(top)
-            if plain is None:
+            entry = self._plain.get(top)
+            if entry is None:
                 tiles = self._tiles.get(top) or self._tiles_of(top)
-                plain = self._plain[top] = (self._entry(tiles, "none"), tiles.tile_m)
-            entry, tile_m = plain
-            staged = self._staged_rows(m, tile_m)
+                entry = self._plain[top] = self._entry(tiles, "none")
+            staged = self._staged_rows(m)
             if not staged:
                 out = entry.call(x)
                 if out is REFUSED:
@@ -702,7 +713,7 @@ class PrepackedLinear:
         copy = entry is None
         if copy:
             entry = self._calls.get((tiles.key, "copy")) or self._entry(tiles, "copy")
-        staged = self._staged_rows(m, tiles.tile_m)
+        staged = self._staged_rows(m)
         if not staged and not copy:
             out = self._run(entry, x, 0)
         else:

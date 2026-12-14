@@ -39,6 +39,7 @@ import torch
 from torch import Tensor
 
 from .kernels import omp_threads
+from .linear import drop_held_inputs
 from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import REFUSED
 from .vllm_prepared import ArgumentError
@@ -773,9 +774,16 @@ def _evict(d: dict) -> None:
 
 def clear_fast_paths() -> None:
     """Forgets the calls kept for later ones (and the caches their views keep
-    alive): for an engine's teardown. The compiled forms stay."""
+    alive) and frees the memory kept between calls (:data:`ON_CLEAR`): for an
+    engine's teardown. The compiled forms stay."""
     for d in (_WRITE_FAST, _ATTN_FAST, _ATTN_LAYERS, _WRITE_LAYERS, _DECODE_PLANS):
         d.clear()
+    for free in ON_CLEAR:
+        free()
+
+
+# What frees the memory that kernels of other modules keep between calls.
+ON_CLEAR: list[Callable[[], None]] = [drop_held_inputs]
 
 
 # Phase 2's tokens when phase 1 stores the output (one dummy row: a zero-size
@@ -1587,7 +1595,7 @@ def _grid_order(plan: AttentionPlan) -> None:
     """Phase 1's grid order (``plan.buffers["order"]``, rows (item, KV head)):
     OpenMP's static schedule gives each thread a contiguous chunk of the grid,
     so the (item, head) pairs go to the threads longest first, in a snake over
-    the threads (blocks + 1 per pair), each thread's pairs one chunk; with more
+    the threads (by their blocks), each thread's pairs one chunk; with more
     pairs than threads, chunks are padded to equal size with a dummy item (no
     blocks, its results never read), appended to ``plan.work``."""
     hk = plan.num_kv_heads
@@ -1625,7 +1633,7 @@ def _row_stride(rows: int) -> int:
     return 1 << (rows - 1).bit_length()
 
 
-def _scratch(plan: AttentionPlan, dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor]:
+def _scratch(plan: AttentionPlan) -> tuple[Tensor, Tensor, Tensor]:
     rows = plan.q_tile * (plan.num_heads // plan.num_kv_heads)
     w, hk, d = plan.work.shape[0], plan.num_kv_heads, plan.head_dim
     # Keyed by the shape: a plan made again (another block size) may have other items.
@@ -1777,7 +1785,7 @@ def attention_with_kv_cache(
                             plan.work,
                             _phase2_tokens(plan, False),
                             plan.buffers["order"],
-                            *_scratch(plan, query.dtype),
+                            *_scratch(plan),
                         )
                     work, tok2, order, obuf, mbuf, lbuf = step
                     done = entry.call(
@@ -1833,7 +1841,7 @@ def attention_with_kv_cache(
     with plan.lock:
         if plan.buffers.get("block_size") != bs:
             _plan_items(plan, bs)
-        obuf, mbuf, lbuf = _scratch(plan, query.dtype)
+        obuf, mbuf, lbuf = _scratch(plan)
         k_cols = _k_cols(plan.isa)
         walk = _walk_block(bs)
         vnni_cache = not fp8 and _vnni_cache(plan.isa, key_cache)

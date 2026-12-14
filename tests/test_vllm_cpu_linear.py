@@ -205,9 +205,10 @@ def test_bf16_weight_kept_only_packed(n, k):
 @kernel_test
 def test_large_inputs_are_kept_from_reuse(monkeypatch):
     """Test a large input's memory outlives the caller's tensor until later
-    inputs exceed the limit, the oldest going first; a repeated input counts
-    once, and small or oversized inputs are not kept."""
+    inputs exceed the limit, the oldest going first, or an engine's teardown; a
+    repeated input counts once, and small or oversized inputs are not kept."""
     from helion_mlir_cpu_utils import PrepackedLinear
+    from helion_mlir_cpu_utils.vllm_paged_attention import clear_fast_paths
 
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
     size = 300 * 256 * 2  # bytes of the inputs kept below
@@ -233,6 +234,10 @@ def test_large_inputs_are_kept_from_reuse(monkeypatch):
     assert first.expired()
     assert not second.expired()
     assert not third.expired()
+    clear_fast_paths()
+    assert second.expired()
+    assert third.expired()
+    assert kept._bytes == 0
 
 
 @kernel_test

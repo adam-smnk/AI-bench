@@ -2,23 +2,18 @@
 CPU attention ops as Helion kernels): results against float64 definitions
 (vLLM's test references in f64) with vLLM's tolerances, fp8 cache bytes
 against torch's casts, edge lengths, and the wrappers' checks and thread
-safety. The kernels compile, so these tests run only with
+safety. The tests that compile kernels run only with
 ``AI_BENCH_HELION_MLIR_KERNEL_TESTS=1``.
 """
 
 import math
-import os
 import random
 import threading
 
 import pytest
 import torch
+from vllm_cpu_checks import kernel_test
 
-kernel_test = pytest.mark.skipif(
-    os.environ.get("AI_BENCH_HELION_MLIR_KERNEL_TESTS") != "1",
-    reason="compiles kernels; set AI_BENCH_HELION_MLIR_KERNEL_TESTS=1 to run",
-)
-pytestmark = kernel_test
 ATOL, RTOL = 1.5e-2, 1e-2
 NUM_BLOCKS = 48
 
@@ -200,6 +195,7 @@ MIXED = [
 ]  # partial blocks, q_len == kv_len
 
 
+@kernel_test
 @pytest.mark.parametrize(
     "dtype,isa",
     [
@@ -222,6 +218,7 @@ def test_paged_attention_against_f64(dtype, isa, heads, seq, split):
     )
 
 
+@kernel_test
 @pytest.mark.parametrize(
     "opts",
     [
@@ -292,6 +289,7 @@ def test_paged_attention_options(opts):
     _check(out, ref)
 
 
+@kernel_test
 @pytest.mark.parametrize(
     "kv_dtype,fp8", [("fp8_e4m3", torch.float8_e4m3fn), ("fp8_e5m2", torch.float8_e5m2)]
 )
@@ -331,6 +329,7 @@ def test_fp8_cache(kv_dtype, fp8, isa):
     _check(out, ref)
 
 
+@kernel_test
 @pytest.mark.parametrize(
     "isa,dtype,kv_dtype,window,gap",
     [
@@ -399,6 +398,7 @@ def test_sub_blocks(monkeypatch, isa, dtype, kv_dtype, window, gap):
     )
 
 
+@kernel_test
 @pytest.mark.parametrize("isa,d", [("amx", 64), ("vec", 64), ("vec", 512)])
 def test_plan_reused_for_fp8_cache(isa, d):
     """One plan for a bf16 cache and then for an fp8 one (the scratch buffers follow the
@@ -441,6 +441,7 @@ def test_plan_reused_for_fp8_cache(isa, d):
     )
 
 
+@kernel_test
 def test_vnni_cache_layout():
     """amx bf16 caches hold their blocks in AMX's VNNI layouts: K as [D/2, BS, 2],
     V as [BS/2, D, 2], in the block's rows of the [NB, HK, BS, D] cache."""
@@ -460,6 +461,7 @@ def test_vnni_cache_layout():
     assert not pa._vnni_cache("amx", torch.zeros(1, 1, 1024, 64, dtype=torch.bfloat16))
 
 
+@kernel_test
 @pytest.mark.parametrize("heads", [(4, 4), (8, 2)], ids=["one_row", "gqa"])
 def test_vnni_cache_not_a_row_window(heads):
     """VNNI caches that aren't row windows of one contiguous tensor (here: a
@@ -494,6 +496,7 @@ def test_vnni_cache_not_a_row_window(heads):
         _check(out, _reference(q, kc, vc, ql, kl, bt, d**-0.5))
 
 
+@kernel_test
 @pytest.mark.parametrize("case", ["aligned", "offset", "negative", "random"])
 def test_vnni_cache_writes_in_slot_groups(monkeypatch, case):
     """Groups of 16 tokens whose slots are consecutive from a multiple of 16 are
@@ -528,6 +531,7 @@ def test_vnni_cache_writes_in_slot_groups(monkeypatch, case):
     assert torch.equal(k[s0 // bs, 1, :, s0 % bs, :], key[0, 1].reshape(d // 2, 2))
 
 
+@kernel_test
 @pytest.mark.parametrize(
     "isa,kv", [("amx", "auto"), ("vec", "auto"), ("amx", "fp8_e4m3")]
 )
@@ -561,6 +565,7 @@ def test_decode_step_writes(isa, kv):
     assert torch.equal(caches[2], caches[0])
 
 
+@kernel_test
 def test_attention_fast_path_across_steps():
     """As in a model: a new plan per step (vLLM makes its scheduler metadata
     every step) and several layers, each with its own caches. From the
@@ -600,6 +605,7 @@ def test_attention_fast_path_across_steps():
         pa._vnni_views = views
 
 
+@kernel_test
 def test_decode_plans_reused_while_block_counts_hold():
     """Decode steps whose requests keep their block counts reuse the last
     plan's items (the kernel reads the KV lengths from seq_lens); a step that
@@ -639,6 +645,7 @@ def _write_natives(pa) -> int:
     )
 
 
+@kernel_test
 @pytest.mark.parametrize("t,grouped", [(1, False), (4, False), (16, False), (40, True)])
 def test_writes_of_fused_qkv_rows_run_natively(t, grouped, monkeypatch):
     """K and V as vLLM passes them, views of its fused qkv projection's rows
@@ -679,6 +686,7 @@ def test_writes_of_fused_qkv_rows_run_natively(t, grouped, monkeypatch):
     assert torch.equal(packed, dense)
 
 
+@kernel_test
 def test_negative_slots_are_skipped():
     pa = _pa()
     kc = torch.zeros(2, 1, 32, 32, dtype=torch.bfloat16)
@@ -688,6 +696,7 @@ def test_negative_slots_are_skipped():
     assert int((kc != 0).sum()) == 2 * 32 and int((vc != 0).sum()) == 2 * 32
 
 
+@kernel_test
 def test_refusals_and_recovery():
     """Mismatched shapes and dtypes raise; a bad call fixes nothing for the next ones."""
     pa = _pa()
@@ -732,6 +741,7 @@ def test_refusals_and_recovery():
     _check(out, _reference(q, kc, vc, ql, kl, bt, 96**-0.5))
 
 
+@kernel_test
 def test_inference_mode_and_threads():
     """One plan used inside and outside inference mode, in both orders, and from two
     threads at once; the output is written in place (same storage)."""
@@ -786,6 +796,7 @@ def _latent_cache(seq_lens, bs=32, width=96, seed=0):
     return kv, r2t
 
 
+@kernel_test
 @pytest.mark.parametrize("seq_lens", [[1], [5], [1, 300, 33], [64, 1, 129, 7]])
 def test_mla_decode(seq_lens):
     mla = _mla()
@@ -822,6 +833,7 @@ def test_mla_decode(seq_lens):
         )
 
 
+@kernel_test
 @pytest.mark.parametrize(
     "pre,ext", [([0], [9]), ([64], [17]), ([0, 40, 128], [23, 5, 31]), ([3, 0], [1, 1])]
 )
@@ -864,6 +876,7 @@ def test_mla_extend(pre, ext):
             torch.testing.assert_close(o[s + t].double(), ref, atol=2e-2, rtol=2e-2)
 
 
+@kernel_test
 def test_mla_cache_write_and_refusals():
     mla = _mla()
     cache = torch.zeros(8, 16, 96, dtype=torch.bfloat16)
@@ -898,6 +911,7 @@ def test_mla_cache_write_and_refusals():
         )
 
 
+@kernel_test
 @pytest.mark.parametrize("vnni", [False, True])
 @pytest.mark.parametrize(
     "n,b,p,out_dim", [(8, 32, 32, 32), (3, 37, 64, 96), (2, 1, 128, 32)]
@@ -921,6 +935,7 @@ def test_bmm_cpu(vnni, n, b, p, out_dim):
     assert torch.equal(out2, out.transpose(0, 1))
 
 
+@kernel_test
 def test_bmm_cpu_refusals():
     mla = _mla()
     a = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
@@ -952,6 +967,7 @@ def test_kv_split_follows_omp_threads(monkeypatch, threads, nsplit):
     assert md.nsplit == nsplit
 
 
+@kernel_test
 def test_cache_writes_refuse_slots_past_the_cache():
     """A slot past the cache raises IndexError (and ValueError) before any
     write; negative slots are skipped, as vLLM's. The caches are the first
@@ -1000,6 +1016,7 @@ def _guarded(nb, hk, bs, d, kv):
     return kp[:nb], vp[:nb], (kp[nb], vp[nb])
 
 
+@kernel_test
 @pytest.mark.parametrize(
     "case", ["write-amx", "write-vec", "kv-serial", "kv", "groups"]
 )
@@ -1042,6 +1059,7 @@ def test_slots_past_the_cache_skipped_by_every_write(case):
     assert torch.equal(kc, rk) and torch.equal(vc, rv)
 
 
+@kernel_test
 def test_write_forms_key_the_token_count_only_for_groups(monkeypatch):
     """Writes into row-major caches make one fast form for every token count
     past a group; VNNI caches written by groups make one per token count.
@@ -1072,6 +1090,7 @@ def test_write_forms_key_the_token_count_only_for_groups(monkeypatch):
     assert len(pa._WRITE_FAST) == 1
 
 
+@kernel_test
 def test_attention_into_a_permuted_output():
     """A transposed (dense, permuted) output is written as a contiguous one,
     on the first call and later ones, against f64."""
@@ -1093,6 +1112,7 @@ def test_attention_into_a_permuted_output():
         _check(out, ref)
 
 
+@kernel_test
 def test_attention_fast_path_checks_shapes():
     """After a layer's calls take the fast paths, an output or a query whose
     shape doesn't match raises as on the first call (a shorter output would
@@ -1183,6 +1203,7 @@ def test_numpy_plans_equal_the_loop(monkeypatch):
             assert torch.equal(x, y)
 
 
+@kernel_test
 @pytest.mark.parametrize("isa,dtype", [("amx", torch.bfloat16), ("vec", torch.float32)])
 def test_step_of_many_requests(isa, dtype):
     """A step of 20 requests (decodes, prefills and extends; its plan built in
@@ -1205,6 +1226,7 @@ def _compiles(kernel) -> int:
     return sum(len(bk._compile_cache) for bk in kernel._bound_kernels.values())
 
 
+@kernel_test
 @pytest.mark.parametrize("isa,dtype", [("amx", torch.bfloat16), ("vec", torch.float32)])
 def test_one_compile_across_token_counts(isa, dtype):
     """Test that the cache writes and the attention kernel compile once per
@@ -1245,6 +1267,7 @@ def test_one_compile_across_token_counts(isa, dtype):
     assert sum(natives) >= len(steps) - 2
 
 
+@kernel_test
 def test_attention_without_options_runs_natively():
     """Without ALiBi slopes and sinks, the second call of a form takes the
     native prepared call: the two stand-ins are distinct tensors (a native
