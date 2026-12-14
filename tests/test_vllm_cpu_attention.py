@@ -951,12 +951,13 @@ def test_bmm_cpu_refusals():
         mla.convert_weight_packed(torch.zeros(2, 32, 7, dtype=torch.bfloat16))
 
 
-@pytest.mark.parametrize("threads, nsplit", [(8, 11), (64, 16)])
+@pytest.mark.parametrize("threads, nsplit", [(8, 11), (48, 16), (64, 32)])
 def test_kv_split_follows_omp_threads(monkeypatch, threads, nsplit):
     """The KV splits are about all blocks / (OMP_NUM_THREADS x
-    SPLIT_PER_THREAD) (at least SPLIT_MIN_BLOCKS): one request of 32 blocks
-    on 2 KV heads, 64 blocks in all, gives splits of 3 at 8 threads (11
-    splits) and of 2 at 64 (16)."""
+    SPLIT_PER_THREAD) (at least SPLIT_MIN_BLOCKS, but one where the threads are
+    enough for every block): one request of 32 blocks on 2 KV heads, 64 blocks in
+    all, gives splits of 3 at 8 threads (11 splits), of 2 at 48 (16) and of 1 at
+    64 (32)."""
     pa = _pa()
     monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
     kvl = torch.tensor([32 * 128], dtype=torch.int32)
@@ -1154,6 +1155,40 @@ def _plan_spec(rnd, nreq):
         ql = 1 if rnd.random() < 0.6 else rnd.randint(1, 300)
         seq.append((ql, ql + (rnd.randint(0, 5000) if rnd.random() < 0.9 else 0)))
     return seq
+
+
+@pytest.mark.parametrize(
+    "requests,kv,block,splits,busiest",
+    [
+        (1, 250, 128, 1, 2),  # 8 pairs of 2 blocks: a split would save one block
+        (1, 500, 128, 4, 1),  # enough threads for every block
+        (1, 2048, 128, 8, 2),
+        (4, 500, 128, 2, 2),
+        (8, 500, 128, 1, 4),  # even without splits
+        (16, 500, 128, 1, 8),
+        (1, 40, 16, 1, 3),  # would save 2 blocks, but of 16 tokens
+        (1, 500, 16, 16, 4),
+    ],
+)
+def test_decode_splits_only_where_they_pay(
+    requests, kv, block, splits, busiest, monkeypatch
+):
+    """KV splits of a decode step of equal lengths on 64 threads, and the blocks of
+    the thread with most (OpenMP's static chunks of the grid order)."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    pa = _pa()
+    cu = torch.arange(requests + 1, dtype=torch.int32)
+    kvl = torch.full((requests,), kv, dtype=torch.int32)
+    plan = pa.get_scheduler_metadata(
+        requests, 32, 8, 128, kvl, torch.bfloat16, cu, True, -1, "amx", True
+    )
+    pa._plan_items(plan, block)
+    blocks = plan.work[:, pa._KB1] - plan.work[:, pa._KB0]
+    assert plan.nsplit == splits
+    assert int(blocks.sum()) == requests * -(-kv // block)
+    per = -(-plan.buffers["order"].size(0) // 64)
+    threads = blocks[plan.buffers["order"][:, 0].long()].split(per)
+    assert max(int(t.sum()) for t in threads) == busiest
 
 
 def test_numpy_plans_equal_the_loop(monkeypatch):

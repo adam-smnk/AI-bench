@@ -107,10 +107,15 @@ ROWS_SMALL_ITEMS = 2
 # more splits and the balanced order (_grid_order) has a few items of about
 # equal size per thread. At least SPLIT_MIN_BLOCKS per split, so a split's
 # fixed cost (loading its queries, writing a partial result) is spread over
-# more than one block; at most SPLIT_MAX splits, which phase 2 combines.
+# more than one block, but one where the threads are enough for every block; at
+# most SPLIT_MAX splits. Combining them is a phase of its own. In a decode step
+# it takes about as long as the scores and values of SPLIT_COST KV tokens
+# (measured with 128-token blocks), so such a step splits only where that takes
+# more than these off the busiest thread.
 SPLIT_MIN_BLOCKS = 2
 SPLIT_PER_THREAD = 3
 SPLIT_MAX = 32
+SPLIT_COST = 128
 # Fewest rows per item for AMX (bf16 VNNI) dots: a one-row item lowers to slow
 # AMX code (decode with one query head per KV head), so such items use f32 vector dots.
 AMX_MIN_ROWS = 2
@@ -1413,6 +1418,39 @@ def _walk_block(block_size: int) -> int:
     return block_size
 
 
+def _split_chunk(blocks: np.ndarray, block: int, kv_heads: int, q_tile: int) -> int:
+    """About how many blocks a KV split of query tiles of ``blocks`` blocks of
+    ``block`` tokens takes (see SPLIT_PER_THREAD), 0 for no splits: where they
+    don't take more tokens off the busiest thread than they cost (nothing for
+    prompts: their blocks have many rows, and few tokens are split)."""
+    price = SPLIT_COST if q_tile == 1 else 0
+    threads = omp_threads()
+    total = int(blocks.sum()) * kv_heads
+    least = max(1, -(-total // threads))
+
+    def busiest(chunk: int) -> int:
+        """The blocks of the thread with most in :func:`_grid_order`'s snake."""
+        n = np.clip(-(-blocks // chunk), 1, SPLIT_MAX)
+        per = -(-blocks // n)
+        rest = np.maximum(blocks - per * (n - 1), 0)
+        cost = np.concatenate([np.repeat(per, n - 1), rest])
+        cost = np.repeat(-np.sort(-cost), kv_heads)
+        if cost.size <= threads:
+            return int(cost[0])
+        rounds = np.append(cost, np.zeros(-cost.size % threads, cost.dtype))
+        rounds = rounds.reshape(-1, threads)
+        rounds[1::2] = rounds[1::2, ::-1].copy()
+        return int(rounds.sum(0).max())
+
+    whole = busiest(max(1, int(blocks.max())))
+    if whole * block <= least * block + price:
+        return 0
+    chunk = 1
+    if total > threads:
+        chunk = max(SPLIT_MIN_BLOCKS, -(-total // (threads * SPLIT_PER_THREAD)))
+    return chunk if busiest(chunk) * block < whole * block - price else 0
+
+
 # Most requests whose plan is made item by item in Python (numpy's fixed cost
 # per call is higher below; see _plan_items).
 PLAN_LOOP_MAX = 16
@@ -1442,8 +1480,8 @@ def _plan_items_loop(plan: AttentionPlan, cache_block: int) -> None:
     chunk = 0
     if split and tiles:
         # KV splits of about chunk blocks (see SPLIT_PER_THREAD).
-        total = sum(t[_KB1] - t[_KB0] for t in tiles) * plan.num_kv_heads
-        chunk = max(SPLIT_MIN_BLOCKS, -(-total // (omp_threads() * SPLIT_PER_THREAD)))
+        blocks = np.array([t[_KB1] - t[_KB0] for t in tiles])
+        chunk = _split_chunk(blocks, block_size, plan.num_kv_heads, q_tile)
     rows = q_tile * group
     pow2 = rows & (rows - 1) == 0  # (see _paged_attention's direct stores)
     work, tok, rest = [], [], []
@@ -1549,9 +1587,9 @@ def _plan_items_built(plan: AttentionPlan, cache_block: int) -> None:
     ns = np.ones(r.size, dtype=np.int64)
     if split and r.size:
         # KV splits of about chunk blocks (see SPLIT_PER_THREAD).
-        total = int(nblk.sum()) * plan.num_kv_heads
-        chunk = max(SPLIT_MIN_BLOCKS, -(-total // (omp_threads() * SPLIT_PER_THREAD)))
-        ns = np.clip(-(-nblk // chunk), 1, SPLIT_MAX)
+        chunk = _split_chunk(nblk, bsz, plan.num_kv_heads, q_tile)
+        if chunk:
+            ns = np.clip(-(-nblk // chunk), 1, SPLIT_MAX)
     per = -(-nblk // ns)
     it = np.repeat(np.arange(r.size), ns)  # each item's tile
     first = np.cumsum(ns) - ns
