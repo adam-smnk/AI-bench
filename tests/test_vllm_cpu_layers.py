@@ -239,6 +239,31 @@ def test_qk_norm_rope(tokens, hq, hkv, d, norm, dtype):
 
 
 @kernel_test
+@pytest.mark.parametrize("norm", [False, True])
+def test_q_and_k_rotate_in_parallel(norm):
+    """(Both loops, whatever adds up the norm's squares.)"""
+    import helion.language as hl
+    from vllm_cpu_checks import assert_parallel
+
+    from helion_mlir_cpu_utils import vllm_rope as vr
+
+    bf16 = {"dtype": torch.bfloat16}
+    args = (
+        torch.zeros(2, 48, 2, 64, **bf16),
+        torch.zeros(2, dtype=torch.int64),
+        torch.zeros(4096, 2, 64, **bf16),
+        torch.zeros(2, 64, **bf16),
+        torch.zeros(2, 64, **bf16),
+        torch.zeros(2, 32, 2, 64, **bf16),
+        torch.zeros(2, 8, 2, 64, **bf16),
+    )
+    pieces = vr.norm_pieces(128) if norm else 0
+    bound = (hl.constexpr(c) for c in (32, 1e-6, norm, pieces))
+    kernel = vr._rope_qk_kernel(vr._tiles(32, 128) + vr._tiles(8, 128))
+    assert_parallel(kernel, (*args, *bound), 2)
+
+
+@kernel_test
 def test_qk_norm_rope_refuses():
     from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
 

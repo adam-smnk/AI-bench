@@ -90,6 +90,50 @@ def _check(qkv, positions, cache, q_heads, kv_heads, head_size, q_weight, k_weig
             raise ArgumentError(f"{name}: [head_size], bf16 or f32")
 
 
+# The per-head RMSNorm's sum of squares adds neighbours pair by pair, spelled out: a
+# reduction's order is the vectorizer's choice. The fused attention
+# (vllm_attn_block.py) adds a head's pieces of 16 elements and their rotary partners
+# on several threads, in the same order, so both agree bit for bit.
+NORM_PIECE = 16
+
+
+def _pairs(e: Tensor) -> Tensor:
+    """``[A, B, 2 C]`` -> ``[A, B, C]``: sums of neighbours."""
+    lo, hi = hl.split(e.reshape(e.size(0), e.size(1), e.size(2) // 2, 2))
+    return lo + hi
+
+
+def piece_sums(e: Tensor) -> Tensor:
+    """``[A, B, 16 C]`` -> ``[A, B, C]``."""
+    return _pairs(_pairs(_pairs(_pairs(e))))
+
+
+def head_sum(e: Tensor) -> Tensor:
+    """``[A, B, pieces]`` -> ``[A, B, 1]``, for 1 to 16 pieces, a power of 2."""
+    if e.size(2) == 16:
+        return _pairs(_pairs(_pairs(_pairs(e))))
+    elif e.size(2) == 8:
+        return _pairs(_pairs(_pairs(e)))
+    elif e.size(2) == 4:
+        return _pairs(_pairs(e))
+    elif e.size(2) == 2:
+        return _pairs(e)
+    else:
+        return e
+
+
+def inverse_rms(mean: Tensor) -> Tensor:
+    """``1 / sqrt(mean)``. Not ``rsqrt``: on vectors that is an approximation, on
+    scalars not, and the kernels differ in which of their steps are vectors."""
+    return 1.0 / torch.sqrt(mean)
+
+
+def norm_pieces(head_size: int) -> int:
+    """Pieces of a head's half if the sums above take it, else 0."""
+    pieces, rest = divmod(head_size // 2, NORM_PIECE)
+    return pieces if not rest and pieces in (1, 2, 4, 8, 16) else 0
+
+
 @per_config(backend="mlir", static_shapes=False)
 def _rope_qk_kernel(
     x4: Tensor,
@@ -102,6 +146,7 @@ def _rope_qk_kernel(
     q_heads: hl.constexpr,
     eps: hl.constexpr,
     norm: hl.constexpr,
+    pieces: hl.constexpr,
 ) -> None:
     # q and k in one call from the whole qkv: x4 [T, Hq + 2 Hkv, 2, half]
     # (dense; the k heads are read at h + q_heads, since strided views of q
@@ -136,39 +181,72 @@ def _rope_qk_kernel(
             # the kernel reads nothing outside cache3 (the host raises for them).
             p = positions[t]
             p = torch.where((p >= 0) & (p < cache3.size(0)), p, 0)
-            cos = cache3[p, 0, :].to(torch.float32)[:, None, :]
-            sin = cache3[p, 1, :].to(torch.float32)[:, None, :]
-            x1 = x4[t, h, 0, :].to(torch.float32)
-            x2 = x4[t, h, 1, :].to(torch.float32)
-            if norm:
-                ms = (
-                    (x1 * x1).sum(-1, keepdim=True) + (x2 * x2).sum(-1, keepdim=True)
-                ) * (0.5 / half)
-                r = torch.rsqrt(ms + eps)
-                x1 = x1 * r * qw[0, :].to(torch.float32)[None, None, :]
-                x2 = x2 * r * qw[1, :].to(torch.float32)[None, None, :]
-            oq[t, h, 0, :] = (x1 * cos - x2 * sin).to(oq.dtype)
-            oq[t, h, 1, :] = (x2 * cos + x1 * sin).to(oq.dtype)
+            if pieces:
+                # (One head at a time: with more, each level of the sums is computed
+                # again for the next, and the kernel takes a minute to lower.)
+                qp = positions[t.begin]
+                qp = torch.where((qp >= 0) & (qp < cache3.size(0)), qp, 0)
+                for qi in hl.grid(h.begin, h.end):
+                    qc = cache3[qp, 0, :].to(torch.float32)
+                    qs = cache3[qp, 1, :].to(torch.float32)
+                    q1 = x4[t.begin, qi, 0, :].to(torch.float32)
+                    q2 = x4[t.begin, qi, 1, :].to(torch.float32)
+                    qe = piece_sums((q1 * q1).reshape(1, 1, half))
+                    qe = qe + piece_sums((q2 * q2).reshape(1, 1, half))
+                    qr = inverse_rms(head_sum(qe).reshape(()) * (0.5 / half) + eps)
+                    q1 = q1 * qr * qw[0, :].to(torch.float32)
+                    q2 = q2 * qr * qw[1, :].to(torch.float32)
+                    oq[t, qi, 0, :] = (q1 * qc - q2 * qs).to(oq.dtype)[None, :]
+                    oq[t, qi, 1, :] = (q2 * qc + q1 * qs).to(oq.dtype)[None, :]
+            else:
+                cos = cache3[p, 0, :].to(torch.float32)[:, None, :]
+                sin = cache3[p, 1, :].to(torch.float32)[:, None, :]
+                x1 = x4[t, h, 0, :].to(torch.float32)
+                x2 = x4[t, h, 1, :].to(torch.float32)
+                if norm:
+                    ms = (x1 * x1).sum(-1, keepdim=True)
+                    ms = ms + (x2 * x2).sum(-1, keepdim=True)
+                    r = torch.rsqrt(ms * (0.5 / half) + eps)
+                    x1 = x1 * r * qw[0, :].to(torch.float32)[None, None, :]
+                    x2 = x2 * r * qw[1, :].to(torch.float32)[None, None, :]
+                oq[t, h, 0, :] = (x1 * cos - x2 * sin).to(oq.dtype)
+                oq[t, h, 1, :] = (x2 * cos + x1 * sin).to(oq.dtype)
     for chunk_k in hl.tile(tokens):
         torch._check(positions.size(0) == tokens)
         torch._check(ok.size(0) == tokens)
         for tk, hk in hl.tile([chunk_k.begin, 0], [chunk_k.end, kv_heads]):
             pk = positions[tk]
             pk = torch.where((pk >= 0) & (pk < cache3.size(0)), pk, 0)
-            kcos = cache3[pk, 0, :].to(torch.float32)[:, None, :]
-            ksin = cache3[pk, 1, :].to(torch.float32)[:, None, :]
-            kx1 = x4[tk, hk.index + q_heads, 0, :].to(torch.float32)
-            kx2 = x4[tk, hk.index + q_heads, 1, :].to(torch.float32)
-            if norm:
-                kms = (
-                    (kx1 * kx1).sum(-1, keepdim=True)
-                    + (kx2 * kx2).sum(-1, keepdim=True)
-                ) * (0.5 / half)
-                kr = torch.rsqrt(kms + eps)
-                kx1 = kx1 * kr * kw[0, :].to(torch.float32)[None, None, :]
-                kx2 = kx2 * kr * kw[1, :].to(torch.float32)[None, None, :]
-            ok[tk, hk, 0, :] = (kx1 * kcos - kx2 * ksin).to(ok.dtype)
-            ok[tk, hk, 1, :] = (kx2 * kcos + kx1 * ksin).to(ok.dtype)
+            if pieces:
+                # (One head at a time: with more, each level of the sums is computed
+                # again for the next, and the kernel takes a minute to lower.)
+                kp = positions[tk.begin]
+                kp = torch.where((kp >= 0) & (kp < cache3.size(0)), kp, 0)
+                for ki in hl.grid(hk.begin, hk.end):
+                    kc = cache3[kp, 0, :].to(torch.float32)
+                    ks = cache3[kp, 1, :].to(torch.float32)
+                    k1 = x4[tk.begin, ki + q_heads, 0, :].to(torch.float32)
+                    k2 = x4[tk.begin, ki + q_heads, 1, :].to(torch.float32)
+                    ke = piece_sums((k1 * k1).reshape(1, 1, half))
+                    ke = ke + piece_sums((k2 * k2).reshape(1, 1, half))
+                    kr = inverse_rms(head_sum(ke).reshape(()) * (0.5 / half) + eps)
+                    k1 = k1 * kr * kw[0, :].to(torch.float32)
+                    k2 = k2 * kr * kw[1, :].to(torch.float32)
+                    ok[tk, ki, 0, :] = (k1 * kc - k2 * ks).to(ok.dtype)[None, :]
+                    ok[tk, ki, 1, :] = (k2 * kc + k1 * ks).to(ok.dtype)[None, :]
+            else:
+                kcos = cache3[pk, 0, :].to(torch.float32)[:, None, :]
+                ksin = cache3[pk, 1, :].to(torch.float32)[:, None, :]
+                kx1 = x4[tk, hk.index + q_heads, 0, :].to(torch.float32)
+                kx2 = x4[tk, hk.index + q_heads, 1, :].to(torch.float32)
+                if norm:
+                    kms = (kx1 * kx1).sum(-1, keepdim=True)
+                    kms = kms + (kx2 * kx2).sum(-1, keepdim=True)
+                    kr = torch.rsqrt(kms * (0.5 / half) + eps)
+                    kx1 = kx1 * kr * kw[0, :].to(torch.float32)[None, None, :]
+                    kx2 = kx2 * kr * kw[1, :].to(torch.float32)[None, None, :]
+                ok[tk, hk, 0, :] = (kx1 * kcos - kx2 * ksin).to(ok.dtype)
+                ok[tk, hk, 1, :] = (kx2 * kcos + kx1 * ksin).to(ok.dtype)
 
 
 _CALLS = Prepared()
@@ -363,6 +441,7 @@ def _rope_checked(
         k.view(tokens, kv_heads, 2, half),
     )
     bound = (hl.constexpr(q_heads), hl.constexpr(float(eps)), hl.constexpr(norm))
+    bound += (hl.constexpr(norm_pieces(head_size) if norm else 0),)
     kern = _rope_qk_kernel(_tiles(q_heads, head_size) + _tiles(kv_heads, head_size))
     plannable = (
         key is not None
