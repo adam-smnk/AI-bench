@@ -46,6 +46,16 @@ def omp_threads() -> int:
     return int(value) if value.isdigit() and int(value) > 0 else os.cpu_count() or 1
 
 
+@functools.cache
+def l2_bytes() -> int:
+    """The bytes of one core's L2 cache; 2 MiB if the system doesn't say."""
+    try:
+        size = os.sysconf("SC_LEVEL2_CACHE_SIZE")
+    except (ValueError, OSError):
+        size = 0
+    return size if size > 0 else 2 << 20
+
+
 def first_max(
     x: Tensor,
     ids: Tensor,

@@ -243,11 +243,12 @@ def test_large_inputs_are_kept_from_reuse(monkeypatch):
 @kernel_test
 def test_unused_construction_pack_is_dropped(monkeypatch):
     """Test the construction's pack (64 columns here) goes when the first
-    call's bucket takes another width (128), and comes back repacked from
-    that one for a later call of its width."""
+    call's bucket takes another width (128; N too small for one width), and
+    comes back repacked from that one for a later call of its width."""
     from helion_mlir_cpu_utils import PrepackedLinear
 
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    monkeypatch.setattr(linear_mod, "even_panel", lambda *_: None)
     monkeypatch.setattr(linear_mod, "vnni_panel", lambda m, *_: 64 if m < 32 else 128)
     weight = _bf16(512, 128, seed=13)
     handle = PrepackedLinear(weight)
@@ -440,81 +441,61 @@ def test_narrow_panel_against_f64(m):
         x = _bf16(m, 256, seed=43)
 
 
-@kernel_test
-@pytest.mark.parametrize("m", [1, 16, 40])
-@pytest.mark.parametrize(("k", "packed"), [(256, 64), (320, 128)])
-def test_panel_slices_match_narrow_panels(m, k, packed):
-    """Test tiles of 32 columns reading their slices of wider packed panels
-    against the same tiles on 32-column panels, bit for bit: the slices keep
-    each output's K order. K 320 has a padded tail chunk; one row runs on a
-    tile of 16 rows, 40 rows on a partial tile; with a bias."""
-    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
-    n = 256
-    weight, bias = _bf16(n, k, seed=50), _bf16(n, seed=51)
-    x3 = _bf16(m, k, seed=52).view(m, k // 2, 2)
-    tile_m = 32 if m > 16 else 16
-    wide, wide_consts = matmul_mod.prepacked_rows_kernel(32, k, tile_m, packed)
-    narrow, narrow_consts = matmul_mod.prepacked_rows_kernel(32, k, tile_m)
-    got = wide(
-        x3,
-        matmul_mod.pack_b_vnni_t(weight, packed),
-        bias.view(-1, packed),
-        *wide_consts,
-    )
-    want = narrow(
-        x3, matmul_mod.pack_b_vnni_t(weight, 32), bias.view(-1, 32), *narrow_consts
-    )
-    assert torch.equal(got.view(m, n), want.view(m, n))
-    ref = x3.view(m, k).double() @ weight.double().T + bias.double()
-    torch.testing.assert_close(got.view(m, n).double(), ref, atol=ATOL, rtol=RTOL)
-
-
-# (m, n, panel, slice columns on 64 threads): decode tiles whose panels leave
-# the last round part idle (96 panels of 64 columns) take 32-column slices;
-# even rounds (64 or 448 panels), nearly even ones (2004 panels), 32-column
-# panels and 32 rows or more keep the panels.
-DECODE_SLICES = [
-    (16, 6144, 64, 32),
-    (2, 6144, 64, 32),
-    (31, 6144, 64, 32),
-    (16, 4096, 64, None),
-    (16, 28672, 64, None),
-    (16, 128256, 64, None),
-    (16, 3072, 32, None),
-    (32, 6144, 64, None),
+# (threads, n, panel): the widest panel up to 128 columns that the threads
+# share evenly without padding n: one panel per thread (96 columns), several
+# (448 columns per thread), the nearest to even where no panel is (7168 columns,
+# 128256), and none for fewer than 32 columns per thread.
+EVEN_PANELS = [
+    (64, 4096, 64),
+    (64, 6144, 96),
+    (64, 10240, 32),
+    (64, 16384, 128),
+    (64, 28672, 64),
+    (64, 5120, 32),
+    (64, 7168, 64),
+    (64, 2048, 32),
+    (64, 128256, 128),
+    (64, 1024, None),
+    (32, 3072, 96),
+    (32, 4096, 128),
+    (32, 1024, 32),
+    (1, 96, 96),
+    (4, 200, 64),
 ]
 
 
-@pytest.mark.parametrize(("m", "n", "panel", "cols"), DECODE_SLICES)
-def test_decode_slice_columns(monkeypatch, m, n, panel, cols):
-    """Test the decode slice rule on 64 threads (no kernels run)."""
+@pytest.mark.parametrize(("threads", "n", "panel"), EVEN_PANELS)
+def test_even_panel(threads, n, panel):
+    """Test even_panel's choice (no kernels run)."""
     matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
-    monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 64)
-    assert matmul_mod.decode_slice_columns(m, n, panel) == cols
+    assert matmul_mod.even_panel(n, threads) == panel
 
 
 @kernel_test
-@pytest.mark.parametrize("m", [1, 5, 16])
-def test_decode_slices_in_prepacked_linear(monkeypatch, m):
-    """Test PrepackedLinear's decode buckets on slices (6 panels of 64 columns
-    on 4 threads' rules take 32-column slices) against the same weight on
-    32-column panels, bit for bit, and against f64, with a bias."""
+@pytest.mark.parametrize("k", [256, 320])
+def test_one_pack_for_all_rows(monkeypatch, k):
+    """Test PrepackedLinear on the one 96-column pack that 4 threads share
+    evenly for 384 columns, from one row to rows of several tiles, against
+    the same weight on 32-column panels, bit for bit, and against f64, with a
+    bias. K 320 has a padded tail chunk."""
     from helion_mlir_cpu_utils import PrepackedLinear
 
     matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
     monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 4)
-    monkeypatch.setattr(linear_mod, "vnni_panel", lambda *_: 64)
-    w, b, x = _bf16(384, 256, seed=60), _bf16(384, seed=61), _bf16(m, 256, seed=62)
+    w, b = _bf16(384, k, seed=60), _bf16(384, seed=61)
     h = PrepackedLinear(w)
-    got = h(x, b)
-    tiles = h._tiles[linear_mod.row_bucket(m)]
-    assert tiles.key[:2] == (64, 32)
-    monkeypatch.setattr(linear_mod, "vnni_panel", lambda *_: 32)
-    want = PrepackedLinear(w)(x, b)
-    assert torch.equal(got, want)
-    ref = x.double() @ w.double().T + b.double()
-    torch.testing.assert_close(got.double(), ref, atol=ATOL, rtol=RTOL)
+    monkeypatch.setattr(linear_mod, "even_panel", lambda *_: 32)
+    narrow = PrepackedLinear(w)
+    for m in (1, 5, 16, 40, 100, 300, 514):
+        monkeypatch.setattr(linear_mod, "even_panel", lambda *_: 96)
+        x = _bf16(m, k, seed=62 + m)
+        got = h(x, b)
+        assert list(h._packed) == [96]
+        monkeypatch.setattr(linear_mod, "even_panel", lambda *_: 32)
+        assert torch.equal(got, narrow(x, b))
+        ref = x.double() @ w.double().T + b.double()
+        torch.testing.assert_close(got.double(), ref, atol=ATOL, rtol=RTOL)
 
 
 # (m, panels, panel, tile rows on 64 threads). Changed: a tile that leaves rest
@@ -685,7 +666,7 @@ def test_rows_above_a_power_of_two(monkeypatch, m):
     matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
     monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 64)
-    monkeypatch.setattr(linear_mod, "vnni_panel", lambda *_: 128)
+    monkeypatch.setattr(linear_mod, "even_panel", lambda *_: 128)
     w, b = _w(6144, 64, seed=70), _w(1, 6144, seed=71)[0]
     h = PrepackedLinear(w)
     x = _w(m, 64, seed=m)
@@ -697,6 +678,85 @@ def test_rows_above_a_power_of_two(monkeypatch, m):
     assert list(h._packed) == [128]
     assert_close_max(got, _ref(x, w, b), 1e-2)
     assert torch.equal(got, _static(h, x, b))
+
+
+@kernel_test
+@pytest.mark.parametrize("m", [1, 40, 300])
+def test_too_few_columns_for_the_threads(monkeypatch, m):
+    """Test a weight with fewer than 32 columns per thread (1024 on 64 threads)
+    keeps the static rule's width per bucket, against f64."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 64)
+    w, b, x = _w(1024, 64, seed=82), _w(1, 1024, seed=83)[0], _w(m, 64, seed=m)
+    assert matmul_mod.even_panel(1024) is None
+    h = PrepackedLinear(w)
+    assert_close_max(h(x, b), _ref(x, w, b), 1e-2)
+    panel = matmul_mod.vnni_panel(linear_mod.row_bucket(m), 1024, 64)
+    assert list(h._packed) == [panel]
+
+
+def test_shared_panel_rows(monkeypatch):
+    """Tiles of two panels: two heights per K, an even number of tiles, the
+    common row counts on them, None without an even number."""
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    monkeypatch.setattr(matmul_mod, "_SHARED_PANEL_BYTES", 3 << 19)
+    shared_panel_rows = matmul_mod.shared_panel_rows
+    for k, heights, pairs in ((4096, (64, 96), 2048), (14336, (256, 352), 512)):
+        for m in (1024, 1500, 2048):
+            assert shared_panel_rows(m, k, 64) == (heights[0], pairs)
+        for m in (2049, 2063, 2056):
+            assert shared_panel_rows(m, k, 64) == (heights[1], pairs)
+        assert shared_panel_rows(1056, k, 64) is None
+        for m in range(1024, 4097, 31):
+            if (tiles := shared_panel_rows(m, k, 64)) is not None:
+                assert tiles[0] in heights and -(-m // tiles[0]) % 2 == 0
+
+
+@kernel_test
+@pytest.mark.parametrize("k", [128, 1090])
+@pytest.mark.parametrize("shared_bytes", [0, 3 << 19])
+def test_two_panel_tiles(monkeypatch, k, shared_bytes):
+    """Test tiles of two panels and part of the rows (many rows on one panel
+    per thread), K whole and in chunks, whole and uneven rows, with and
+    without a bias: against f64 and bit for bit against the static GEMM."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    monkeypatch.setattr(linear_mod, "omp_threads", lambda: 8)
+    monkeypatch.setattr(linear_mod, "even_panel", lambda *_: 64)
+    monkeypatch.setattr(linear_mod, "_SHARED_ROWS_PER_COLUMN", 4)
+    monkeypatch.setattr(matmul_mod, "_SHARED_PANEL_BYTES", shared_bytes)
+    w, b = _w(512, k, seed=80), _w(1, 512, seed=81)[0]
+    h = PrepackedLinear(w)
+    for m in (256, 514, 1001):
+        x = _w(m, k, seed=m)
+        for bias in (None, b):
+            got = h(x, bias)
+            assert got.shape == (m, 512)
+            assert_close_max(got, _ref(x, w, bias), 1e-2)
+            ref = matmul_mod.matmul_prepacked_b(x, h._packed[64], 512, bias)
+            assert torch.equal(got, ref)
+    shared = [key for key in h._tiles if isinstance(key, linear_mod._SharedRows)]
+    assert len(shared) >= 2
+
+
+@kernel_test
+@pytest.mark.parametrize("m", [33, 100, 128, 200, 256])
+def test_few_rows_in_short_k_chunks(m):
+    """Test tiles of up to 256 rows, which run K in short chunks (K of three
+    and of a rest), against f64 and bit for bit against the static GEMM."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    for k in (768, 1000):
+        w, x = _w(256, k, seed=90), _w(m, k, seed=m)
+        h = PrepackedLinear(w)
+        got = h(x)
+        assert_close_max(got, _ref(x, w), 1e-2)
+        assert torch.equal(got, _static(h, x))
 
 
 def test_row_buckets():
@@ -893,14 +953,14 @@ def test_steady_call_does_not_wait_for_a_first_call(
 
     entered, release, done = threading.Event(), threading.Event(), threading.Event()
     if hold == "tiles":
-        real = linear_mod.vnni_panel
+        real = linear_mod.even_panel
 
         def held(*args, **kwargs):
             entered.set()
             release.wait(60)
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(linear_mod, "vnni_panel", held)
+        monkeypatch.setattr(linear_mod, "even_panel", held)
     else:
         real = linear_mod.prepacked_rows_kernel
 

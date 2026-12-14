@@ -44,6 +44,7 @@ from helion_mlir_backend import output_pool
 import torch
 from torch import Tensor
 
+from .kernels import l2_bytes
 from .kernels import omp_threads
 from .kernels import per_config
 
@@ -601,19 +602,6 @@ def _panel_dot(
 ) -> Tensor:
     return torch.einsum(
         "mcv,bcnv->mbn", a3[tile_m, tile_kp, :], b4[tile_p, tile_kp, :, :]
-    )
-
-
-def _panel_cols_dot(
-    a3: Tensor,
-    b4: Tensor,
-    tile_m: object,
-    tile_p: object,
-    tile_c: object,
-    tile_kp: object,
-) -> Tensor:
-    return torch.einsum(
-        "mcv,bcnv->mbn", a3[tile_m, tile_kp, :], b4[tile_p, tile_kp, tile_c, :]
     )
 
 
@@ -1210,26 +1198,32 @@ def _fallback_panel(
     return best
 
 
-def decode_slice_columns(m: int, n: int, panel: int) -> int | None:
-    """``BLOCK_N`` for tiles of fewer than ``BLOCK_M`` rows whose ``panel``-column
-    panels leave the last round of panels part idle, where tiles of
-    ``BLOCK_N``-column slices of the same panels (read in place) finish at
-    least 1/_FINISH_MARGIN sooner; else ``None``.
+def even_panel(n: int, threads: int | None = None, widest: int = 128) -> int | None:
+    """Columns of the packed panels of ``n`` output columns that ``threads``
+    (default: OpenMP's) share evenly, for tiles of one panel and all rows: of
+    the multiples of ``BLOCK_N`` up to ``widest`` that give every thread a
+    panel, and that divide ``n`` if it is one too (any other ``n`` is padded by
+    every width), the widest whose busiest thread finishes within
+    1/_FINISH_MARGIN of the soonest; ``None`` if ``n`` has none (fewer than
+    ``BLOCK_N`` columns per thread). Up to 128 columns the f32 accumulator of
+    2048 rows stays within ``_ACC_BYTES``, so a tile takes all of them.
 
-    Such a GEMM streams its weight once from memory, and a thread's share of
-    the weight's columns sets the finishing time: 96 panels of 64 columns on
-    64 threads leave half the threads idle for the second round, 192 slices
-    of 32 columns make three even rounds. The packed weight stays as is."""
-    if m >= BLOCK_M or panel <= BLOCK_N or panel % BLOCK_N:
+    The choice does not depend on the rows, so one packed weight serves all row
+    counts. Each thread streams its panels of the weight once, whatever the
+    rows, and its share of the columns sets the finishing time: 96 panels of 64
+    columns on 64 threads take two rounds, the second half idle, 64 panels of
+    96 columns one. Of even shares the widest panels read the rows of A the
+    fewest times. A padded ``n`` would make the result a strided view."""
+    threads = omp_threads() if threads is None else threads
+    finish = {
+        panel: -(-(-(-n // panel)) // threads) * panel
+        for panel in range(BLOCK_N, widest + 1, BLOCK_N)
+        if -(-n // panel) >= threads and (n % panel == 0 or n % BLOCK_N)
+    }
+    if not finish:
         return None
-    threads = omp_threads()
-
-    def finish(cols: int) -> int:
-        return -(-(-(-n // cols)) // threads) * cols
-
-    if _FINISH_MARGIN * finish(BLOCK_N) <= (_FINISH_MARGIN - 1) * finish(panel):
-        return BLOCK_N
-    return None
+    most = min(finish.values()) * (_FINISH_MARGIN + 1)
+    return max(p for p, cols in finish.items() if _FINISH_MARGIN * cols <= most)
 
 
 def vnni_panel(m: int, n: int, k: int | None = None) -> int:
@@ -2408,58 +2402,59 @@ def _matmul_prepacked_vnni_bias(
     return result
 
 
-def _matmul_prepacked_vnni_cols_bias(
+def _panels_dot(
+    a3: Tensor, b4: Tensor, tile_p: object, tile_m: object, tile_kp: object
+) -> Tensor:
+    return torch.einsum(
+        "mcv,bcnv->bmn", a3[tile_m, tile_kp, :], b4[tile_p, tile_kp, :, :]
+    )
+
+
+def _matmul_prepacked_vnni_panels(
     a3: Tensor,
     b4: Tensor,
     bias2: Tensor,
     pairs_chunked: hl.constexpr,
     pairs_even: hl.constexpr,
 ) -> Tensor:
-    """:func:`_matmul_prepacked_vnni_bias` with tiles of a slice of a panel's
-    columns (the third block size), read in place: B packed in wide panels
-    serves narrower tiles. Per output element the K order is the same."""
+    """:func:`_matmul_prepacked_vnni_bias` in tiles of several panels, which
+    share the tile's K chunk of x. The grid's outer dim is the panels: a
+    thread's consecutive tiles are rows of the same panels
+    (:func:`shared_panel_rows`). The accumulator is ``[panels, rows,
+    columns]``, since register tiles take its last two dims, and the panel
+    count is fixed: a partial tile of panels loses AMX."""
     m, pairs, _ = a3.shape
     panels, _, panel, _ = b4.shape
     pairs = hl.specialize(pairs)
     panel = hl.specialize(panel)
+    panels = hl.specialize(panels)
     hl.specialize(b4.size(1))
     hl.specialize(a3.size(2))
     hl.specialize(b4.size(3))
     hl.specialize(bias2.size(0))
     hl.specialize(bias2.size(1))
     result = output_pool.empty((m, panels, panel), dtype=a3.dtype, device=a3.device)
-    for tile_m, tile_p, tile_c in hl.tile([m, panels, panel]):
-        acc = hl.zeros([tile_m, tile_p, tile_c], dtype=torch.float32)
+    for tile_p, tile_m in hl.tile([panels, m]):
+        acc = hl.zeros([tile_p, tile_m, panel], dtype=torch.float32)
         if pairs_chunked > 0:
             for tile_kp in hl.tile(pairs_chunked):
-                acc = acc + _panel_cols_dot(a3, b4, tile_m, tile_p, tile_c, tile_kp)
+                acc = acc + _panels_dot(a3, b4, tile_p, tile_m, tile_kp)
         if pairs_even > pairs_chunked:
             for tile_rest in hl.tile(pairs_chunked, pairs_even):
-                acc = acc + _panel_cols_dot(a3, b4, tile_m, tile_p, tile_c, tile_rest)
+                acc = acc + _panels_dot(a3, b4, tile_p, tile_m, tile_rest)
         if pairs > pairs_even:
             for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
-                acc = acc + _panel_cols_dot(a3, b4, tile_m, tile_p, tile_c, tile_tail)
-        acc = acc + bias2[tile_p, tile_c]
-        result[tile_m, tile_p, tile_c] = acc.to(a3.dtype)
+                acc = acc + _panels_dot(a3, b4, tile_p, tile_m, tile_tail)
+        acc = acc + bias2[tile_p, :].unsqueeze(1)
+        result[tile_m, tile_p, :] = acc.permute(1, 0, 2).to(a3.dtype)
     return result
-
-
-@functools.cache
-def _matmul_prepacked_vnni_cols_rows(tiles: tuple[int, ...]) -> helion.Kernel:
-    return helion.kernel(
-        _matmul_prepacked_vnni_cols_bias,
-        backend="mlir",
-        static_shapes=False,
-        config=helion.Config(block_sizes=list(tiles)),
-        ignore_warnings=_OUT_CHECK_WARNINGS,
-    )
 
 
 # Its kernels per tile config (one compile serves every row count).
 @functools.cache
 def _matmul_prepacked_vnni_rows(tiles: tuple[int, ...]) -> helion.Kernel:
     return helion.kernel(
-        _matmul_prepacked_vnni_bias,
+        _matmul_prepacked_vnni_bias if tiles[1] == 1 else _matmul_prepacked_vnni_panels,
         backend="mlir",
         static_shapes=False,
         config=helion.Config(block_sizes=list(tiles)),
@@ -2467,8 +2462,50 @@ def _matmul_prepacked_vnni_rows(tiles: tuple[int, ...]) -> helion.Kernel:
     )
 
 
+def shared_panel_rows(m: int, k: int, panel: int) -> tuple[int, int] | None:
+    """Rows and K pairs of the tiles of two ``panel``-column panels whose rows
+    two threads share, for ``m`` rows and ``k`` (even) columns of x, or
+    ``None`` where no height gives the two an even number of tiles: with an
+    odd one, threads also run tiles of the next two panels and stream those.
+
+    While two panels stay within 3/4 of L2 K runs whole in tiles of 64 or 96
+    rows, else in chunks of 512 pairs in tiles of 256 or 352 rows; two heights
+    each, as every one is a compile. The larger ones fit the rows just above
+    a power of 2 (a prompt's 2048 rows and those of a few decode tokens)."""
+    if 2 * panel * k * 2 <= _SHARED_PANEL_BYTES:
+        heights, chunk = (64, 96), k // 2
+    else:
+        heights, chunk = (256, 352), 512
+    even = [rows for rows in heights if -(-m // rows) % 2 == 0]
+    if not even:
+        return None
+    return min(even, key=lambda rows: (-(-m // rows) * rows, rows)), chunk
+
+
+# Bytes of two panels of all of K up to which :func:`shared_panel_rows` runs K
+# whole: 3/4 of L2, where they stay for the thread's row tiles.
+_SHARED_PANEL_BYTES = 3 * l2_bytes() // 4
+
+
+# K pairs per chunk of :func:`prepacked_rows_kernel` for tiles of one register tile
+# to _MIN_SHARED_ROWS rows.
+_FEW_ROWS_K_PAIRS = 128
+
+
+def _rows_k_chunk(pairs_even: int, panel: int, tile_m: int) -> int:
+    """K pairs per chunk of :func:`prepacked_rows_kernel`: for tiles of few rows
+    the fewest even chunks of at most ``_FEW_ROWS_K_PAIRS``, else
+    :func:`_prepacked_k_chunk`. Few rows stream the weight, and a chunk is how
+    far the stream runs in one 32-column strip of the panel before it returns
+    for the next."""
+    if not BLOCK_M <= tile_m <= _MIN_SHARED_ROWS:
+        return _prepacked_k_chunk(pairs_even, panel, tile_m)
+    chunks = max(1, -(-pairs_even // _FEW_ROWS_K_PAIRS))
+    return max(_round_up(-(-pairs_even // chunks), BLOCK_K), BLOCK_K)
+
+
 def prepacked_rows_kernel(
-    panel: int, k: int, tile_m: int, packed: int | None = None
+    panel: int, k: int, tile_m: int, shared: int | None = None
 ) -> tuple[helion.Kernel, tuple[hl.constexpr, ...]]:
     """The kernel and constexpr arguments of ``x @ B + bias`` for bf16 ``x``
     ``[M, k]`` (k even, viewed ``[M, k/2, 2]``) of any row count M and B
@@ -2476,24 +2513,17 @@ def prepacked_rows_kernel(
     :func:`_matmul_prepacked_vnni` compile with M a runtime size and tiles of
     ``tile_m`` rows (the last one partial: the backend pads AMX rests of
     rows), called as ``kernel(x3, b4, bias2, *consts)`` with ``bias2``
-    ``[N_pad/P, P]`` (zeros for none). K is chunked as the static kernel's
-    (:func:`_prepacked_k_chunk`). With B packed in wider panels of ``packed``
-    columns (a multiple of ``panel``), tiles of ``panel`` columns read their
-    slice of a wide panel in place."""
+    ``[N_pad/P, P]`` (zeros for none). K is chunked by
+    :func:`_rows_k_chunk`; with ``shared`` (K pairs per chunk) tiles are two
+    panels wide (:func:`shared_panel_rows`)."""
     if k % 2:
         raise ValueError(f"the rows kernel needs an even K, got {k}")
     pairs_even = k // 2 // BLOCK_K * BLOCK_K
-    chunk = _prepacked_k_chunk(pairs_even, panel, tile_m)
+    chunk = min(shared or _rows_k_chunk(pairs_even, panel, tile_m), pairs_even)
+    chunk = max(chunk, BLOCK_K)
     pairs_chunked = pairs_even // chunk * chunk
     rest = max(pairs_even - pairs_chunked, BLOCK_K)
-    if packed is not None and packed != panel:
-        if packed % panel:
-            raise ValueError(f"{panel}-column tiles of {packed}-column panels")
-        return (
-            _matmul_prepacked_vnni_cols_rows((tile_m, 1, panel, chunk, rest)),
-            (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even)),
-        )
-    tiles = (tile_m, 1, chunk, rest)
+    tiles = (2, tile_m, chunk, rest) if shared else (tile_m, 1, chunk, rest)
     return (
         _matmul_prepacked_vnni_rows(tiles),
         (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even)),

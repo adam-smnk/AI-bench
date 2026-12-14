@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import os
+import sys
 import threading
 from typing import TYPE_CHECKING
 from typing import Callable
@@ -14,10 +15,14 @@ import warnings
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from .kernels import l2_bytes
+from .kernels import omp_threads
 from .matmul import _HALF_TILE_ROWS
 from .matmul import _MIN_SHARED_ROWS
+from .matmul import BLOCK_M
 from .matmul import _prepacked_tile_m
-from .matmul import decode_slice_columns
+from .matmul import _round_up
+from .matmul import even_panel
 from .matmul import identity_epilogue
 from .matmul import matmul
 from .matmul import matmul_prepacked_b
@@ -26,6 +31,7 @@ from .matmul import pack_b_vnni_t
 from .matmul import pad_2d
 from .matmul import prepacked_b_call
 from .matmul import prepacked_rows_kernel
+from .matmul import shared_panel_rows
 from .matmul import stage_rows_kernel
 from .matmul import vnni_panel
 from .matmul import whole_row_tiles
@@ -393,6 +399,27 @@ class _Tiles(NamedTuple):
 _THREAD_STAGE_BYTES = 4 << 10
 
 
+# Rows per panel column from which :class:`PrepackedLinear` runs tiles of two
+# panels and part of the rows where each thread has about one panel. With all
+# rows per thread, every row of x has all threads as readers, which slows
+# whoever writes that memory next, and x is most of what a thread reads. Two
+# threads that share two panels read half of the rows and one more panel each:
+# from here on, 8 bytes or more of x less per byte of the weight more. The 16
+# is measured, not derived: on Llama-3.1-8B's layers 64-column panels gain from
+# 1024 rows, 96-column ones lose at 1000 and 1500 rows but not at 2048. That is
+# with K of 4096 and 14336 and 64 threads of one socket with 2 MiB of L2 each:
+# measure again where another K (the weight bytes streamed twice), another L2
+# or threads on two sockets decide.
+_SHARED_ROWS_PER_COLUMN = 16
+
+
+class _SharedRows(NamedTuple):
+    """The key of the tiles for ``rows`` rows (whole register tiles) that two
+    threads share; other tiles have their :func:`tile_rows` as key."""
+
+    rows: int
+
+
 class _HeldInputs:
     """The memory of the last large inputs of :class:`PrepackedLinear`, kept from
     reuse for a while.
@@ -405,12 +432,12 @@ class _HeldInputs:
     the caches, writing them costs the same as any memory.
 
     Only storages are kept (no autograd graph), the last ones up to
-    ``max_bytes`` together: more would leave the last level cache to memory
-    nobody reads. What is lost on one write grows with its bytes, the cost of
-    keeping it does not, so inputs below ``min_bytes`` are left alone: the few
-    rows of a decode step."""
+    ``max_bytes`` together (default :func:`_held_bytes`): more would leave the
+    last level cache to memory nobody reads. What is lost on one write grows
+    with its bytes, the cost of keeping it does not, so inputs below
+    ``min_bytes`` are left alone: the few rows of a decode step."""
 
-    def __init__(self, min_bytes: int, max_bytes: int) -> None:
+    def __init__(self, min_bytes: int, max_bytes: int | None = None) -> None:
         self.min_bytes, self.max_bytes = min_bytes, max_bytes
         # By StorageImpl address (theirs while held): the storage and its size then.
         self._held: OrderedDict[int, tuple[torch.UntypedStorage, int]] = OrderedDict()
@@ -420,6 +447,8 @@ class _HeldInputs:
     def hold(self, x: Tensor) -> None:
         storage = x.untyped_storage()
         size = storage.nbytes()
+        if self.max_bytes is None:  # at the first call: the threads are set by then
+            self.max_bytes = _held_bytes()
         if not self.min_bytes <= size <= self.max_bytes:
             return
         dropped = []  # freed after the lock
@@ -443,7 +472,16 @@ class _HeldInputs:
         held.clear()  # freed after the lock
 
 
-_HELD_INPUTS = _HeldInputs(min_bytes=1 << 20, max_bytes=64 << 20)
+def _held_bytes() -> int:
+    """What the held inputs may take together: as much as the L2 caches of the
+    kernels' threads.
+
+    That it is the L2 caches is inferred, from one machine (64 threads with 2
+    MiB each): this limit and twice it did the same, half of it did less."""
+    return l2_bytes() * omp_threads()
+
+
+_HELD_INPUTS = _HeldInputs(min_bytes=1 << 20)
 
 
 def drop_held_inputs() -> None:
@@ -464,18 +502,21 @@ class PrepackedLinear:
     :meth:`unpacked_weight` unpacks a copy.
 
     ``x`` is ``[M, K]`` with the weight's K. bf16 ``x`` of any M runs one
-    compile per tile config with M a runtime size, as a
-    prepared native call (without native calls, the same kernel through
-    Helion); a strided ``x`` is copied first. The tiles follow the static
-    rules at the thread count of their first call: the panel
-    (:func:`~.matmul.vnni_panel`) at the top row count of M's bucket
-    (:func:`row_bucket`), the tile's rows (:func:`~.matmul._prepacked_tile_m`)
-    at :func:`tile_rows` of M (above 256 rows up to eight per bucket); decode
-    buckets may run tiles of slices of the panels
-    (:func:`~.matmul.decode_slice_columns`). Other
-    dtypes take :func:`matmul` with the weight converted per call. An odd K is
-    copied per call into a buffer with a zero K column (the weight is packed
-    with one). No rows: an empty ``[0, N]`` result.
+    compile per tile config with M a runtime size, as a prepared native call
+    (without native calls, the same kernel through Helion); a strided ``x`` is
+    copied first. The tiles are chosen at the thread count of their first call
+    (whether two threads share rows, at the construction's):
+    one panel width for every M that the threads share evenly
+    (:func:`~.matmul.even_panel`), or where N has too few columns for that the
+    static rule's (:func:`~.matmul.vnni_panel`) at the top row count of M's
+    bucket (:func:`row_bucket`); the tile's rows
+    (:func:`~.matmul._prepacked_tile_m`) at :func:`tile_rows` of M (above 256
+    rows up to eight per bucket). From ``_SHARED_ROWS_PER_COLUMN`` rows per
+    panel column two threads share the rows of two panels
+    (:func:`~.matmul.shared_panel_rows`), on the same pack. Other dtypes take
+    :func:`matmul` with the weight converted per call. An odd K is copied per
+    call into a buffer with a zero K column (the weight is packed with one). No
+    rows: an empty ``[0, N]`` result.
 
     ``bias`` is ``None`` or ``[N]`` of ``x``'s dtype (a broadcast ``[1]`` or
     another dtype is refused); its current values are used. Where N is whole
@@ -489,14 +530,14 @@ class PrepackedLinear:
     serialized per prepared call; first calls of a bucket hold a handle-wide
     lock while they pack, later calls take no handle-wide lock.
 
-    Memory: one packed copy per panel width the buckets choose (and the
-    construction's pack until a bucket's width replaces it unused), a copy of
-    a weight of another dtype than bf16, per tile config up to three prepared
-    calls (no bias, a bias in place, a copied bias), and for an odd K a
-    staging buffer per prepared call of up to twice the largest M. All handles
-    together also keep the memory of their last large inputs from reuse
-    (:class:`_HeldInputs`). The result is ``[M, N]``, fresh per call (a view of
-    ``[M, N_pad]`` for a ragged N)."""
+    Memory: one packed copy, or with too few columns for an even share one per
+    panel width the buckets choose (and the construction's pack until a
+    bucket's width replaces it unused), a copy of a weight of another dtype than
+    bf16, per tile config up to three prepared calls (no bias, a bias in place, a
+    copied bias), and for an odd K a staging buffer per prepared call of up to
+    twice the largest M. All handles together also keep the memory of their last
+    large inputs from reuse (:class:`_HeldInputs`). The result is ``[M, N]``,
+    fresh per call (a view of ``[M, N_pad]`` for a ragged N)."""
 
     def __init__(self, weight: Tensor) -> None:
         require(
@@ -512,34 +553,55 @@ class PrepackedLinear:
             if weight.dtype != torch.bfloat16:
                 self._source = weight.detach().clone()
             # The decode buckets' width: few-row calls come first and always.
-            panel = vnni_panel(_HALF_TILE_ROWS, self.n, self.k_even)
+            panel = self._panel_of(_HALF_TILE_ROWS)
             self._packed: dict[int, Tensor] = {
                 panel: _pack_weight(weight.detach().to(torch.bfloat16), 1, panel)
             }
-        self._tiles: dict[int, _Tiles] = {}  # by tile_rows()
+        self._tiles: dict[int | _SharedRows, _Tiles] = {}  # by tile_rows() or shared
         self._calls = Prepared()  # by (tiles key, bias mode)
         self._direct: dict[tuple, tuple] = {}  # tiles key -> (bias, data_ptr, entry)
-        self._plain: dict[int, Entry] = {}  # by tile_rows(): the call without bias
+        self._plain: dict[int | _SharedRows, Entry] = {}  # as _tiles: without bias
         self._dense = (self.k, 1)  # x's strides that the prepared calls take
+        # Rows from which two threads share two panels, each half of the rows.
+        width, threads = even_panel(self.n), omp_threads()
+        panels = -(-self.n // width) if width else 0
+        self._shared_from = (
+            _SHARED_ROWS_PER_COLUMN * width
+            if threads <= panels < 2 * threads and panels % 2 == 0
+            else sys.maxsize
+        )
         self._lock = threading.Lock()
 
-    def _tiles_of(self, rows: int) -> _Tiles:
-        """The tiles of calls whose :func:`tile_rows` are ``rows``: the panel
-        of their bucket's top, the tile's rows of ``rows``."""
+    def _panel_of(self, top: int) -> int:
+        """The panel width of the bucket of up to ``top`` rows: one for every
+        bucket, unless N has too few columns for the threads."""
+        return even_panel(self.n) or vnni_panel(top, self.n, self.k_even)
+
+    def _tiles_of(self, tiles_key: int | _SharedRows) -> _Tiles:
+        """The tiles of calls whose :func:`tile_rows` are ``tiles_key``: the panel
+        of their bucket's top, the tile's rows of those rows. For
+        :class:`_SharedRows` tiles of two panels that two threads share, where
+        those split the rows evenly."""
+        shares = isinstance(tiles_key, _SharedRows)
+        rows = tiles_key.rows if shares else tiles_key
         with self._lock:
-            tiles = self._tiles.get(rows)
+            tiles = self._tiles.get(tiles_key)
             if tiles is None:
                 top = row_bucket(rows)
-                panel = vnni_panel(top, self.n, self.k_even)
+                panel = self._panel_of(top)
                 panels = -(-self.n // panel)
                 tile_m = (
                     top
                     if top < 2 * _HALF_TILE_ROWS
-                    else _prepacked_tile_m(rows, panels, panel)
+                    else _prepacked_tile_m(tile_rows(rows), panels, panel)
                 )
-                cols = decode_slice_columns(top, self.n, panel)
+                shared = None
+                if shares and (
+                    tiles_of_two := shared_panel_rows(rows, self.k_even, panel)
+                ):
+                    tile_m, shared = tiles_of_two
                 kernel, consts = prepacked_rows_kernel(
-                    cols or panel, self.k_even, tile_m, panel
+                    panel, self.k_even, tile_m, shared
                 )
                 packed = self._packed.get(panel)
                 if packed is None:
@@ -548,8 +610,8 @@ class PrepackedLinear:
                     used = {t.panel for t in self._tiles.values()}
                     self._packed = {p: t for p, t in self._packed.items() if p in used}
                     self._packed[panel] = packed
-                key = (panel, cols, tile_m, *(int(c) for c in consts))
-                tiles = self._tiles[rows] = _Tiles(
+                key = (panel, tile_m, shared, *(int(c) for c in consts))
+                tiles = self._tiles[tiles_key] = _Tiles(
                     key, packed, kernel, consts, panels, panel, tile_m
                 )
             return tiles
@@ -687,12 +749,15 @@ class PrepackedLinear:
             x = as_dense(x)
         if m * self.k * 2 >= _HELD_INPUTS.min_bytes:
             _HELD_INPUTS.hold(x)
-        top = tile_rows(m)
+        if m < self._shared_from:
+            tiles_key = tile_rows(m)
+        else:
+            tiles_key = _SharedRows(_round_up(m, BLOCK_M))
         if bias is None:
-            entry = self._plain.get(top)
+            entry = self._plain.get(tiles_key)
             if entry is None:
-                tiles = self._tiles.get(top) or self._tiles_of(top)
-                entry = self._plain[top] = self._entry(tiles, "none")
+                tiles = self._tiles.get(tiles_key) or self._tiles_of(tiles_key)
+                entry = self._plain[tiles_key] = self._entry(tiles, "none")
             staged = self._staged_rows(m)
             if not staged:
                 out = entry.call(x)
@@ -702,7 +767,7 @@ class PrepackedLinear:
                 with entry.lock:
                     out = self._run(entry, x, staged)
             return out if int(out.shape[1]) == self.n else out[:, : self.n]
-        tiles = self._tiles.get(top) or self._tiles_of(top)
+        tiles = self._tiles.get(tiles_key) or self._tiles_of(tiles_key)
         direct = self._direct.get(tiles.key)
         entry = None
         if direct is not None:
