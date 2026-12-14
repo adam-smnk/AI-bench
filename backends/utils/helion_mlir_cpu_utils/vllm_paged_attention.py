@@ -93,6 +93,29 @@ def _exp_bf16(x: Tensor) -> Tensor:
     return torch.where(x < -73.0, 0.0, p * p)
 
 
+def _masked_scores(
+    s: Tensor, kpos: Tensor, qpos: Tensor, lo: Tensor, hi: Tensor, kvl: Tensor
+) -> Tensor:
+    """Scores outside a row's window ``[qpos + lo, qpos + hi]`` or past the KV
+    length at f32's lowest."""
+    ok = (
+        (kpos[None, :] >= (qpos + lo)[:, None])
+        & (kpos[None, :] <= (qpos + hi)[:, None])
+        & (kpos[None, :] < kvl)
+    )
+    return torch.where(ok, s, -3.4028234663852886e38)
+
+
+def _rescaled(
+    top: Tensor, maxima: Tensor, total: Tensor, acc: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """The rows' maxima with a block's ``maxima`` added, and their running sums of
+    weights and of weighted values relative to the new ones."""
+    new_top = torch.maximum(top, maxima)
+    alpha = torch.exp(top - new_top)
+    return new_top, total * alpha, acc * alpha.unsqueeze(1)
+
+
 # Hand-picked configs (CPU, picked on a 2-socket EMR node):
 # Rows (query tokens x heads of a group) per prefill work item. Fewer rows spend
 # the per-block K/V loads and AMX packing on fewer rows; more leave threads idle
@@ -357,23 +380,18 @@ def _paged_attention(
                 s = s + slope[:, None] * (kpos[None, :] - qpos[:, None]).to(
                     torch.float32
                 )
-            ok = (
-                (kpos[None, :] >= (qpos + lo)[:, None])
-                & (kpos[None, :] <= (qpos + hi)[:, None])
-                & (kpos[None, :] < kvl)
-            )
-            s = torch.where(ok, s, -3.4028234663852886e38)
+            s = _masked_scores(s, kpos, qpos, lo, hi, kvl)
             maxima = torch.amax(s, dim=-1)
             # At every new maximum, so a row's largest weight is exp(0) = 1, which
             # bf16 holds exactly: against an older maximum it would be rounded, and
             # the result's error grow with the blocks of an item.
             # Not "> 0": a NaN row must open this too.
             if torch.logical_not(torch.amax(maxima - top) <= 0.0):
-                new_top = torch.maximum(top, maxima)
-                alpha = torch.exp(top - new_top)
-                total = total * alpha
-                acc = acc * alpha[:, None]
-                top = new_top
+                # (Not unpacked: Helion takes that for no assignment in an ``if``.)
+                scaled = _rescaled(top, maxima, total, acc)
+                top = scaled[0]
+                total = scaled[1]
+                acc = scaled[2]
             x = s - top[:, None]
             if vnni_cache and vnni:
                 p = _exp_bf16(x)

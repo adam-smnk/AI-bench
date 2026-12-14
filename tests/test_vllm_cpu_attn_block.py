@@ -1,0 +1,457 @@
+"""Tests for ``FusedAttention``, Llama's attention block (qkv, RoPE, the KV cache
+write, paged attention and o) as one kernel: bit for bit against the separate
+kernels, the output and the whole KV cache, and against f64. The tests that compile
+kernels run only with ``AI_BENCH_HELION_MLIR_KERNEL_TESTS=1``.
+"""
+
+import functools
+import itertools
+
+import pytest
+import torch
+from vllm_cpu_checks import assert_parallel
+from vllm_cpu_checks import in_threads
+from vllm_cpu_checks import kernel_test
+
+# A test may compile the block and all separate kernels of several row counts.
+pytestmark = pytest.mark.timeout(600)
+
+BLOCKS = 48
+POSITIONS = 2048
+# (query heads, KV heads, head dim, K, N, block size): heads wider than a KV
+# block, narrower with few columns, narrower as Llama-3.2-1B's, Llama-3.1-8B's.
+# And one KV head.
+SMALL, LARGE_BLOCKS, NARROW_HEADS, LLAMA, ONE_KV_HEAD = (
+    (8, 2, 64, 256, 256, 32),
+    (8, 4, 32, 128, 224, 64),
+    (8, 2, 64, 256, 256, 128),
+    (32, 8, 128, 4096, 4096, 128),
+    (4, 1, 64, 128, 128, 32),
+)
+# Requests (query tokens, KV length): decodes, prompts, both; slots and rows
+# that start or end inside a group of 16 or a block. The longest decode has its KV
+# blocks split over threads.
+DECODES = [(1, 5), (1, 64), (1, 65), (1, 290)]
+MIXED = [(40, 170), (1, 33), (17, 17), (1, 1), (1, 160)]
+STEPS = {
+    SMALL: [
+        [(1, 1)],
+        [(1, 90)],
+        DECODES,
+        [(1, 40 + i) for i in range(17)],
+        [(7, 7)],
+        MIXED,
+        [(1057, 1060)],
+    ],
+    LARGE_BLOCKS: [DECODES, MIXED],
+    NARROW_HEADS: [DECODES, MIXED],
+    ONE_KV_HEAD: [DECODES],
+}
+# A step for each of the four row tilings.
+SERVED = [
+    [(1, 540), (1, 3), (1, 129)],
+    [(1, 100 + i) for i in range(20)],
+    [(514, 514)],
+    [(512, 512), (1, 540), (1, 77), (1, 3)],
+    [(1030, 1040), (1, 540)],
+]
+
+
+@functools.cache
+def _weights(shape):
+    from helion_mlir_cpu_utils.vllm_attn_block import FusedAttention
+
+    hq, hk, d, k, n, _ = shape
+    torch.manual_seed(0)
+    qkv = (torch.randn((hq + 2 * hk) * d, k) * k**-0.5).to(torch.bfloat16)
+    o = (torch.randn(n, hq * d) * (hq * d) ** -0.5).to(torch.bfloat16)
+    angles = torch.arange(POSITIONS)[:, None] * 100.0 ** -(
+        torch.arange(d // 2) / (d // 2)
+    )
+    cos_sin = torch.cat([angles.cos(), angles.sin()], -1).to(torch.bfloat16)
+    return qkv, o, cos_sin, FusedAttention(qkv, o, hq, hk, d)
+
+
+@functools.cache
+def _linears(shape):
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    qkv, o, _, _ = _weights(shape)
+    return PrepackedLinear(qkv), PrepackedLinear(o)
+
+
+def _cache(shape):
+    """vLLM's cache of one layer, with old values, and its K and V."""
+    _, hk, d, _, _, bs = shape
+    g = torch.Generator().manual_seed(1)
+    whole = torch.randn(BLOCKS, hk, 2 * bs, d, generator=g).to(torch.bfloat16)
+    return whole, *whole.chunk(2, dim=2)
+
+
+class _Step:
+    def __init__(self, shape, requests, seed=0, skip=()):
+        _, _, _, k, _, bs = shape
+        g = torch.Generator().manual_seed(seed)
+        self.requests = requests
+        self.x = torch.randn(sum(r[0] for r in requests), k, generator=g).to(
+            torch.bfloat16
+        )
+        most = max(-(-kvl // bs) for _, kvl in requests)
+        order = torch.randperm(BLOCKS, generator=g)[: len(requests) * most]
+        self.table = order.view(len(requests), most).int()
+        spans = [torch.arange(kvl - ql, kvl) for ql, kvl in requests]
+        self.positions = torch.cat(spans)
+        self.slots = torch.cat(
+            [
+                self.table[r].long()[span // bs] * bs + span % bs
+                for r, span in enumerate(spans)
+            ]
+        )
+        for row in skip:
+            self.slots[row] = -1
+        self.starts = torch.tensor([0] + [r[0] for r in requests]).cumsum(
+            0, dtype=torch.int32
+        )
+        self.lengths = torch.tensor([r[1] for r in requests], dtype=torch.int32)
+
+    def plan(self, shape):
+        from helion_mlir_cpu_utils.vllm_paged_attention import get_scheduler_metadata
+
+        hq, hk, d, _, _, bs = shape
+        return get_scheduler_metadata(
+            len(self.requests),
+            hq,
+            hk,
+            d,
+            self.lengths,
+            torch.bfloat16,
+            self.starts,
+            True,
+            -1,
+            "amx",
+            block_size=bs,
+        )
+
+
+def _fused(shape, step, key_cache, value_cache, block=None, **other):
+    """The step through ``block`` (default: the shape's), with ``other`` arguments."""
+    from helion_mlir_cpu_utils.vllm_attn_block import cache_rows
+
+    cache, k_row, v_row = cache_rows(key_cache, value_cache)
+    args = {
+        "x": step.x,
+        "positions": step.positions,
+        "cos_sin": _weights(shape)[2],
+        "slots": step.slots,
+        "cache": cache,
+        "block": shape[5],
+        "k_row": k_row,
+        "v_row": v_row,
+        "block_table": step.table,
+        "query_start_loc": step.starts,
+        "seq_lens": step.lengths,
+        "plan": other.pop("plan", None) or step.plan(shape),
+        "scale": shape[2] ** -0.5,
+    }
+    return (block or _weights(shape)[3])(**{**args, **other})
+
+
+def _separate(shape, step, key_cache, value_cache):
+    from helion_mlir_cpu_utils import vllm_paged_attention as pa
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
+    hq, hk, d, _, _, _ = shape
+    rows = step.x.shape[0]
+    qkv, o = _linears(shape)
+    y = qkv(step.x)
+    q, k = qk_norm_rope(y, step.positions, _weights(shape)[2], hq, hk, d)
+    v = y[:, (hq + hk) * d :].reshape(rows, hk, d)
+    pa.reshape_and_cache(
+        k.view(rows, hk, d), v, key_cache, value_cache, step.slots, "amx"
+    )
+    out = torch.empty(rows, hq, d, dtype=torch.bfloat16)
+    pa.attention_with_kv_cache(
+        q.view(rows, hq, d),
+        key_cache,
+        value_cache,
+        out,
+        step.starts,
+        step.lengths,
+        d**-0.5,
+        True,
+        None,
+        -1,
+        step.table,
+        0.0,
+        step.plan(shape),
+        None,
+    )
+    return o(out.view(rows, hq * d))
+
+
+def _f64(shape, step, whole):
+    """The block in f64; ``whole`` is the cache before the step."""
+    hq, hk, d, _, _, bs = shape
+    qkv, o, cos_sin, _ = _weights(shape)
+    kc, vc = whole.double().chunk(2, dim=2)
+    kc = kc.reshape(BLOCKS, hk, d // 2, bs, 2).permute(0, 1, 3, 2, 4).flatten(3)
+    vc = vc.reshape(BLOCKS, hk, bs // 2, d, 2).permute(0, 1, 2, 4, 3).flatten(2, 3)
+    y = step.x.double() @ qkv.double().T
+    q, k, v = y.split([hq * d, hk * d, hk * d], -1)
+    cos, sin = cos_sin.double()[step.positions][:, None].chunk(2, -1)
+
+    def rotate(z):
+        a, b = z.unflatten(-1, (-1, d)).chunk(2, -1)
+        return torch.cat([a * cos - b * sin, b * cos + a * sin], -1)
+
+    q, k, v = rotate(q), rotate(k), v.unflatten(-1, (hk, d))
+    outs, at = [], 0
+    for r, (ql, kvl) in enumerate(step.requests):
+        blocks = step.table[r, : -(-kvl // bs)].long()
+        kk = kc[blocks].transpose(0, 1).flatten(1, 2)[:, :kvl].clone()
+        vv = vc[blocks].transpose(0, 1).flatten(1, 2)[:, :kvl].clone()
+        kk[:, kvl - ql :] = k[at : at + ql].transpose(0, 1)
+        vv[:, kvl - ql :] = v[at : at + ql].transpose(0, 1)
+        kk, vv = (z.repeat_interleave(hq // hk, 0) for z in (kk, vv))
+        s = q[at : at + ql].transpose(0, 1) @ kk.transpose(1, 2) * d**-0.5
+        later = torch.arange(kvl)[None] > torch.arange(kvl - ql, kvl)[:, None]
+        weights = s.masked_fill(later, -torch.inf).softmax(-1)
+        outs.append((weights @ vv).transpose(0, 1).flatten(1))
+        at += ql
+    return torch.cat(outs) @ o.double().T
+
+
+def _error(got, ref):
+    return float((got.double() - ref).abs().max() / ref.abs().max())
+
+
+@kernel_test
+@pytest.mark.parametrize("shape", STEPS, ids=str)
+def test_bits_of_the_separate_kernels_and_f64(shape):
+    """Every step twice (the second takes the prepared call): output and whole cache
+    bit for bit the separate kernels', near f64. One test per shape: the steps share
+    the compiled forms."""
+    for requests, seed in itertools.product(STEPS[shape], (0, 1)):
+        step = _Step(shape, requests, seed)
+        old, *_ = _cache(shape)
+        fused, *views = _cache(shape)
+        separate, *others = _cache(shape)
+        out = _fused(shape, step, *views)
+        assert torch.equal(out, _separate(shape, step, *others)), (requests, seed)
+        assert torch.equal(fused, separate), (requests, seed)
+        assert _error(out, _f64(shape, step, old)) < 2e-2, (requests, seed)
+
+
+@kernel_test
+def test_bits_at_the_served_sizes():
+    """Llama-3.1-8B's block: queries, attention, output and the whole cache bit for
+    bit the separate kernels'."""
+    for requests in SERVED:
+        step = _Step(LLAMA, requests)
+        fused, *views = _cache(LLAMA)
+        separate, *others = _cache(LLAMA)
+        out = _fused(LLAMA, step, *views)
+        assert torch.equal(out, _separate(LLAMA, step, *others)), requests
+        assert torch.equal(fused, separate), requests
+    assert all(entry.native for entry in _weights(LLAMA)[3]._entries.values())
+
+
+@kernel_test
+def test_negative_slots_are_not_written():
+    """Tokens without a slot leave the cache alone, inside a whole group too."""
+    shape = SMALL
+    step = _Step(shape, [(40, 40)], skip=(0, 5, 20, 39))
+    old, *_ = _cache(shape)
+    fused, *views = _cache(shape)
+    separate, *others = _cache(shape)
+    out = _fused(shape, step, *views)
+    assert torch.equal(out, _separate(shape, step, *others))
+    assert torch.equal(fused, separate)
+    assert not torch.equal(fused, old)
+
+
+@kernel_test
+def test_layers_share_the_forms_and_no_results():
+    """A second block of the same sizes compiles nothing; results stay valid while
+    the next call runs, also after the buffers were freed; two threads' calls don't
+    mix."""
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+    from helion_mlir_cpu_utils.vllm_paged_attention import clear_fast_paths
+
+    shape = SMALL
+    qkv, o, _, first = _weights(shape)
+    step = _Step(shape, [(7, 7)])
+    out = _fused(shape, step, *_cache(shape)[1:])
+    kept = out.clone()
+    forms = len(ab._PREPARED)
+    other = ab.FusedAttention(-qkv, o, *shape[:3])
+    second = _fused(shape, step, *_cache(shape)[1:], block=other)
+    assert len(ab._PREPARED) == forms
+    assert torch.equal(out, kept)
+    assert not torch.equal(second, kept)
+    clear_fast_paths()
+    assert ab._STAGE._flat is ab._QUERIES._flat is ab._OUTPUTS._flat is None
+    assert torch.equal(_fused(shape, step, *_cache(shape)[1:]), kept)
+
+    def run(block, expected):
+        for _ in range(20):
+            out = _fused(shape, step, *_cache(shape)[1:], block=block)
+            assert torch.equal(out, expected)
+
+    in_threads(run, [(first, kept), (other, second.clone())])
+
+
+@kernel_test
+def test_other_threads_than_at_construction(monkeypatch):
+    """The panels are those of the packed weights, whatever the threads are at a
+    form's first call."""
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    shape = SMALL
+    qkv, o, *_ = _weights(shape)
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    block = ab.FusedAttention(qkv, o, *shape[:3])
+    monkeypatch.setenv("OMP_NUM_THREADS", "16")
+    assert ab.panel_columns(block.n) != block._weight.shape[2]
+    step = _Step(shape, [(7, 7)])
+    old, *_ = _cache(shape)
+    out = _fused(shape, step, *_cache(shape)[1:], block=block)
+    assert _error(out, _f64(shape, step, old)) < 2e-2
+
+
+@kernel_test
+@pytest.mark.parametrize("later", [False, True], ids=["first_layer", "later_layer"])
+def test_refuses_positions_and_slots_past_the_end(later):
+    """At a step's first layer, and at later ones whose tensors or sizes differ from
+    the checked ones."""
+    step, cache = _Step(SMALL, [(7, 20)]), _cache(SMALL)[1:]
+    plan = step.plan(SMALL)
+    if later:
+        _fused(SMALL, step, *cache, plan=plan)
+    cos_sin = _weights(SMALL)[2]
+    far, high = step.positions.clone(), step.slots.clone()
+    far[3], high[3] = POSITIONS, BLOCKS * SMALL[5]
+    few = tuple(z[: int(step.table.max())] for z in cache)  # without the last block
+    for name, views, other in (
+        ("positions", cache, {"positions": far}),
+        ("positions", cache, {"positions": -1 - step.positions}),
+        ("positions", cache, {"cos_sin": cos_sin[:19]}),
+        ("slots", cache, {"slots": high}),
+        ("slots", few, {}),
+    ):
+        with pytest.raises(IndexError, match=f"{name} out of range"):
+            _fused(SMALL, step, *views, plan=plan, **other)
+
+
+@kernel_test
+def test_refuses_other_plans_and_types():
+    """Plans of other heads or tokens, and other dtypes than bf16."""
+    step, cache = _Step(SMALL, [(7, 7)]), _cache(SMALL)[1:]
+    plans = [step.plan((*heads, *SMALL[3:])) for heads in ((8, 8, 64), (4, 2, 64))]
+    plans += [step.plan((8, 2, 32, *SMALL[3:])), _Step(SMALL, [(6, 6)]).plan(SMALL)]
+    for other in plans:
+        with pytest.raises(ValueError, match="don't match"):
+            _fused(SMALL, step, *cache, plan=other)
+    for other in ({"x": step.x.float()}, {"cos_sin": _weights(SMALL)[2].float()}):
+        with pytest.raises(ValueError, match="takes bf16"):
+            _fused(SMALL, step, *cache, **other)
+
+
+@kernel_test
+def test_no_rows():
+    """A step without tokens gives an empty result."""
+    step = _Step(SMALL, [(7, 7)])
+    step.x, step.positions, step.slots = step.x[:0], step.positions[:0], step.slots[:0]
+    step.requests, step.starts, step.lengths = [], step.starts[:1], step.lengths[:0]
+    assert _fused(SMALL, step, *_cache(SMALL)[1:]).shape == (0, SMALL[4])
+
+
+def test_caches_the_block_takes():
+    """One tensor with K's rows, then V's, in blocks that the kernel walks whole; None
+    for anything else."""
+    pytest.importorskip("helion_mlir_backend")
+    from helion_mlir_cpu_utils.vllm_attn_block import cache_rows
+
+    def caches(bs, d=64, rows=0, dtype=torch.bfloat16):
+        whole = torch.zeros(3, 2, 2 * bs + rows, d, dtype=dtype)
+        return whole[:, :, :bs], whole[:, :, bs : 2 * bs]
+
+    rows, k_row, v_row = cache_rows(*caches(32))
+    assert (rows.shape, k_row, v_row) == ((6, 64, 64), 0, 16)
+    assert cache_rows(*caches(512)) is not None
+    key, value = caches(32)
+    for other in (
+        caches(1024),  # walked in sub-blocks
+        caches(40),
+        caches(32, d=48),
+        caches(32, rows=1),  # an odd row count
+        caches(32, dtype=torch.float32),
+        (key, value.clone()),
+        (key.contiguous(), value.contiguous()),
+        (key, value[..., :32]),
+    ):
+        assert cache_rows(*other) is None
+
+
+@kernel_test
+def test_the_priming_call_stays_in_its_buffers():
+    """The rows that the priming call's items write, with one KV head."""
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    heads, kv_heads, d, *_, bs = shape = ONE_KV_HEAD
+    cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
+    cos_sin, block = _weights(shape)[2:]
+    key = (ab.row_tiles(1), cache.shape, cos_sin.shape, bs, k_row, v_row, 16, 0.1)
+    _, _, prime, bound, *_ = block.form(key, cos_sin, cache)
+    order, obuf = prime[12], prime[13]
+    rows = 16 * heads // kv_heads  # per item and KV head
+    assert order[:, 1].max() < kv_heads
+    last = (order[:, 0] * kv_heads + order[:, 1]).max() * rows + rows
+    assert last <= obuf.shape[0]
+
+
+def test_refuses_at_construction():
+    pytest.importorskip("helion_mlir_backend")
+    from helion_mlir_cpu_utils.vllm_attn_block import FusedAttention
+
+    qkv = torch.zeros(12 * 64, 256, dtype=torch.bfloat16)
+    o = torch.zeros(256, 8 * 64, dtype=torch.bfloat16)
+    for bad in (
+        (qkv.float(), o, 8, 2, 64),
+        (qkv[:-32], o, 8, 2, 64),
+        (qkv, o[:-1], 8, 2, 64),
+        (qkv, o[:, :-64], 8, 2, 64),
+    ):
+        with pytest.raises(ValueError, match="FusedAttention"):
+            FusedAttention(*bad)
+
+
+def test_few_compiles_for_any_prompt():
+    """Four row tilings serve every row count."""
+    pytest.importorskip("helion_mlir_backend")
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    made = {ab.row_tiles(m) for m in range(1, 8193)}
+    assert made == {*ab._FEW, ab._MANY, ab._SPLIT}
+
+
+@kernel_test
+@pytest.mark.parametrize("rows,q_tile", [(1, 1), (514, 16), (2048, 16)])
+@pytest.mark.parametrize("shape", [SMALL, NARROW_HEADS, LLAMA], ids=str)
+def test_every_product_reaches_amx(shape, rows, q_tile):
+    """qkv, scores, values and o, in the decode and the prompt forms, for heads
+    wider than a KV block, narrower and equal; and all five phases run in parallel.
+    One off AMX or on one thread gives the same values within rounding, only many
+    times slower."""
+    from test_helion_mlir_cpu_models import _amx_contractions
+
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    _, _, cos_sin, block = _weights(shape)
+    cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
+    key = (ab.row_tiles(rows), cache.shape, cos_sin.shape, shape[5], k_row, v_row)
+    _, kernel, prime, bound, *_ = block.form((*key, q_tile, 0.1), cos_sin, cache)
+    assert_parallel(kernel, (*prime, *bound), 5)
+    on_amx, left = _amx_contractions(kernel, (*prime, *bound))
+    assert left == 0
+    assert on_amx >= 4

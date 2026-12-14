@@ -1,0 +1,793 @@
+"""Llama's attention block as one kernel: the query/key/value projection, the
+rotary embedding of q and k, the write of k and v into vLLM's paged KV cache, paged
+attention and the output projection (:class:`FusedAttention`).
+
+The projection's columns are permuted at packing into *blocks* of 32: 16
+elements ``i`` of a head's first half, then their rotary partners ``i +
+head_dim / 2``. Any run of blocks is closed under the rotation, so a thread may
+have any multiple of 32 columns (for Llama-3.1-8B's 6144 on 64 threads, one panel
+of 96), whatever the head size. Keys and values are spread over the panels, so the
+threads share the cache's scattered stores.
+
+The rows run in tiles of a few fixed heights, so a few compiles serve every row
+count. A thread has whole panels with all their rows, except in long prompts, where
+two threads share the rows of two panels (:data:`_SPLIT`).
+"""
+
+from __future__ import annotations
+
+import functools
+import threading
+from typing import TYPE_CHECKING
+from typing import NamedTuple
+
+import helion
+import helion.language as hl
+from helion_mlir_backend import output_pool
+import torch
+
+from .kernels import omp_threads
+from .matmul import _OUT_CHECK_WARNINGS
+from .matmul import BLOCK_K
+from .matmul import BLOCK_M
+from .matmul import BLOCK_N
+from .matmul import pack_b_vnni_t
+from .vllm_paged_attention import _FIELDS
+from .vllm_paged_attention import _QE
+from .vllm_paged_attention import ON_CLEAR
+from .vllm_paged_attention import WRITE_GROUP
+from .vllm_paged_attention import AttentionPlan
+from .vllm_paged_attention import _exp_bf16
+from .vllm_paged_attention import _masked_scores
+from .vllm_paged_attention import _phase2_tokens
+from .vllm_paged_attention import _plan_items
+from .vllm_paged_attention import _rescaled
+from .vllm_paged_attention import _row_stride
+from .vllm_paged_attention import _scratch
+from .vllm_paged_attention import _vnni_cache
+from .vllm_paged_attention import _vnni_views
+from .vllm_paged_attention import check_slots
+from .vllm_prepared import PRIME_ROWS
+from .vllm_prepared import REFUSED
+from .vllm_prepared import Entry
+from .vllm_prepared import Prepared
+from .vllm_prepared import as_dense
+from .vllm_prepared import check_index_range
+from .vllm_prepared import require
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+# Elements of a half head per column block: one 64-byte vector of f32.
+_HALF = BLOCK_N // 2
+# What a column block holds.
+_Q, _K, _V = 0, 1, 2
+
+
+def _attention_block(
+    x3: Tensor,
+    stage: Tensor,
+    weight: Tensor,
+    dest: Tensor,
+    positions: Tensor,
+    cos_sin: Tensor,
+    slots: Tensor,
+    cache: Tensor,
+    q: Tensor,
+    bt: Tensor,
+    work: Tensor,
+    tok: Tensor,
+    order: Tensor,
+    obuf: Tensor,
+    mbuf: Tensor,
+    lbuf: Tensor,
+    qsl: Tensor,
+    seqs: Tensor,
+    out: Tensor,
+    o_weight: Tensor,
+    block: hl.constexpr,
+    half: hl.constexpr,
+    heads: hl.constexpr,
+    kv_heads: hl.constexpr,
+    group: hl.constexpr,
+    k_row: hl.constexpr,
+    v_row: hl.constexpr,
+    slots_end: hl.constexpr,
+    q_tile: hl.constexpr,
+    stride: hl.constexpr,
+    scale: hl.constexpr,
+) -> Tensor:
+    """The phases, a barrier after each:
+
+    1. the projection of ``x3`` ``[M, K/2, 2]`` with ``weight`` ``[N/P, K/2, P, 2]``
+       (columns in blocks, see the module docstring), rounded to bf16 into
+       ``stage`` ``[M, N/P, P]``;
+    2. on the same thread, per block its rotation and store: queries into ``q``
+       ``[M * HQ, D]``, keys and values into the KV cache. ``dest`` ``[N/32, 3]`` has
+       a block's kind (0 q, 1 k, 2 v), head and 16 elements of the half head;
+       ``cos_sin`` is ``[L, 2, half/16, 8, 2]``, read at ``positions``. ``cache``
+       ``[NB * HK, rows, 2 * block]`` (:func:`cache_rows`) holds a cache block's K
+       (``[D/2, block, 2]``) from row ``k_row`` and its V (``[block/2, D, 2]``) from
+       row ``v_row`` of rows of ``2 * D``. ``slots`` ``[M]``: negative
+       or past ``slots_end``: not stored. 16 tokens on consecutive slots from a
+       multiple of 16 (a prompt's) go as whole lines, others one by one;
+    3. the attention's work items, as
+       :func:`~.vllm_paged_attention._paged_attention` runs them (``bt``, ``work``,
+       ``tok``, ``order``, ``obuf``, ``mbuf``, ``lbuf``, ``qsl`` and ``seqs`` are its
+       arguments), into ``out`` ``[M, HK, HQ/HK * D]``;
+    4. the tokens whose KV blocks were split over items, or of a partial tile;
+    5. ``out`` projected with ``o_weight`` ``[N_o/P_o, HQ * D / 2, P_o, 2]``: the
+       result ``[M, N_o/P_o, P_o]``."""
+    m, k_pairs, _ = x3.shape
+    k_pairs = hl.specialize(k_pairs)
+    hl.specialize(x3.size(2))
+    panels = hl.specialize(weight.size(0))
+    hl.specialize(weight.size(1))
+    panel = hl.specialize(weight.size(2))
+    hl.specialize(weight.size(3))
+    hl.specialize(stage.size(1))
+    hl.specialize(stage.size(2))
+    hl.specialize(dest.size(0))
+    hl.specialize(dest.size(1))
+    hl.specialize(cos_sin.size(0))
+    hl.specialize(cos_sin.size(1))
+    hl.specialize(cos_sin.size(2))
+    hl.specialize(cos_sin.size(3))
+    hl.specialize(cos_sin.size(4))
+    hl.specialize(cache.size(0))
+    hl.specialize(cache.size(1))
+    hl.specialize(cache.size(2))
+    hl.specialize(q.size(1))
+    hl.specialize(work.size(1))
+    hl.specialize(tok.size(1))
+    hl.specialize(order.size(1))
+    hl.specialize(obuf.size(1))
+    hl.specialize(out.size(1))
+    hl.specialize(out.size(2))
+    o_panels = hl.specialize(o_weight.size(0))
+    o_pairs = hl.specialize(o_weight.size(1))
+    o_panel = hl.specialize(o_weight.size(2))
+    hl.specialize(o_weight.size(3))
+    # These views are of buffers the kernel writes: read them only in a phase after
+    # the writing one, past a barrier. Without one between, the kernel is refused.
+    # The stage as blocks of pairs of elements (written as whole panels: a product
+    # stored through a reshape of a partial tile loses AMX).
+    parts = stage.view(stage.size(0), stage.size(1), stage.size(2) // 32, 2, 8, 2)
+    # The cache as rows of V (``cache`` has K's: reading either through rows of
+    # another length would take its product off AMX).
+    values = cache.view(
+        cache.size(0),
+        cache.size(1) * cache.size(2) // (2 * q.size(1)),
+        2 * q.size(1),
+    )
+    # The attention's output as the last projection's K pairs.
+    out3 = out.view(out.size(0), out.size(1) * out.size(2) // 2, 2)
+    result = output_pool.empty((m, o_panels, o_panel), dtype=x3.dtype, device=x3.device)
+    # (Host names for the loops' bounds: an expression keeps calls off the native path.)
+    staged, attended = stage.size(0), out.size(0)
+    for tg, tm in hl.tile([panels, m]):
+        for tp in hl.tile(tg.begin, tg.end, block_size=1):
+            acc = hl.zeros([tm, tp, panel], dtype=torch.float32)
+            for tk in hl.tile(k_pairs):
+                acc = acc + torch.einsum(
+                    "mcv,bcnv->mbn", x3[tm, tk, :], weight[tp, tk, :, :]
+                )
+            stage[tm, tp, :] = acc.to(stage.dtype)
+    # The same tiles again: a thread finds its part of the stage in its cache.
+    hl.barrier()
+    for th, tr in hl.tile([panels, staged]):
+        for pp in hl.grid(th.begin, th.end):
+            for j in hl.grid(panel // 32):
+                what = dest[pp * (panel // 32) + j, 0]
+                head = dest[pp * (panel // 32) + j, 1]
+                part = dest[pp * (panel // 32) + j, 2]
+                if what == 0:
+                    for t in hl.grid(tr.begin, tr.end):
+                        p = positions[t]
+                        p = torch.where((p >= 0) & (p < cos_sin.size(0)), p, 0)
+                        cos = cos_sin[p, 0, part, :, :].to(torch.float32).reshape(16)
+                        sin = cos_sin[p, 1, part, :, :].to(torch.float32).reshape(16)
+                        q1 = parts[t, pp, j, 0, :, :].to(torch.float32).reshape(16)
+                        q2 = parts[t, pp, j, 1, :, :].to(torch.float32).reshape(16)
+                        q[t * heads + head, part * 16 + hl.arange(16)] = (
+                            q1 * cos - q2 * sin
+                        ).to(q.dtype)
+                        q[t * heads + head, half + part * 16 + hl.arange(16)] = (
+                            q2 * cos + q1 * sin
+                        ).to(q.dtype)
+                else:
+                    for ts in hl.tile(tr.begin, tr.end, block_size=16):
+                        # (Rows past the last repeat it: not consecutive.)
+                        rows = torch.clamp(ts.begin + hl.arange(16), max=ts.end - 1)
+                        sl = slots[rows]
+                        s0 = slots[ts.begin]
+                        gap = torch.amax(torch.abs(sl - s0 - hl.arange(16)))
+                        if (s0 >= 0) & (s0 < slots_end) & (s0 % 16 == 0) & (gap == 0):
+                            b = s0 // block
+                            r = s0 % block
+                            rs = ts.begin + hl.arange(16)
+                            if what == 1:
+                                ps = positions[rs]
+                                ps = torch.where(
+                                    (ps >= 0) & (ps < cos_sin.size(0)), ps, 0
+                                )
+                                kat = k_row + part * 8
+                                klanes = 2 * r + hl.arange(32)
+                                # A row of the block per pair of elements.
+                                for c in hl.grid(8):
+                                    cs = cos_sin[ps, 0, part, c, :].to(torch.float32)
+                                    sn = cos_sin[ps, 1, part, c, :].to(torch.float32)
+                                    f1 = parts[rs, pp, j, 0, c, :].to(torch.float32)
+                                    f2 = parts[rs, pp, j, 1, c, :].to(torch.float32)
+                                    k1 = (f1 * cs - f2 * sn).to(cache.dtype)
+                                    k2 = (f2 * cs + f1 * sn).to(cache.dtype)
+                                    kr = kat + c
+                                    cache[b * kv_heads + head, kr, klanes] = k1.reshape(
+                                        32
+                                    )
+                                    kr2 = kr + half // 2
+                                    cache[b * kv_heads + head, kr2, klanes] = (
+                                        k2.reshape(32)
+                                    )
+                            else:
+                                # A row of the block per pair of tokens.
+                                vat = (v_row + r // 2) * 4 * half + 32 * part
+                                for e in hl.grid(8):
+                                    two = ts.begin + e * 2 + hl.arange(2)
+                                    v1 = parts[two, pp, j, 0, :, :].reshape(2, 16)
+                                    v2 = parts[two, pp, j, 1, :, :].reshape(2, 16)
+                                    lo = vat + e * 4 * half
+                                    hi = lo + 2 * half
+                                    run = hl.arange(32)
+                                    cache[
+                                        b * kv_heads + head,
+                                        lo // (2 * block),
+                                        lo % (2 * block) + run,
+                                    ] = v1.permute(1, 0).reshape(32)
+                                    cache[
+                                        b * kv_heads + head,
+                                        hi // (2 * block),
+                                        hi % (2 * block) + run,
+                                    ] = v2.permute(1, 0).reshape(32)
+                        else:
+                            for tt in hl.grid(ts.begin, ts.end):
+                                si = slots[tt]
+                                if (si >= 0) & (si < slots_end):
+                                    bk = si // block
+                                    rt = si % block
+                                    if what == 1:
+                                        pt = positions[tt]
+                                        pt = torch.where(
+                                            (pt >= 0) & (pt < cos_sin.size(0)), pt, 0
+                                        )
+                                        # K's pairs of elements lie a block's row apart.
+                                        for u in hl.grid(8):
+                                            ct = cos_sin[pt, 0, part, u, :].to(
+                                                torch.float32
+                                            )
+                                            st = cos_sin[pt, 1, part, u, :].to(
+                                                torch.float32
+                                            )
+                                            g1 = parts[tt, pp, j, 0, u, :].to(
+                                                torch.float32
+                                            )
+                                            g2 = parts[tt, pp, j, 1, u, :].to(
+                                                torch.float32
+                                            )
+                                            line = k_row + part * 8 + u
+                                            lane = 2 * rt + hl.arange(2)
+                                            cache[bk * kv_heads + head, line, lane] = (
+                                                g1 * ct - g2 * st
+                                            ).to(cache.dtype)
+                                            cache[
+                                                bk * kv_heads + head,
+                                                line + half // 2,
+                                                lane,
+                                            ] = (g2 * ct + g1 * st).to(cache.dtype)
+                                    else:
+                                        w1 = (
+                                            (v_row + rt // 2) * 4 * half
+                                            + 32 * part
+                                            + rt % 2
+                                        )
+                                        w2 = w1 + 2 * half
+                                        every = 2 * hl.arange(16)
+                                        own = bk * kv_heads + head
+                                        cache[
+                                            own,
+                                            w1 // (2 * block),
+                                            w1 % (2 * block) + every,
+                                        ] = parts[tt, pp, j, 0, :, :].reshape(16)
+                                        cache[
+                                            own,
+                                            w2 // (2 * block),
+                                            w2 % (2 * block) + every,
+                                        ] = parts[tt, pp, j, 1, :, :].reshape(16)
+    hl.barrier()
+    for g in hl.grid(order.size(0)):
+        w = order[g, 0]
+        hk = order[g, 1]
+        req = work[w, 0]
+        qb = work[w, 1]
+        qe = work[w, 2]
+        kvl = seqs[req]
+        p0 = kvl - qsl[req + 1] + qb
+        kb0 = work[w, 5]
+        kb1 = work[w, 6]
+        lo = work[w, 7]
+        hi = work[w, 8]
+        # (Rows past the item's tokens repeat its last: finite, never stored.)
+        tokens = torch.minimum(qb + hl.arange(q_tile), qe - 1)
+        ri = hl.arange(q_tile * group)
+        each = torch.minimum(qb + ri // group, qe - 1)
+        qt = q[each * heads + hk * group + ri % group, :]
+        qpos = p0 + ri // group
+        top = hl.full([q_tile * group], -3.4028234663852886e38, dtype=torch.float32)
+        total = hl.zeros([q_tile * group], dtype=torch.float32)
+        acc = hl.zeros([q_tile * group, 2 * half], dtype=torch.float32)
+        for j in hl.grid(kb0, kb1):
+            blk = bt[req, j] * kv_heads + hk
+            kp = cache[blk, k_row : k_row + half, :].reshape(half, block, 2)
+            vp = values[blk, v_row : v_row + block // 2, :].reshape(
+                block // 2, 2 * half, 2
+            )
+            s = hl.zeros([q_tile * group, block], dtype=torch.float32)
+            s = s + torch.einsum("mcv,cnv->mn", qt.reshape(qt.size(0), half, 2), kp)
+            kpos = j * block + hl.arange(block)
+            s = _masked_scores(s * scale, kpos, qpos, lo, hi, kvl)
+            maxima = torch.amax(s, dim=-1)
+            # At every new maximum, as in _paged_attention. (Not "> 0": a NaN row
+            # must open this too.)
+            if torch.logical_not(torch.amax(maxima - top) <= 0.0):
+                scaled = _rescaled(top, maxima, total, acc)
+                top = scaled[0]
+                total = scaled[1]
+                acc = scaled[2]
+            p = _exp_bf16(s - top[:, None])
+            p3 = p.to(q.dtype).reshape(q_tile * group, block // 2, 2)
+            acc = acc + torch.einsum("mcv,cnv->mn", p3, vp)
+            total = total + p.sum(-1)
+        mean = acc / (total[:, None] + 1.0e-37)
+        if work[w, 9] == 1:
+            out[tokens, hk, :] = mean.reshape(q_tile, 2 * group * half).to(out.dtype)
+        else:
+            pr = (w * kv_heads + hk) * stride + ri
+            obuf[pr, :] = mean
+            mbuf[pr] = top
+            lbuf[pr] = total
+    hl.barrier()
+    # Tokens whose blocks were split over items, or of a part of a query tile.
+    for e, kh in hl.grid([tok.size(0), kv_heads]):
+        w0 = tok[e, 0]
+        ns = tok[e, 2]
+        token = work[w0, 1] + tok[e, 1]
+        r0 = tok[e, 1] * group + hl.arange(group)
+        if ns == 1:
+            one = obuf[(w0 * kv_heads + kh) * stride + r0, :]
+            out[token, kh, :] = one.reshape(2 * group * half).to(out.dtype)
+        elif ns > 1:
+            mx = mbuf[(w0 * kv_heads + kh) * stride + r0]
+            for s1 in hl.grid(1, ns):
+                mx = torch.maximum(mx, mbuf[((w0 + s1) * kv_heads + kh) * stride + r0])
+            num = hl.zeros([group, 2 * half], dtype=torch.float32)
+            den = hl.zeros([group], dtype=torch.float32)
+            for s2 in hl.grid(ns):
+                at = ((w0 + s2) * kv_heads + kh) * stride + r0
+                wgt = lbuf[at] * torch.exp(mbuf[at] - mx)
+                num = num + obuf[at, :] * wgt[:, None]
+                den = den + wgt
+            both = num / (den[:, None] + 1.0e-37)
+            out[token, kh, :] = both.reshape(2 * group * half).to(out.dtype)
+    hl.barrier()
+    for tw, tn in hl.tile([o_panels, attended]):
+        for tq in hl.tile(tw.begin, tw.end, block_size=1):
+            oacc = hl.zeros([tn, tq, o_panel], dtype=torch.float32)
+            for tc in hl.tile(o_pairs):
+                oacc = oacc + torch.einsum(
+                    "mcv,bcnv->mbn", out3[tn, tc, :], o_weight[tq, tc, :, :]
+                )
+            result[tn, tq, :] = oacc.to(result.dtype)
+    return result
+
+
+class GemmTiles(NamedTuple):
+    """Columns per panel, panels and rows per tile, and K pairs per chunk."""
+
+    panel: int
+    panels: int
+    tile_m: int
+    k_chunk: int
+
+
+class RowTiles(NamedTuple):
+    """What a call's row count changes in its compile: rows per tile, and over how
+    many threads a panel's rows are split (each then has as many panels)."""
+
+    tile_m: int
+    split: int
+
+
+# Up to 16 and 32 rows one tile of all rows (a tile register of rows or two, the
+# rest padded), then tiles of a fixed height. From _SPLIT_ROWS two threads share
+# the rows of two panels: each reads half the activation, which other threads have
+# just written, for a second reading of the panels.
+_FEW = (RowTiles(BLOCK_M // 2, 1), RowTiles(BLOCK_M, 1))
+_MANY = RowTiles(128, 1)
+_SPLIT = RowTiles(64, 2)
+_SPLIT_ROWS = 1024
+
+
+def row_tiles(rows: int) -> RowTiles:
+    for few in _FEW:
+        if rows <= few.tile_m:
+            return few
+    return _MANY if rows < _SPLIT_ROWS else _SPLIT
+
+
+def panel_columns(n: int) -> int:
+    """Columns of the packed panels of a projection to ``n`` columns: the widest
+    with which the threads finish soonest."""
+    threads = omp_threads()
+    panels = [p for p in range(BLOCK_N, 512 + 1, BLOCK_N) if n % p == 0]
+    finish = {p: -(-(n // p) // threads) * p for p in panels}
+    return max(p for p in panels if finish[p] == min(finish.values()))
+
+
+def gemm_tiles(rows: RowTiles, k: int, n: int, panel: int) -> GemmTiles:
+    """The tiles of a projection to ``n`` columns packed in panels of ``panel``, the
+    same for every row count. Few rows take short chunks of K."""
+    # (An odd number of panels can't be shared in pairs.)
+    split = rows.split if n // panel % rows.split == 0 else 1
+    chunk = _k_chunk(k // 2, 64 if rows in _FEW else 2048)
+    return GemmTiles(panel, split, rows.tile_m, chunk)
+
+
+def _k_chunk(pairs: int, most: int) -> int:
+    """The largest divisor of ``pairs`` up to ``most`` that is a multiple of an AMX
+    step."""
+    step = BLOCK_K // 2
+    return next(
+        c for c in range(min(most, pairs) // step * step, 0, -step) if pairs % c == 0
+    )
+
+
+@functools.cache
+def _block_kernel(qkv: GemmTiles, o: GemmTiles) -> helion.Kernel:
+    stage = (qkv.panels, qkv.tile_m)
+    # The rotation's rows go one by one or in groups of 16, so any tile does that gives
+    # a thread its part of the stage. It mustn't be as tall as a store's index is long
+    # (a cache line's 32 elements): the backend would take one for the other.
+    again = (qkv.panels, 2 * BLOCK_M if qkv.tile_m == BLOCK_M else qkv.tile_m)
+    sizes = [*stage, qkv.k_chunk, *again, o.panels, o.tile_m, o.k_chunk]
+    return helion.kernel(
+        _attention_block,
+        backend="mlir",
+        static_shapes=False,
+        config=helion.Config(block_sizes=sizes),
+        ignore_warnings=_OUT_CHECK_WARNINGS,
+    )
+
+
+def column_blocks(
+    q_heads: int, kv_heads: int, head_dim: int
+) -> list[tuple[int, int, int]]:
+    """``(what, head, part)`` of each block of 32 columns, in packing order:
+    the k and v blocks spread evenly between the q blocks."""
+    parts = head_dim // BLOCK_N
+    q = [(_Q, h, c) for h in range(q_heads) for c in range(parts)]
+    kv = [(w, h, c) for w in (_K, _V) for h in range(kv_heads) for c in range(parts)]
+    keyed = [((i + 1) / len(q), 0, b) for i, b in enumerate(q)]
+    keyed += [((i + 1) / len(kv), 1, b) for i, b in enumerate(kv)]
+    return [b for _, _, b in sorted(keyed)]
+
+
+class _Buffer:
+    """A bf16 buffer reused by every layer's call (under the block's lock)."""
+
+    def __init__(self) -> None:
+        self._flat: Tensor | None = None
+        self._views: dict[tuple[int, int], Tensor] = {}
+
+    def get(self, rows: int, cols: int) -> Tensor:
+        view = self._views.get((rows, cols))
+        if view is None:
+            size = rows * cols
+            if self._flat is None or self._flat.numel() < size:
+                with torch.inference_mode(False):  # written in and out of it
+                    self._flat = torch.zeros(
+                        1 << (size - 1).bit_length(), dtype=torch.bfloat16
+                    )
+                self._views.clear()
+            if len(self._views) >= 256:
+                self._views.clear()
+            view = self._views[rows, cols] = self._flat[:size].view(rows, cols)
+        return view
+
+    def clear(self) -> None:
+        self._flat = None
+        self._views.clear()
+
+
+def cache_rows(
+    key_cache: Tensor, value_cache: Tensor
+) -> tuple[Tensor, int, int] | None:
+    """The one tensor whose row windows the VNNI caches ``[NB, HK, BS, D]`` are, as
+    rows of ``2 BS`` elements per (block, KV head); the row where a block's K starts,
+    and the row of ``2 D`` elements where its V does. None for other caches, those
+    whose blocks are walked in sub-blocks (``SUB_BLOCK_MAX``) included."""
+    nb, hk, bs, d = key_cache.shape
+    if (
+        value_cache.shape != key_cache.shape
+        or value_cache.dtype != key_cache.dtype
+        or not _vnni_cache("amx", key_cache)
+        or bs % WRITE_GROUP
+        or d % BLOCK_N
+    ):
+        return None
+    views = _vnni_views(key_cache, value_cache)
+    if views is None:
+        return None
+    keys, values, k_row, v_row = views
+    if keys.data_ptr() != values.data_ptr() or keys.numel() != values.numel():
+        return None
+    return keys.view(nb * hk, -1, 2 * bs), k_row, v_row
+
+
+def _step_arrays(plan: AttentionPlan, block: int) -> tuple[Tensor, ...]:
+    """``work``, ``tok``, ``order``, ``obuf``, ``mbuf`` and ``lbuf`` of ``plan``'s
+    step (:func:`_attention_block`), made at its first layer."""
+    arrays = plan.buffers.get(("block_step", block))
+    if arrays is None:
+        with plan.lock:
+            if plan.buffers.get("block_size") != block:
+                _plan_items(plan, block)
+            arrays = plan.buffers["block_step", block] = (
+                plan.work,
+                _phase2_tokens(plan, False),
+                plan.buffers["order"],
+                *_scratch(plan),
+            )
+    return arrays
+
+
+# The phases' buffers, shared by the layers' blocks: one call at a time.
+_LOCK = threading.Lock()
+_STAGE = _Buffer()
+_QUERIES = _Buffer()
+_OUTPUTS = _Buffer()
+
+
+def _free_buffers() -> None:
+    with _LOCK:
+        for buffer in (_STAGE, _QUERIES, _OUTPUTS):
+            buffer.clear()
+
+
+ON_CLEAR.append(_free_buffers)
+# By tiles, sizes, the cache's layout and the query tile.
+_PREPARED = Prepared()
+
+
+class FusedAttention:
+    """Llama's attention block: ``qkv`` ``[(HQ + 2 HK) D, K]`` and ``o`` ``[N, HQ
+    D]`` (bf16, no bias) packed for :func:`_attention_block`. Weights it can't take
+    raise here (ValueError), not at a call.
+
+    All blocks share the buffers between the phases, which grow with the rows of the
+    longest step (a power of two) and stay until
+    :func:`~.vllm_paged_attention.clear_fast_paths`. A lock lets one call run at a
+    time. A step's plan also has buffers, which
+    :func:`~.vllm_paged_attention.attention_with_kv_cache` guards by another lock:
+    don't run the two at once with the same plan."""
+
+    def __init__(
+        self, qkv: Tensor, o: Tensor, q_heads: int, kv_heads: int, head_dim: int
+    ) -> None:
+        require(
+            qkv.dtype == o.dtype == torch.bfloat16
+            and qkv.dim() == o.dim() == 2
+            and qkv.shape[0] == (q_heads + 2 * kv_heads) * head_dim
+            and o.shape[1] == q_heads * head_dim
+            and q_heads > kv_heads
+            and q_heads % kv_heads == 0
+            and not (
+                head_dim % BLOCK_N or qkv.shape[1] % BLOCK_K or o.shape[0] % BLOCK_N
+            ),
+            "FusedAttention",
+            f"takes bf16 qkv [(HQ + 2 HK) D, K] and o [N, HQ D], D, K and N multiples "
+            f"of 32, HQ > HK; got {tuple(qkv.shape)} of {qkv.dtype}, {tuple(o.shape)} "
+            f"of {o.dtype}, {q_heads} and {kv_heads} heads of {head_dim}",
+        )
+        self.n, self.k = map(int, qkv.shape)
+        self.n_out, self.k_out = map(int, o.shape)
+        self.q_heads, self.kv_heads, self.head_dim = q_heads, kv_heads, head_dim
+        blocks = column_blocks(q_heads, kv_heads, head_dim)
+        first = {_Q: 0, _K: q_heads, _V: q_heads + kv_heads}
+        columns = [
+            (first[what] + head) * head_dim + part * _HALF + i + partner
+            for what, head, part in blocks
+            for partner in (0, head_dim // 2)
+            for i in range(_HALF)
+        ]
+        with torch.inference_mode(False):
+            self._dest = torch.tensor(blocks, dtype=torch.int32)
+            panel = panel_columns(self.n)
+            self._weight = pack_b_vnni_t(qkv.detach()[torch.tensor(columns)], panel)
+            self._o_weight = pack_b_vnni_t(o.detach(), panel_columns(self.n_out))
+        self._entries: dict[tuple, Entry] = {}
+
+    def form(self, key: tuple, cos_sin: Tensor, cache: Tensor) -> tuple:
+        """What a call's ``key`` compiles: the tiles, the kernel, arguments of
+        ``PRIME_ROWS`` rows that store nothing, the constants, the views of the
+        caller's tensors and the shapes past their rows."""
+        rows, _, _, block, k_row, v_row, q_tile, scale = key
+        heads, kv_heads, half = self.q_heads, self.kv_heads, self.head_dim // 2
+        group = heads // kv_heads
+        # (The panels the weights have: the threads may be others than at packing.)
+        qkv = gemm_tiles(rows, self.k, self.n, self._weight.shape[2])
+        o = gemm_tiles(rows, self.k_out, self.n_out, self._o_weight.shape[2])
+        x3 = (self.k // 2, 2)
+        stage = (self.n // qkv.panel, qkv.panel)
+        out = (kv_heads, self.k_out // kv_heads)
+        stride = _row_stride(q_tile * group)
+        partial = 2 * kv_heads * stride
+        i32 = {"dtype": torch.int32}
+        work = torch.zeros(2, _FIELDS, **i32)
+        work[:, _QE] = 1
+        prime = (
+            torch.zeros(PRIME_ROWS, *x3, dtype=torch.bfloat16),
+            torch.zeros(PRIME_ROWS, *stage, dtype=torch.bfloat16),
+            self._weight,
+            self._dest,
+            torch.zeros(PRIME_ROWS, dtype=torch.int64),
+            cos_sin.view(-1, 2, half // _HALF, _HALF // 2, 2),
+            torch.full((PRIME_ROWS,), -1, dtype=torch.int64),
+            cache,
+            torch.zeros(PRIME_ROWS * heads, 2 * half, dtype=torch.bfloat16),
+            torch.zeros(2, 2, **i32),
+            work,
+            torch.zeros(2, 3, **i32),
+            torch.tensor([[0, 0], [1, 0]], **i32),  # KV head 0: there may be one
+            torch.zeros(partial, 2 * half, dtype=torch.float32),
+            torch.zeros(partial, dtype=torch.float32),
+            torch.zeros(partial, dtype=torch.float32),
+            torch.zeros(3, **i32),
+            torch.zeros(2, **i32),
+            torch.zeros(PRIME_ROWS, *out, dtype=torch.bfloat16),
+            self._o_weight,
+        )
+        consts = (
+            *(block, half, heads, kv_heads, group, k_row, v_row),
+            cache.shape[0] // kv_heads * block,
+            *(q_tile, stride, scale),
+        )
+        views: list = [None] * len(prime)
+        views[0], views[1] = (-1, self.k), (-1, self.n)
+        views[5] = tuple(cos_sin.shape)
+        views[18] = (-1, self.k_out)
+        bound = tuple(hl.constexpr(c) for c in consts)
+        return (qkv, o), _block_kernel(qkv, o), prime, bound, views, (x3, stage, out)
+
+    def _check_types(self, *tensors: Tensor) -> None:
+        kinds = [t.dtype for t in tensors]
+        require(
+            all(kind == torch.bfloat16 for kind in kinds),
+            "FusedAttention",
+            f"takes bf16 x, cos_sin and cache, got {kinds}",
+        )
+
+    def _check_step(
+        self, plan: AttentionPlan, positions: Tensor, slots: Tensor, rows: int, end: int
+    ) -> None:
+        """Refuses positions from ``rows`` and slots from ``end`` on (the kernel
+        doesn't look: it reads position 0 and stores nothing for these)."""
+        check_index_range("positions", positions, rows, "FusedAttention")
+        check_slots("slots", slots, end, "FusedAttention")
+        plan.buffers["block_checked"] = (positions, slots, rows, end)
+
+    def _entry(self, key: tuple, cos_sin: Tensor, cache: Tensor) -> Entry:
+        with torch.inference_mode(False):
+            tiles, kernel, prime, bound, views, shapes = self.form(key, cos_sin, cache)
+            # The weights vary: every block of these sizes shares the entry.
+            entry = self._entries[key] = _PREPARED.prepare(
+                (tiles, self.k, self.n_out, self.q_heads, self.kv_heads, *key[1:]),
+                kernel,
+                prime,
+                bound,
+                views=views,
+                result_shape=(-1, self.n_out),
+                consts=shapes,
+            )
+        return entry
+
+    def __call__(
+        self,
+        x: Tensor,
+        positions: Tensor,
+        cos_sin: Tensor,
+        slots: Tensor,
+        cache: Tensor,
+        block: int,
+        k_row: int,
+        v_row: int,
+        block_table: Tensor,
+        query_start_loc: Tensor,
+        seq_lens: Tensor,
+        plan: AttentionPlan,
+        scale: float,
+    ) -> Tensor:
+        """The block of ``x`` ``[M, K]`` (bf16), a new ``[M, N]``; its keys and values
+        go to ``cache`` at ``slots`` ``[M]`` (int64; negative: not stored).
+        ``cache``, ``k_row``, ``v_row``: :func:`cache_rows`, of blocks of ``block``
+        tokens. ``cos_sin`` ``[L, D]`` (bf16) is read at ``positions`` ``[M]`` (int64).
+        ``plan`` is the step's scheduler metadata, made from ``query_start_loc`` and
+        ``seq_lens``; ``block_table`` (int32) has each request's blocks. Positions and
+        slots are checked at a step's first layer, and again where a layer has other
+        tensors, or a ``cos_sin`` or cache of another size."""
+        (m, k), table, stored = x.shape, cos_sin.shape, cache.shape
+        if not (
+            k == self.k
+            and positions.shape == slots.shape == (m,)
+            and plan.qshape == (m, self.q_heads, self.head_dim)
+            and plan.num_kv_heads == self.kv_heads
+            and table[1] == self.head_dim
+        ):
+            require(
+                False,
+                "FusedAttention",
+                f"shapes of x {tuple(x.shape)}, positions {tuple(positions.shape)}, "
+                f"slots {tuple(slots.shape)}, cos_sin {tuple(cos_sin.shape)} and a plan "
+                f"of [tokens, heads, head dim] {plan.qshape} and {plan.num_kv_heads} KV "
+                f"heads don't match a block of {self.q_heads} and {self.kv_heads} heads "
+                f"of {self.head_dim}",
+            )
+        if m == 0:
+            return torch.empty(0, self.n_out, dtype=torch.bfloat16)
+        rows, slots_end = table[0], stored[0] // self.kv_heads * block
+        checked = plan.buffers.get("block_checked")
+        if (
+            checked is None
+            or checked[0] is not positions
+            or checked[1] is not slots
+            or checked[2] != rows
+            or checked[3] != slots_end
+        ):
+            self._check_step(plan, positions, slots, rows, slots_end)
+        arrays = plan.buffers.get(("block_step", block)) or _step_arrays(plan, block)
+        key = (
+            *(row_tiles(m), stored, table, block, k_row, v_row),
+            *(plan.q_tile, scale),
+        )
+        entry = self._entries.get(key)
+        if entry is None:
+            self._check_types(x, cos_sin, cache)
+            entry = self._entry(key, cos_sin, cache)
+        x = as_dense(x)
+        with _LOCK:
+            args = [
+                x,
+                _STAGE.get(m, self.n),
+                self._weight,
+                self._dest,
+                positions,
+                cos_sin,
+                slots,
+                cache,
+                _QUERIES.get(m * self.q_heads, self.head_dim),
+                block_table,
+                *arrays,
+                query_start_loc,
+                seq_lens,
+                _OUTPUTS.get(m, self.k_out),
+                self._o_weight,
+            ]
+            result = entry.call(*args)
+            if result is REFUSED:  # (of other dtypes too)
+                self._check_types(x, cos_sin, cache)
+                x3, stage, out = entry.consts
+                args[0] = x.view(m, *x3)
+                args[1] = args[1].view(m, *stage)
+                args[5] = cos_sin.view(-1, 2, self.head_dim // BLOCK_N, _HALF // 2, 2)
+                args[18] = args[18].view(m, *out)
+                result = entry.kernel(*args, *entry.bound).view(m, self.n_out)
+        return result

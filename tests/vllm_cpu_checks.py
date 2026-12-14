@@ -13,6 +13,8 @@
 - ``first_max_order(x)``: per row, the ids in the order of the kernels'
   ``first_max`` (NaN first, then larger values, ties by lower id), for x
   without +inf next to a NaN.
+- ``assert_parallel(kernel, args, phases)``: the kernel's ``phases`` top-level
+  grids all run in parallel.
 - ``fresh_prepared(monkeypatch, module)``: the module's prepared-call
   registries and cached kernel factories replaced by empty ones for the
   test, e.g. to run its kernels in Helion's reference mode.
@@ -61,6 +63,14 @@ def in_threads(work, args) -> None:
         t.join()
     if errors:
         raise errors[0]
+
+
+def assert_parallel(kernel, args, phases: int) -> None:
+    """The backend lowers a grid whose iterations may share what they store to a
+    loop on one thread: the same values, only slower."""
+    from helion_mlir_backend import generate_mlir
+
+    assert str(generate_mlir(kernel, list(args))).count("scf.forall (") == phases
 
 
 def fresh_prepared(monkeypatch, module) -> None:
