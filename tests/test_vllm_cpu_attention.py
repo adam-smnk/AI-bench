@@ -1297,7 +1297,7 @@ def test_exp_makes_no_denormals():
     scores, and a normal number in between (a denormal costs a microcode assist
     per vector; the squarings before the last one are larger)."""
     pa = _pa()
-    near = torch.linspace(-8, 8, 100001)
+    near = torch.linspace(-8, 0, 100001)
     rel = pa._exp_bf16(near).double() / near.double().exp() - 1
     assert rel.abs().max() < 8e-4
     far = torch.linspace(-200, -8, 200001)
@@ -1305,3 +1305,38 @@ def test_exp_makes_no_denormals():
     out = pa._exp_bf16(far)
     assert (out[far < -73] == 0).all()
     assert (out[far >= -73] >= torch.finfo(torch.float32).tiny).all()
+
+
+def _errors_by_split(monkeypatch, seeds):
+    """Per seed, the largest error against f64 (relative to the largest output) of
+    decode steps whose items walk all 16 blocks of a request, and one block each."""
+    pa = _pa()
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    monkeypatch.setattr(pa, "SPLIT_MIN_BLOCKS", 1)
+    seq, errors = [(1, 2048)] * 4, []
+    for seed in seeds:
+        q, kc, vc, ql, kl, cu, kvl, bt = _case(
+            seq, (8, 2), 128, 128, torch.bfloat16, seed
+        )
+        q = q * 2  # peaked weights: a few of them carry a row
+        ref = _reference(q, kc, vc, ql, kl, bt, 128**-0.5)
+        pk, pv = _caches(pa, kc, vc, "amx")
+        row = []
+        for split, nsplit in ((False, 1), (True, 16)):
+            pa._DECODE_PLANS.clear()
+            md = pa.get_scheduler_metadata(
+                4, 8, 2, 128, kvl, q.dtype, cu, True, -1, "amx", split, block_size=128
+            )
+            assert md.nsplit == nsplit
+            out = _run(pa, q, pk, pv, cu, kvl, bt, "amx", split)
+            row.append(((out.double() - ref).abs().max() / ref.abs().max()).item())
+        errors.append(row)
+    return torch.tensor(errors)
+
+
+@kernel_test
+def test_error_does_not_grow_with_the_blocks_of_an_item(monkeypatch):
+    """Weights are rounded to bf16 against the row's running maximum: an item of
+    many blocks must be as accurate as items of one block."""
+    many, one = _errors_by_split(monkeypatch, range(8)).mean(0)
+    assert many < 1.2 * one

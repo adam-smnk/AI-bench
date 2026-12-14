@@ -47,9 +47,6 @@ from .vllm_prepared import IndexRangeError
 from .vllm_prepared import Prepared
 from .vllm_prepared import constant
 
-# Growth of a row maximum (in scaled logits) below which the stale maximum is
-# kept: exponentials stay below e^8, well within f32 and bf16 range.
-_RESCALE_THRESHOLD = 8.0  # (written as a literal in the kernels)
 # Bounds of a row's KV window relative to its position: "unbounded".
 _FAR = 1 << 30
 # Work item fields (int32): request, query tokens [begin, end), KV length, KV
@@ -80,9 +77,9 @@ def _dot_nn(a: Tensor, b: Tensor, vnni: bool) -> Tensor:
 
 
 def _exp_bf16(x: Tensor) -> Tensor:
-    """``exp(x)`` of f32 ``x <= _RESCALE_THRESHOLD`` at bf16's accuracy (the
-    weights are rounded to bf16 for the AMX dot anyway): a cubic in ``x / 64``,
-    squared six times; relative error below 8e-4 for ``|x| <= 8``. Exactly 0
+    """``exp(x)`` of f32 ``x <= 0`` at bf16's accuracy (the weights are rounded
+    to bf16 for the AMX dot anyway): a cubic in ``x / 64``, squared six times;
+    relative error below 8e-4 for ``x >= -8``. Exactly 0
     below -73, so masked scores weigh nothing, and no product on the way is
     ever denormal: x86 takes a slow microcode assist for each vector with one
     (a causal mask has them in most of a prompt's blocks)."""
@@ -362,10 +359,11 @@ def _paged_attention(
             )
             s = torch.where(ok, s, -3.4028234663852886e38)
             maxima = torch.amax(s, dim=-1)
-            # Not "> threshold": a NaN row must open this too.
-            # _RESCALE_THRESHOLD as a literal: a module float is a run-time scalar
-            # argument, which keeps the call off the native path.
-            if torch.logical_not(torch.amax(maxima - top) <= 8.0):
+            # At every new maximum, so a row's largest weight is exp(0) = 1, which
+            # bf16 holds exactly: against an older maximum it would be rounded, and
+            # the result's error grow with the blocks of an item.
+            # Not "> 0": a NaN row must open this too.
+            if torch.logical_not(torch.amax(maxima - top) <= 0.0):
                 new_top = torch.maximum(top, maxima)
                 alpha = torch.exp(top - new_top)
                 total = total * alpha
@@ -390,7 +388,9 @@ def _paged_attention(
             total = total + p.sum(-1)
         pr = (w * HK + hk) * stride + ri  # the item's rows of the partial results
         if not use_sink:
-            if work[w, 9] == 1:  # _DIRECT (a literal: see the rescale's)
+            # (_DIRECT as a literal: a module number is a run-time scalar argument,
+            # which keeps the call off the native path.)
+            if work[w, 9] == 1:
                 # A whole tile without KV splits: its rows stored as they are (rows
                 # idx of the output, as of the query; phase 2 skips its tokens).
                 # Only for a power-of-two row count (the plan's): Helion's Triton
