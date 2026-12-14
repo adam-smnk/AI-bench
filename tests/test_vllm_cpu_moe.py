@@ -153,9 +153,11 @@ def test_experts_without_tokens():
 @pytest.mark.parametrize("t", [1, 10])
 def test_expert_groups_for_fewer_entries_than_experts(t, monkeypatch):
     """Fewer entries than experts (4 or 40 of 64) take the (panel, group)
-    grid; it equals the (expert, panel) grid bit for bit."""
+    grid; it equals the (expert, panel) grid bit for bit. The grids are those
+    of 64 threads: with a few threads all experts are one group."""
     from helion_mlir_cpu_utils import vllm_moe as M
 
+    monkeypatch.setattr(M, "omp_threads", lambda: 64)
     moe, x, tw, tid, out = _run(t, 64, 1024, 512, 4)
     assert moe._forms[(t, 4)]._groups(M._PANEL_UP, moe.inter) > 1
     monkeypatch.setattr(M._Form, "_groups", lambda self, panel, n: 0)
