@@ -19,6 +19,7 @@ import threading
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 from vllm_cpu_checks import assert_close_max
 from vllm_cpu_checks import in_threads
 from vllm_cpu_checks import kernel_test
@@ -199,6 +200,39 @@ def test_bf16_weight_kept_only_packed(n, k):
         assert torch.equal(packed, linear_mod._pack_weight(weight, 1, panel))
     assert torch.equal(handle.unpacked_weight(), weight)
     assert not hasattr(handle, "weight")
+
+
+@kernel_test
+def test_large_inputs_are_kept_from_reuse(monkeypatch):
+    """Test a large input's memory outlives the caller's tensor until later
+    inputs exceed the limit, the oldest going first; a repeated input counts
+    once, and small or oversized inputs are not kept."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    size = 300 * 256 * 2  # bytes of the inputs kept below
+    kept = linear_mod._HeldInputs(min_bytes=size, max_bytes=2 * size)
+    monkeypatch.setattr(linear_mod, "_HELD_INPUTS", kept)
+    weight = _bf16(512, 256, seed=16)
+    handle = PrepackedLinear(weight)
+
+    def run(rows, seed, repeat=1):
+        x = _bf16(rows, 256, seed=seed).requires_grad_()
+        for _ in range(repeat):
+            _check(handle, x.detach(), weight, None)
+        return StorageWeakRef(x.untyped_storage())
+
+    first, second = run(300, 17, repeat=3), run(300, 18)
+    small, oversized = run(299, 19), run(700, 20)
+    assert not first.expired()
+    assert not second.expired()
+    assert small.expired()
+    assert oversized.expired()
+    assert kept._bytes == 2 * size
+    third = run(300, 21)
+    assert first.expired()
+    assert not second.expired()
+    assert not third.expired()
 
 
 @kernel_test

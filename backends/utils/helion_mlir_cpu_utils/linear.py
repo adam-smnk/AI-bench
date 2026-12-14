@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 import threading
 from typing import TYPE_CHECKING
@@ -392,6 +393,52 @@ class _Tiles(NamedTuple):
 _THREAD_STAGE_BYTES = 4 << 10
 
 
+class _HeldInputs:
+    """The memory of the last large inputs of :class:`PrepackedLinear`, kept from
+    reuse for a while.
+
+    Many threads read each row of ``x``, and the caches keep track of those
+    readers: whoever writes that memory next waits for all of them to give the
+    lines up, for the next kernel's output several times the cost of the write
+    itself. Allocators hand out the memory freed last, so without this the
+    next large output lands there. Once other data has pushed the lines out of
+    the caches, writing them costs the same as any memory.
+
+    Only storages are kept (no autograd graph), the last ones up to
+    ``max_bytes`` together: more would leave the last level cache to memory
+    nobody reads. What is lost on one write grows with its bytes, the cost of
+    keeping it does not, so inputs below ``min_bytes`` are left alone: the few
+    rows of a decode step."""
+
+    def __init__(self, min_bytes: int, max_bytes: int) -> None:
+        self.min_bytes, self.max_bytes = min_bytes, max_bytes
+        # By StorageImpl address (theirs while held): the storage and its size then.
+        self._held: OrderedDict[int, tuple[torch.UntypedStorage, int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def hold(self, x: Tensor) -> None:
+        storage = x.untyped_storage()
+        size = storage.nbytes()
+        if not self.min_bytes <= size <= self.max_bytes:
+            return
+        dropped = []  # freed after the lock
+        with self._lock:
+            key = storage._cdata
+            if key in self._held:
+                self._held.move_to_end(key)
+                return
+            self._held[key] = (storage, size)
+            self._bytes += size
+            while self._bytes > self.max_bytes:
+                _, (oldest, freed) = self._held.popitem(last=False)
+                self._bytes -= freed
+                dropped.append(oldest)
+
+
+_HELD_INPUTS = _HeldInputs(min_bytes=1 << 20, max_bytes=64 << 20)
+
+
 class PrepackedLinear:
     """A constant ``[N, K]`` weight packed for AMX, called as ``h(x, bias=None)``
     for ``x @ weight.T + bias``: the form of vLLM's ``create_onednn_mm`` handle
@@ -434,8 +481,10 @@ class PrepackedLinear:
     construction's pack until a bucket's width replaces it unused), a copy of
     a weight of another dtype than bf16, per tile config up to three prepared
     calls (no bias, a bias in place, a copied bias), and for an odd K a
-    staging buffer per prepared call of up to twice the largest M. The result is ``[M, N]``, fresh per
-    call (a view of ``[M, N_pad]`` for a ragged N)."""
+    staging buffer per prepared call of up to twice the largest M. All handles
+    together also keep the memory of their last large inputs from reuse
+    (:class:`_HeldInputs`). The result is ``[M, N]``, fresh per call (a view of
+    ``[M, N_pad]`` for a ragged N)."""
 
     def __init__(self, weight: Tensor) -> None:
         require(
@@ -624,6 +673,8 @@ class PrepackedLinear:
             return torch.empty(0, self.n, dtype=x.dtype, device=x.device)
         if x.stride() != self._dense:
             x = as_dense(x)
+        if m * self.k * 2 >= _HELD_INPUTS.min_bytes:
+            _HELD_INPUTS.hold(x)
         top = tile_rows(m)
         if bias is None:
             plain = self._plain.get(top)
