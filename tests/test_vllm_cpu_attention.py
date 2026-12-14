@@ -1267,3 +1267,18 @@ def test_attention_without_options_runs_natively():
     out = _run(pa, q, pk, pv, cu, kvl, bt, "amx", True)
     assert native_calls() > before
     _check(out, _reference(q, kc, vc, ql, kl, bt, 48**-0.5))
+
+
+def test_exp_makes_no_denormals():
+    """The weights' exp: 8e-4 of torch's where weights matter, 0 for masked
+    scores, and a normal number in between (a denormal costs a microcode assist
+    per vector; the squarings before the last one are larger)."""
+    pa = _pa()
+    near = torch.linspace(-8, 8, 100001)
+    rel = pa._exp_bf16(near).double() / near.double().exp() - 1
+    assert rel.abs().max() < 8e-4
+    far = torch.linspace(-200, -8, 200001)
+    far = torch.cat([far, torch.tensor([-3.4028234663852886e38, -73.0, -73.00001])])
+    out = pa._exp_bf16(far)
+    assert (out[far < -73] == 0).all()
+    assert (out[far >= -73] >= torch.finfo(torch.float32).tiny).all()

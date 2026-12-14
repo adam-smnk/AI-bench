@@ -81,16 +81,18 @@ def _dot_nn(a: Tensor, b: Tensor, vnni: bool) -> Tensor:
 def _exp_bf16(x: Tensor) -> Tensor:
     """``exp(x)`` of f32 ``x <= _RESCALE_THRESHOLD`` at bf16's accuracy (the
     weights are rounded to bf16 for the AMX dot anyway): a cubic in ``x / 64``,
-    squared six times; relative error below 8e-4 for ``|x| <= 8``. The clamp is
-    past where the 64th power underflows, so masked scores weigh nothing."""
-    y = torch.clamp(x, min=-96.0) * 0.015625
+    squared six times; relative error below 8e-4 for ``|x| <= 8``. Exactly 0
+    below -73, so masked scores weigh nothing, and no product on the way is
+    ever denormal: x86 takes a slow microcode assist for each vector with one
+    (a causal mask has them in most of a prompt's blocks)."""
+    y = torch.clamp(x, min=-73.0) * 0.015625
     p = 1.0 + y * (1.0 + y * (0.5 + y * (1.0 / 6.0)))
     p = p * p
     p = p * p
     p = p * p
     p = p * p
     p = p * p
-    return p * p
+    return torch.where(x < -73.0, 0.0, p * p)
 
 
 # Hand-picked configs (CPU, picked on a 2-socket EMR node):
