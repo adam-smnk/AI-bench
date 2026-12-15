@@ -551,19 +551,11 @@ def _k_chunk(pairs: int, most: int) -> int:
 
 
 @functools.cache
-def _block_kernel(
-    qkv: GemmTiles, o: GemmTiles, stores_kv: bool = True
-) -> helion.Kernel:
+def _block_kernel(qkv: GemmTiles, o: GemmTiles) -> helion.Kernel:
+    # The rotation's rows go one by one or in groups of 16, so the projection's tiles
+    # give a thread its part of the stage.
     stage = (qkv.panels, qkv.tile_m)
-    # The rotation's rows go one by one or in groups of 16, so any tile does that gives
-    # a thread its part of the stage. It mustn't be as tall as a store's index is long
-    # (a cache line's 32 elements; q's 16, which the KV store's loop over 16 rows
-    # tells apart): the backend would take one for the other. (A workaround: the
-    # backend stores next to partial tiles since its 75bd852. Drop it once the
-    # served forms' bits and timings are checked without it.)
-    alike = qkv.tile_m == BLOCK_M or (qkv.tile_m < BLOCK_M and not stores_kv)
-    again = (qkv.panels, 2 * BLOCK_M if alike else qkv.tile_m)
-    sizes = [*stage, qkv.k_chunk, *again, o.panels, o.tile_m, o.k_chunk]
+    sizes = [*stage, qkv.k_chunk, *stage, o.panels, o.tile_m, o.k_chunk]
     return helion.kernel(
         _attention_block,
         backend="mlir",
@@ -869,7 +861,7 @@ class FusedAttention:
             sums = (self.n // self.head_dim, self.head_dim // BLOCK_N)
             prime += (torch.zeros(PRIME_ROWS, *sums, dtype=torch.float32), *self._norm)
             views += [(-1, self.n // BLOCK_N), None, None]
-        kernel = _block_kernel(qkv, o, self._stores_kv)
+        kernel = _block_kernel(qkv, o)
         return (qkv, o), kernel, prime, bound, views, (x3, stage, out)
 
     def _check_types(self, *tensors: Tensor) -> None:
