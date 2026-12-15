@@ -6,9 +6,9 @@ import helion_mlir_backend  # noqa: F401
 import torch
 import torch.nn as nn
 
-# Growth of a row maximum (in scaled logits) below which the stale maximum is
-# kept: exponentials stay below e^8, well within f32 and bf16 range.
-_RESCALE_THRESHOLD = 8.0
+# Rescale once a row maximum (in scaled logits) has grown by this much; larger
+# values left the error well above torch's own bf16 operator's.
+_RESCALE_THRESHOLD = 2.0
 
 # A partial key tile's padded lanes score 0, so a row whose real scores are all far
 # below 0 gives them ``exp(0 - top)``: inf, and the V padding's zeros then make it
