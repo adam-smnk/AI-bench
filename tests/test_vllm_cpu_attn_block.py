@@ -542,6 +542,41 @@ def test_served_steps_without_a_norm_run_natively():
 
 
 @kernel_test
+def test_24_decodes_at_llama_sizes():
+    """Regression: Llama-3.1-8B's block on 64 threads, a decode step of 24 rows
+    (one token for each of 24 sequences): tiles of 32 rows, one panel of 96 and of
+    64 columns, K in chunks of 64 pairs. Its rotation's loop had the stage's row
+    tile, as long as a cache store's 32 lanes, and the KV store didn't lower. Runs
+    natively after its first call; output and whole cache bit for bit the separate
+    kernels'."""
+    import os
+    import unittest.mock
+
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    qkv, o, *_ = _weights(LLAMA)
+    with unittest.mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "64"}):
+        block = ab.FusedAttention(qkv, o, *LLAMA[:3])
+    step = _Step(LLAMA, [(1, 5 + 10 * i) for i in range(24)])
+    fused, *views = _cache(LLAMA)
+    separate, *others = _cache(LLAMA)
+    out = _fused(LLAMA, step, *views, block=block)
+    assert torch.equal(out, _separate(LLAMA, step, *others))
+    assert torch.equal(fused, separate)
+    ((rows, *_),) = block._entries
+    assert rows == ab.RowTiles(32, 1)
+    assert ab.gemm_tiles(rows, 4096, 6144, 96) == ab.GemmTiles(96, 1, 32, 64)
+    assert ab.gemm_tiles(rows, 4096, 4096, 64) == ab.GemmTiles(64, 1, 32, 64)
+    assert block._weight.shape[2] == 96 and block._o_weight.shape[2] == 64
+
+    def work():
+        again = _fused(LLAMA, step, *_cache(LLAMA)[1:], block=block)
+        assert torch.equal(again, out)
+
+    assert_native(ab._PREPARED, work, 1)
+
+
+@kernel_test
 def test_negative_slots_are_not_written():
     """Tokens without a slot leave the cache alone, inside a whole group too."""
     shape = SMALL
