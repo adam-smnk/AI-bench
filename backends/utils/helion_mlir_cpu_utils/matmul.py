@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import functools
+import math
 import os
 import sys
 import threading
@@ -2503,6 +2504,34 @@ def _k_whole(k: int, panel: int) -> bool:
     while the two panels stay within 3/4 of L2, where they stay for the thread's
     row tiles."""
     return 2 * panel * k * 2 <= 3 * _L2_BYTES // 4
+
+
+def paired_panel_rows(
+    m: int, n: int, k: int, panel: int, threads: int | None = None
+) -> int | None:
+    """Rows of tiles of two ``panel``-column panels of a product to ``n``
+    columns over ``k`` (even) columns of ``m`` rows of x, where every one of
+    ``threads`` (default: OpenMP's) has two or more panels of all rows;
+    ``None`` elsewhere.
+
+    A thread with all rows per tile reads all of x once per panel. Tiles of
+    two panels read it once per two, and with K whole (:func:`_k_whole`) the
+    two panels stay in L2 for the thread's next tile of rows: x is read half
+    as often for the same weight bytes. The rows split into the fewest tiles
+    that give every thread as many tiles, within the accumulator. ``None``
+    for an odd panel count, fewer than two panels per thread, a K that
+    doesn't run whole or tiles of fewer than ``_MIN_SHARED_ROWS`` rows (few
+    rows stream the weight)."""
+    threads = omp_threads() if threads is None else threads
+    panels = -(-n // panel)
+    if panels % 2 or panels < 2 * threads or not _k_whole(k, panel):
+        return None
+    splits = threads // math.gcd(panels // 2, threads)
+    tile_m = _round_up(-(-m // splits), BLOCK_M)
+    while 2 * tile_m * panel * 4 > _ACC_BYTES:
+        splits *= 2
+        tile_m = _round_up(-(-m // splits), BLOCK_M)
+    return tile_m if tile_m >= _MIN_SHARED_ROWS else None
 
 
 def shared_rows_from(n: int, k: int, panel: int, threads: int) -> int:

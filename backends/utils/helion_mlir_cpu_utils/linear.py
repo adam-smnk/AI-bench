@@ -29,8 +29,10 @@ from .matmul import matmul_prepacked_b
 from .matmul import pack_b_blocked_t
 from .matmul import pack_b_vnni_t
 from .matmul import pad_2d
+from .matmul import paired_panel_rows
 from .matmul import prepacked_b_call
 from .matmul import prepacked_rows_kernel
+from .matmul import shared_k_pairs
 from .matmul import shared_panel_rows
 from .matmul import shared_rows_from
 from .matmul import stage_rows_kernel
@@ -418,7 +420,9 @@ def _row_tiles(
     """The panel, the tile's rows and, for tiles of two panels, the K pairs per
     chunk of :class:`PrepackedLinear`'s calls whose tiles key is ``tiles_key``
     for a ``[n, k_even]`` weight. Tiles of two panels that two threads share
-    where :func:`~.matmul.shared_panel_rows` has them, else one panel."""
+    where :func:`~.matmul.shared_panel_rows` has them, tiles of two panels of
+    a thread's own where :func:`~.matmul.paired_panel_rows` has them, else one
+    panel."""
     shares = isinstance(tiles_key, _SharedRows)
     rows = tiles_key.rows if shares else tiles_key
     top = row_bucket(rows)
@@ -431,6 +435,8 @@ def _row_tiles(
     )
     if shares and (tiles_of_two := shared_panel_rows(rows, k_even, panel)):
         return panel, *tiles_of_two
+    if not shares and (paired := paired_panel_rows(rows, n, k_even, panel)):
+        return panel, paired, shared_k_pairs(k_even, panel)
     return panel, tile_m, None
 
 
@@ -594,7 +600,9 @@ class PrepackedLinear:
         """The tiles of calls whose :func:`tile_rows` are ``tiles_key``: the panel
         of their bucket's top, the tile's rows of those rows. For
         :class:`_SharedRows` tiles of two panels that two threads share, where
-        those split the rows evenly (:func:`_row_tiles`)."""
+        those split the rows evenly; for plain row counts tiles of two panels
+        of a thread's own, where :func:`~.matmul.paired_panel_rows` has them
+        (:func:`_row_tiles`)."""
         with self._lock:
             tiles = self._tiles.get(tiles_key)
             if tiles is None:

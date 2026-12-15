@@ -747,6 +747,35 @@ def test_shared_rows_from(monkeypatch):
         assert matmul_mod._k_whole(k, panel) == whole
 
 
+def test_paired_panel_rows(monkeypatch):
+    """Tiles of two of a thread's own panels: on 64 threads with 2 MiB of L2
+    only where each thread has two panels or more of all rows, in an even
+    count, with K whole, in tiles of 256 rows or more; rows split into the
+    fewest tiles that give every thread as many, within the accumulator."""
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", 2 << 20)
+    paired = matmul_mod.paired_panel_rows
+    # Llama's gate/up: 448 panels of 64 columns, 224 pairs on 64 threads.
+    for m, rows in (
+        (512, 256),
+        (640, 320),
+        (1280, 640),
+        (2048, 1024),
+        (4096, 2048),
+        (8192, 2048),  # halves of 4096 rows pass the accumulator: quarters
+    ):
+        assert paired(m, 28672, 4096, 64, 64) == rows
+    assert paired(448, 28672, 4096, 64, 64) is None  # tiles of 224 rows
+    assert paired(2048, 28672, 14336, 64, 64) is None  # K in chunks
+    assert paired(2048, 4096, 4096, 64, 64) is None  # one panel per thread
+    assert paired(2048, 6144, 4096, 96, 64) is None  # 64 panels
+    assert paired(2048, 28736, 4096, 64, 64) is None  # an odd panel count
+    # 192 pairs on 64 threads: one tile of all rows per pair, three each.
+    assert paired(1024, 24576, 4096, 64, 64) == 1024
+    # Tiles never under 256 rows: 225 pairs need 64 tiles of rows.
+    assert paired(2048, 28800, 4096, 64, 64) is None
+
+
 def _busiest_rows(m, tile_m, per_tile, panels, rows_first, threads=64):
     """Panel rows of the busiest thread: the grid's tiles in its order (rows or
     panels outer) in equal contiguous runs over the threads (OpenMP's static
@@ -845,6 +874,31 @@ def test_two_panel_tiles(monkeypatch, k, shared_bytes):
             assert torch.equal(got, ref)
     shared = [key for key in h._tiles if isinstance(key, linear_mod._SharedRows)]
     assert len(shared) >= 2
+
+
+@kernel_test
+def test_paired_panel_tiles(monkeypatch):
+    """Test tiles of two of a thread's own panels and part of the rows (two
+    panels or more per thread), whole and uneven rows, with and without a
+    bias: against f64 and bit for bit against the static GEMM."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 4)
+    monkeypatch.setattr(linear_mod, "even_panel", lambda *_: 64)
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", 2 << 20)
+    w, b = _w(768, 512, seed=82), _w(1, 768, seed=83)[0]
+    h = PrepackedLinear(w)
+    for m in (514, 1001):
+        x = _w(m, 512, seed=m)
+        for bias in (None, b):
+            got = h(x, bias)
+            assert got.shape == (m, 768)
+            assert_close_max(got, _ref(x, w, bias), 1e-2)
+            ref = matmul_mod.matmul_prepacked_b(x, h._packed[64], 768, bias)
+            assert torch.equal(got, ref)
+    assert h._tiles and all(t.key[2] == 256 for t in h._tiles.values())
 
 
 @kernel_test
