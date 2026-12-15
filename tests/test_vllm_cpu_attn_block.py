@@ -6,6 +6,9 @@ kernels run only with ``AI_BENCH_HELION_MLIR_KERNEL_TESTS=1``.
 
 import functools
 import itertools
+import os
+import sys
+import unittest.mock
 
 import pytest
 import torch
@@ -91,7 +94,13 @@ def _weights(shape, norm=False, norm_v=False):
     qkv = (torch.randn((hq + 2 * hk) * d, k) * k**-0.5).to(torch.bfloat16)
     o = (torch.randn(n, hq * d) * (hq * d) ** -0.5).to(torch.bfloat16)
     norms = _norms(shape) if norm else ()
-    return qkv, o, _cos_sin(d), FusedAttention(qkv, o, hq, hk, d, *norms, norm_v=norm_v)
+    with _served_threads(shape):
+        block = FusedAttention(qkv, o, hq, hk, d, *norms, norm_v=norm_v)
+    if shape == SMALL:
+        # Its threads share both products' rows from 1024 rows, whatever the
+        # panels and caches say, so a step tests those tiles.
+        block._shared_from = (1024, 1024)
+    return qkv, o, _cos_sin(d), block
 
 
 @functools.cache
@@ -104,8 +113,18 @@ def _shared_weights(shape):
     qkv, o, _, _ = _weights(shape)
     qkv = qkv.flip(1)
     q_norm = _norms(shape)[0].flip(0)
-    block = FusedAttention(qkv[: hq * d], o, hq, hk, d, q_norm, stores_kv=False)
+    with _served_threads(shape):
+        block = FusedAttention(qkv[: hq * d], o, hq, hk, d, q_norm, stores_kv=False)
     return qkv, q_norm, block
+
+
+def _served_threads(shape):
+    """Served models' blocks get the panels and row tiles of the served 64
+    threads, whatever the test's."""
+    served = shape in (LLAMA, SLIDING, GLOBAL)
+    return unittest.mock.patch.dict(
+        os.environ, {"OMP_NUM_THREADS": "64"} if served else {}
+    )
 
 
 @functools.cache
@@ -384,6 +403,10 @@ def test_q_and_k_norm(shape, requests):
         (SLIDING, 512, [(1, 241 + i) for i in range(17)]),
         (GLOBAL, -1, [(1, 113 + i) for i in range(17)]),
         (SLIDING, 512, [(25, 600)]),
+        # Rows that two threads share in pairs of panels, and more rows than the
+        # served steps' limit.
+        (GLOBAL, -1, [(1600, 1600)]),
+        (GLOBAL, -1, [(1100, 1100), (1100, 1100), (101, 101)]),
     ],
     ids=str,
 )
@@ -563,10 +586,10 @@ def test_24_decodes_at_llama_sizes():
     out = _fused(LLAMA, step, *views, block=block)
     assert torch.equal(out, _separate(LLAMA, step, *others))
     assert torch.equal(fused, separate)
-    ((rows, *_),) = block._entries
-    assert rows == ab.RowTiles(32, 1)
-    assert ab.gemm_tiles(rows, 4096, 6144, 96) == ab.GemmTiles(96, 1, 32, 64)
-    assert ab.gemm_tiles(rows, 4096, 4096, 64) == ab.GemmTiles(64, 1, 32, 64)
+    (((qkv_rows, o_rows), *_),) = block._entries
+    assert qkv_rows == o_rows == ab.RowTiles(32, 1)
+    assert ab.gemm_tiles(qkv_rows, 4096, 6144, 96) == ab.GemmTiles(96, 1, 32, 64)
+    assert ab.gemm_tiles(o_rows, 4096, 4096, 64) == ab.GemmTiles(64, 1, 32, 64)
     assert block._weight.shape[2] == 96 and block._o_weight.shape[2] == 64
 
     def work():
@@ -736,7 +759,7 @@ def test_the_priming_call_stays_in_its_buffers():
     heads, kv_heads, d, *_, bs = shape = ONE_KV_HEAD
     cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
     cos_sin, block = _weights(shape)[2:]
-    key = (ab.row_tiles(1), cache.shape, cos_sin.shape, bs, k_row, v_row, 16, 0.1)
+    key = (block.row_tiles(1), cache.shape, cos_sin.shape, bs, k_row, v_row, 16, 0.1)
     _, _, prime, bound, *_ = block.kernel_form(key, cos_sin, cache)
     order, obuf = prime[12], prime[13]
     rows = 16 * heads // kv_heads  # per item and KV head
@@ -784,7 +807,7 @@ def test_few_compiles_for_any_prompt():
     pytest.importorskip("helion_mlir_backend")
     from helion_mlir_cpu_utils import vllm_attn_block as ab
 
-    made = {ab.row_tiles(m) for m in range(1, 8193)}
+    made = {ab.row_tiles(m, s) for m in range(1, 8193) for s in (1024, sys.maxsize)}
     assert made == {*ab._FEW, ab._MANY, ab._SPLIT}
 
 
@@ -816,7 +839,7 @@ def _check_form(shape, block, rows, q_tile):
 
     cos_sin = _cos_sin(shape[2])
     cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
-    key = (ab.row_tiles(rows), cache.shape, cos_sin.shape, shape[5], k_row, v_row)
+    key = (block.row_tiles(rows), cache.shape, cos_sin.shape, shape[5], k_row, v_row)
     _, kernel, prime, bound, *_ = block.kernel_form((*key, q_tile, 0.1), cos_sin, cache)
     assert_parallel(kernel, (*prime, *bound), 5)
     on_amx, left = _amx_contractions(kernel, (*prime, *bound))

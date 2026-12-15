@@ -767,17 +767,20 @@ def _busiest_rows(m, tile_m, per_tile, panels, rows_first, threads=64):
 
 
 def test_balanced_rows_at_uneven_prompts(monkeypatch):
-    """Llama's qkv, gate/up and down linears on 64 threads at 512-576 and
-    1024-1100 rows: the busiest thread computes at most a
+    """Llama's qkv, gate/up and down linears and its attention block's qkv on 64
+    threads at 512-576 and 1024-1100 rows: the busiest thread computes at most a
     register tile of rows per panel past the rows in register tiles, and a row
     more adds at most two register tiles to it (the rows' register tile and
     that). (Tiles of two panels with K whole may leave one thread a tile more:
     that reads only its rows of x, and is faster than all rows per thread.)"""
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
     matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
     monkeypatch.setattr(matmul_mod, "_L2_BYTES", 2 << 20)
     monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 64)
     monkeypatch.setattr(linear_mod, "omp_threads", lambda: 64)
+    monkeypatch.setattr(ab, "omp_threads", lambda: 64)
 
     def linear(m, n, k):
         panel = matmul_mod.even_panel(n, 64)
@@ -791,10 +794,18 @@ def test_balanced_rows_at_uneven_prompts(monkeypatch):
             return panels, _busiest_rows(m, tile_m, 2, panels, False)
         return panels, _busiest_rows(m, tile_m, 1, panels, True)
 
+    def block(m, n, k):
+        panel = ab.panel_columns(n)
+        tiles = ab.row_tiles(m, matmul_mod.shared_rows_from(n, k, panel, 64))
+        return n // panel, _busiest_rows(
+            m, tiles.tile_m, tiles.split, n // panel, False
+        )
+
     for kind, n, k in (
         (linear, 6144, 4096),  # qkv
         (linear, 28672, 4096),  # gate/up
         (linear, 4096, 14336),  # down
+        (block, 6144, 4096),
     ):
         for rows in (range(512, 577), range(1024, 1101)):
             last = None

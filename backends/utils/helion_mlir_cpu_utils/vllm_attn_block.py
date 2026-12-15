@@ -15,7 +15,7 @@ rotation adds those of its head.
 
 The rows run in tiles of a few fixed heights, so a few compiles serve every row
 count. A thread has whole panels with all their rows, except in long prompts, where
-two threads share the rows of two panels (:data:`_SPLIT`).
+two threads may share the rows of two panels (:data:`_SPLIT`).
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from .matmul import BLOCK_K
 from .matmul import BLOCK_M
 from .matmul import BLOCK_N
 from .matmul import pack_b_vnni_t
+from .matmul import shared_rows_from
 from .vllm_paged_attention import _FIELDS
 from .vllm_paged_attention import _QE
 from .vllm_paged_attention import ON_CLEAR
@@ -505,20 +506,20 @@ class RowTiles(NamedTuple):
 
 
 # Up to 16 and 32 rows one tile of all rows (a tile register of rows or two, the
-# rest padded), then tiles of a fixed height. From _SPLIT_ROWS two threads share
-# the rows of two panels: each reads half the activation, which other threads have
-# just written, for a second reading of the panels.
+# rest padded), then tiles of a fixed height. From a product's
+# :func:`~.matmul.shared_rows_from` rows two threads share the rows of two of its
+# panels: each reads half the activation, which other threads have just written, for
+# a second reading of the panels.
 _FEW = (RowTiles(BLOCK_M // 2, 1), RowTiles(BLOCK_M, 1))
 _MANY = RowTiles(128, 1)
 _SPLIT = RowTiles(64, 2)
-_SPLIT_ROWS = 1024
 
 
-def row_tiles(rows: int) -> RowTiles:
+def row_tiles(rows: int, shared_from: int) -> RowTiles:
     for few in _FEW:
         if rows <= few.tile_m:
             return few
-    return _MANY if rows < _SPLIT_ROWS else _SPLIT
+    return _MANY if rows < shared_from else _SPLIT
 
 
 def panel_columns(n: int) -> int:
@@ -795,7 +796,19 @@ class FusedAttention:
             panel = panel_columns(self.n)
             self._weight = pack_b_vnni_t(qkv.detach()[torch.tensor(columns)], panel)
             self._o_weight = pack_b_vnni_t(o.detach(), panel_columns(self.n_out))
+        # The rows from which each product's threads share two panels' rows.
+        threads = omp_threads()
+        self._shared_from = (
+            shared_rows_from(self.n, self.k, self._weight.shape[2], threads),
+            shared_rows_from(self.n_out, self.k_out, self._o_weight.shape[2], threads),
+        )
         self._entries: dict[tuple, Entry] = {}
+
+    def row_tiles(self, rows: int) -> tuple[RowTiles, RowTiles]:
+        """The row tiles of the qkv and the o product for ``rows`` rows."""
+        return row_tiles(rows, self._shared_from[0]), row_tiles(
+            rows, self._shared_from[1]
+        )
 
     def kernel_form(self, key: tuple, cos_sin: Tensor, cache: Tensor) -> tuple:
         """What a call's ``key`` compiles: the tiles, the kernel, arguments of
@@ -805,8 +818,8 @@ class FusedAttention:
         heads, kv_heads, half = self.q_heads, self.kv_heads, self.head_dim // 2
         group = heads // kv_heads
         # (The panels the weights have: the threads may be others than at packing.)
-        qkv = gemm_tiles(rows, self.k, self.n, self._weight.shape[2])
-        o = gemm_tiles(rows, self.k_out, self.n_out, self._o_weight.shape[2])
+        qkv = gemm_tiles(rows[0], self.k, self.n, self._weight.shape[2])
+        o = gemm_tiles(rows[1], self.k_out, self.n_out, self._o_weight.shape[2])
         x3 = (self.k // 2, 2)
         stage = (self.n // qkv.panel, qkv.panel)
         out = (kv_heads, self.k_out // kv_heads)
@@ -961,7 +974,7 @@ class FusedAttention:
             self._check_step(plan, positions, slots, rows, slots_end)
         arrays = plan.buffers.get(("block_step", block)) or _step_arrays(plan, block)
         key = (
-            *(row_tiles(m), stored, table, block, k_row, v_row),
+            *(self.row_tiles(m), stored, table, block, k_row, v_row),
             *(plan.q_tile, scale),
         )
         entry = self._entries.get(key)
@@ -1033,7 +1046,7 @@ class FusedAttention:
         form's; positions lie in ``cos_sin``'s rows and slots below the cache's
         end, as ``_check_step`` does. The form holds buffers that all blocks'
         calls share: run one call at a time."""
-        key = (row_tiles(rows), cache.shape, cos_sin.shape, block, k_row, v_row)
+        key = (self.row_tiles(rows), cache.shape, cos_sin.shape, block, k_row, v_row)
         entry = self._entries.get((*key, q_tile, scale))
         if entry is None or not entry.native:
             return None

@@ -186,7 +186,7 @@ def test_step_slots_give_the_blocks_call_its_tensors():
             cos_sin,
             (hq, hk, d),
         )
-        key = (ab.row_tiles(step.x.shape[0]), cache.shape, cos_sin.shape, bs)
+        key = (each.row_tiles(step.x.shape[0]), cache.shape, cos_sin.shape, bs)
         entry = each._entries[(*key, k_row, v_row, plan.q_tile, d**-0.5)]
         assert entry.native
         got = entry.call(*_block_args(ab, each, step.x, found, plan, bs))
