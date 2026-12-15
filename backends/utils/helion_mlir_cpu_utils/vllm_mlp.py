@@ -191,13 +191,32 @@ def _out_panel(n: int) -> int:
     return _VNNI_PANEL if n % _VNNI_PANEL == 0 else BLOCK_N
 
 
+# Row tiles of a product of fewer panels than threads: whole register tiles.
+_SPLIT_ROWS = (32, 64, 128, 256)
+
+
+def split_rows(rows: int, panels: int, threads: int) -> int:
+    """Rows per tile where ``panels`` panels are too few to give ``threads``
+    threads a panel each: the tallest of ``_SPLIT_ROWS`` whose busiest thread
+    finishes within an eighth of the soonest. Fixed heights: each is a compile."""
+
+    def finish(height: int) -> int:
+        return -(-panels * -(-rows // height) // threads) * height
+
+    soonest = min(map(finish, _SPLIT_ROWS))
+    return max(h for h in _SPLIT_ROWS if 8 * finish(h) <= 9 * soonest)
+
+
 def _down_tiles(rows: int, inter: int, n: int, threads: int) -> tuple[int, int, int]:
     """Panels, rows and K pairs of the down phase's tiles for many rows: two
     panels that two threads share (:func:`~.matmul.shared_panel_rows`) where
-    that gives every thread as much, else one, its rows split evenly over the
-    threads it has."""
+    that gives every thread as much, else one: its rows split evenly over the
+    threads it has, or by :func:`split_rows` where the threads are no multiple
+    of the panels."""
     panel = _out_panel(n)
     panels = n // panel
+    if panels < threads and threads % panels:
+        return 1, split_rows(rows, panels, threads), 512
     if threads <= panels < 2 * threads and panels % 2 == 0:
         shared = shared_panel_rows(rows, inter, panel)
         if shared is not None:
@@ -222,6 +241,9 @@ def mlp_tiles(rows: int, k: int, inter: int, n: int) -> MLPTiles:
         k_most, i_most = 256, 1024
     elif rows < _MIN_SHARED_ROWS:
         k_most = i_most = _FEW_ROWS_K_PAIRS
+        down_panels = n // _out_panel(n)
+        if down_panels < threads and threads % down_panels:
+            out_tile_m = split_rows(rows, down_panels, threads)
     else:
         panels, k_most = _up_panels(inter, threads), _UP_K_PAIRS
         tile_m = _UP_ROWS

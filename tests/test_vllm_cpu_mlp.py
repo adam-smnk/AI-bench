@@ -280,3 +280,62 @@ def test_model_calls_run_natively(rows):
     copies = staged and 2 * x.numel() > vllm_mlp._THREAD_STAGE_BYTES
     mlp(x)  # (compiles and primes)
     assert_native(vllm_mlp._PREPARED, lambda: mlp(x + 1), 1 + copies)
+
+
+@kernel_test
+@pytest.mark.parametrize("rows", [1, 16, 100, 514])
+def test_gelu_at_sizes_of_fewer_output_panels_than_threads(rows):
+    """Test tanh GELU and down's row tiles at cellgemma-e4b's sizes."""
+    from helion_mlir_cpu_utils.vllm_mlp import PrepackedGatedMLP
+
+    inter, k, n = 10240, 2560, 2560
+    gate_up, down, _ = _case(inter, k, n)
+    mlp = PrepackedGatedMLP(gate_up, down, "gelu_tanh_and_mul")
+    torch.manual_seed(1)
+    x = torch.randn(rows, k, dtype=torch.bfloat16)
+    gate, up = (x.double() @ gate_up.double().T).chunk(2, -1)
+    gelu = torch.nn.functional.gelu(gate, approximate="tanh")
+    assert _error(mlp(x), (gelu * up) @ down.double().T) <= 2**-8
+
+
+# (K, I, N) of Llama-3.1-8B and Qwen3-8B, and their tiles on 64 threads.
+_FIXED_TILES = {
+    (4096, 14336, 4096): {
+        1: (1, 16, 256, 1, 16, 1024),
+        4: (1, 4, 256, 1, 4, 1024),
+        100: (1, 128, 128, 1, 128, 128),
+        512: (7, 192, 256, 2, 256, 512),
+        2048: (7, 192, 256, 2, 256, 512),
+        2056: (7, 192, 256, 2, 352, 512),
+    },
+    (4096, 12288, 4096): {
+        1: (1, 16, 256, 1, 16, 1024),
+        100: (1, 128, 128, 1, 128, 128),
+        512: (6, 192, 256, 2, 256, 512),
+        2056: (6, 192, 256, 2, 352, 512),
+    },
+}
+
+
+@pytest.mark.parametrize(("sizes", "tiles"), _FIXED_TILES.items())
+def test_tiles_of_models_with_a_panel_per_thread(monkeypatch, sizes, tiles):
+    """Test the rules for fewer panels than threads leave these models' alone."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    from helion_mlir_cpu_utils.vllm_mlp import mlp_tiles
+    from helion_mlir_cpu_utils.vllm_mlp import tiled_rows
+
+    for rows, want in tiles.items():
+        assert mlp_tiles(tiled_rows(rows), *sizes) == want
+
+
+def test_down_splits_rows_of_few_panels(monkeypatch):
+    """Test 40 panels (N = 2560) keep 64 threads about evenly busy."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    from helion_mlir_cpu_utils.vllm_mlp import mlp_tiles
+    from helion_mlir_cpu_utils.vllm_mlp import run_rows
+    from helion_mlir_cpu_utils.vllm_mlp import tiled_rows
+
+    for rows in (100, 200, 256, 512, 514, 1500, 2048, 2056):
+        height = mlp_tiles(tiled_rows(rows), 2560, 10240, 2560).out_tile_m
+        tiles = 40 * -(-run_rows(rows) // height)
+        assert -(-tiles // 64) * height * 64 <= 1.35 * 40 * run_rows(rows)
