@@ -147,13 +147,13 @@ def _chunk(pairs: int, most: int) -> int:
 
 
 # Rows and K pairs of a gate/up tile of many rows. A tile reads each chunk of x
-# once per panel and each panel's once per 32 rows: a panel's (32 KiB) stays in L1
-# and the chunk of x in L2. The height is limited by L2's sets, not its size: x's
-# rows are K bf16 values apart (8 KiB for K = 4096), so those of a tall tile fall
-# into the same few sets and overfill them. Two heights: the larger fits the rows
-# just above a multiple of the smaller, where a tile of few rows would stream the
-# weights again.
-_UP_ROWS = (128, 192)
+# once per panel and each panel's once per tile row block: a panel's (32 KiB) stays
+# in L1 and the chunk of x in L2. The height is limited by L2's sets, not its
+# size: x's rows are K bf16 values apart (8 KiB for K = 4096), so those of a tall
+# tile fall into the same few sets and overfill them. Of 128, 192 and 256 rows,
+# 192 was the fastest at every row count measured, also where it leaves a partial
+# last tile.
+_UP_ROWS = 192
 _UP_K_PAIRS = 256
 
 
@@ -224,7 +224,7 @@ def mlp_tiles(rows: int, k: int, inter: int, n: int) -> MLPTiles:
         k_most = i_most = _FEW_ROWS_K_PAIRS
     else:
         panels, k_most = _up_panels(inter, threads), _UP_K_PAIRS
-        tile_m = min(_UP_ROWS, key=lambda height: (_round_up(rows, height), height))
+        tile_m = _UP_ROWS
         out_panels, out_tile_m, i_most = _down_tiles(rows, inter, n, threads)
     # Two chunks of K at least: without a K loop the contraction loses AMX.
     return MLPTiles(
