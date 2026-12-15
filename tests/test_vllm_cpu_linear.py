@@ -700,24 +700,116 @@ def test_too_few_columns_for_the_threads(monkeypatch, m):
 
 def test_shared_panel_rows(monkeypatch):
     """Tiles of two panels: two heights per K, an even number of tiles, the
-    common row counts on them, None without an even number."""
+    common row counts on them, None without an even number; with K in chunks
+    at most a register tile of rows past the rows in register tiles."""
     matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
-    monkeypatch.setattr(matmul_mod, "_SHARED_PANEL_BYTES", 3 << 19)
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", 2 << 20)
     shared_panel_rows = matmul_mod.shared_panel_rows
     for k, heights, pairs in ((4096, (64, 96), 2048), (14336, (256, 352), 512)):
-        for m in (1024, 1500, 2048):
+        for m in (1024, 1504, 2048):
             assert shared_panel_rows(m, k, 64) == (heights[0], pairs)
         for m in (2049, 2063, 2056):
             assert shared_panel_rows(m, k, 64) == (heights[1], pairs)
         assert shared_panel_rows(1056, k, 64) is None
         for m in range(1024, 4097, 31):
             if (tiles := shared_panel_rows(m, k, 64)) is not None:
-                assert tiles[0] in heights and -(-m // tiles[0]) % 2 == 0
+                count = -(-m // tiles[0])
+                assert tiles[0] in heights and count % 2 == 0
+                if k == 14336:
+                    assert count * tiles[0] <= -(-m // 32) * 32 + 32
+    # With K in chunks no height splits 1057 rows evenly; with K whole 96 does.
+    assert shared_panel_rows(1088, 14336, 64) is None
+    assert shared_panel_rows(1088, 4096, 64) == (96, 2048)
+
+
+def test_shared_rows_from(monkeypatch):
+    """Where threads share two panels' rows, for the served products on 64
+    threads with 2 MiB of L2: where two panels stay in L2 with a tile of rows,
+    where one doesn't stay either, and where one stays and two don't only with
+    tiles taller than two panels' columns; not without about one panel per
+    thread. K whole while two panels stay within 3/4 of L2."""
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", 2 << 20)
+    never = sys.maxsize
+    # (N, K, panel columns): rows from which they share, K whole
+    for (n, k, panel), shared_from, whole in (
+        ((4096, 4096, 64), 1024, True),  # Llama's and Qwen3's o
+        ((4096, 14336, 64), 1024, False),  # Llama's down
+        ((4096, 12288, 64), 1024, False),  # Qwen3's down
+        ((6144, 2560, 96), 1536, True),  # a qkv of K 2560
+        ((2560, 4096, 32), 512, True),  # an o of K 4096 to 2560
+        ((2560, 10240, 32), 512, True),  # a down of K 10240: 32 columns, tiles of 96
+        ((6144, 4096, 96), never, True),  # Llama's and Qwen3's qkv
+        ((28672, 4096, 64), never, True),  # Llama's gate/up: 448 panels
+        ((4160, 2048, 64), never, True),  # an odd number of panels
+    ):
+        assert matmul_mod.shared_rows_from(n, k, panel, 64) == shared_from
+        assert matmul_mod._k_whole(k, panel) == whole
+
+
+def _busiest_rows(m, tile_m, per_tile, panels, rows_first, threads=64):
+    """Panel rows of the busiest thread: the grid's tiles in its order (rows or
+    panels outer) in equal contiguous runs over the threads (OpenMP's static
+    schedule), a partial last row tile computing its rows rounded to a
+    register tile."""
+    count = -(-m // tile_m)
+    rest = m - (count - 1) * tile_m
+    rows = [tile_m] * (count - 1) + [-(-rest // 32) * 32]
+    groups = range(-(-panels // per_tile))
+    if rows_first:
+        tiles = [r * per_tile for r in rows for _ in groups]
+    else:
+        tiles = [r * per_tile for _ in groups for r in rows]
+    each, more = divmod(len(tiles), threads)
+    sizes = [each + (t < more) for t in range(threads)]
+    starts = [sum(sizes[:t]) for t in range(threads)]
+    return max(sum(tiles[a : a + n]) for a, n in zip(starts, sizes))
+
+
+def test_balanced_rows_at_uneven_prompts(monkeypatch):
+    """Llama's qkv, gate/up and down linears on 64 threads at 512-576 and
+    1024-1100 rows: the busiest thread computes at most a
+    register tile of rows per panel past the rows in register tiles, and a row
+    more adds at most two register tiles to it (the rows' register tile and
+    that). (Tiles of two panels with K whole may leave one thread a tile more:
+    that reads only its rows of x, and is faster than all rows per thread.)"""
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", 2 << 20)
+    monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 64)
+    monkeypatch.setattr(linear_mod, "omp_threads", lambda: 64)
+
+    def linear(m, n, k):
+        panel = matmul_mod.even_panel(n, 64)
+        if m < matmul_mod.shared_rows_from(n, k, panel, 64):
+            key = linear_mod.tile_rows(m)
+        else:
+            key = linear_mod._SharedRows(-(-m // 32) * 32)
+        panel, tile_m, shared = linear_mod._row_tiles(n, k, key)
+        panels = -(-n // panel)
+        if shared:
+            return panels, _busiest_rows(m, tile_m, 2, panels, False)
+        return panels, _busiest_rows(m, tile_m, 1, panels, True)
+
+    for kind, n, k in (
+        (linear, 6144, 4096),  # qkv
+        (linear, 28672, 4096),  # gate/up
+        (linear, 4096, 14336),  # down
+    ):
+        for rows in (range(512, 577), range(1024, 1101)):
+            last = None
+            for m in rows:
+                panels, busiest = kind(m, n, k)
+                per_panel = busiest * 64 / panels
+                assert per_panel <= -(-m // 32) * 32 + 32, (kind.__name__, n, k, m)
+                if last is not None:
+                    assert per_panel - last <= 64, (kind.__name__, n, k, m)
+                last = per_panel
 
 
 @kernel_test
 @pytest.mark.parametrize("k", [128, 1090])
-@pytest.mark.parametrize("shared_bytes", [0, 3 << 19])
+@pytest.mark.parametrize("shared_bytes", [0, 2 << 20])
 def test_two_panel_tiles(monkeypatch, k, shared_bytes):
     """Test tiles of two panels and part of the rows (many rows on one panel
     per thread), K whole and in chunks, whole and uneven rows, with and
@@ -728,8 +820,8 @@ def test_two_panel_tiles(monkeypatch, k, shared_bytes):
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
     monkeypatch.setattr(linear_mod, "omp_threads", lambda: 8)
     monkeypatch.setattr(linear_mod, "even_panel", lambda *_: 64)
-    monkeypatch.setattr(linear_mod, "_SHARED_ROWS_PER_COLUMN", 4)
-    monkeypatch.setattr(matmul_mod, "_SHARED_PANEL_BYTES", shared_bytes)
+    monkeypatch.setattr(matmul_mod, "_SHARED_ROWS_PER_COLUMN", 4)
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", shared_bytes)
     w, b = _w(512, k, seed=80), _w(1, 512, seed=81)[0]
     h = PrepackedLinear(w)
     for m in (256, 514, 1001):

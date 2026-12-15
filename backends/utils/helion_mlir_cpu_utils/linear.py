@@ -32,6 +32,7 @@ from .matmul import pad_2d
 from .matmul import prepacked_b_call
 from .matmul import prepacked_rows_kernel
 from .matmul import shared_panel_rows
+from .matmul import shared_rows_from
 from .matmul import stage_rows_kernel
 from .matmul import vnni_panel
 from .matmul import whole_row_tiles
@@ -399,25 +400,38 @@ class _Tiles(NamedTuple):
 _THREAD_STAGE_BYTES = 4 << 10
 
 
-# Rows per panel column from which :class:`PrepackedLinear` runs tiles of two
-# panels and part of the rows where each thread has about one panel. With all
-# rows per thread, every row of x has all threads as readers, which slows
-# whoever writes that memory next, and x is most of what a thread reads. Two
-# threads that share two panels read half of the rows and one more panel each:
-# from here on, 8 bytes or more of x less per byte of the weight more. The 16
-# is measured, not derived: on Llama-3.1-8B's layers 64-column panels gain from
-# 1024 rows, 96-column ones lose at 1000 and 1500 rows but not at 2048. That is
-# with K of 4096 and 14336 and 64 threads of one socket with 2 MiB of L2 each:
-# measure again where another K (the weight bytes streamed twice), another L2
-# or threads on two sockets decide.
-_SHARED_ROWS_PER_COLUMN = 16
-
-
 class _SharedRows(NamedTuple):
     """The key of the tiles for ``rows`` rows (whole register tiles) that two
     threads share; other tiles have their :func:`tile_rows` as key."""
 
     rows: int
+
+
+def _panel_of(n: int, k_even: int, top: int) -> int:
+    """:meth:`PrepackedLinear._panel_of` of a ``[n, k_even]`` weight."""
+    return even_panel(n) or vnni_panel(top, n, k_even)
+
+
+def _row_tiles(
+    n: int, k_even: int, tiles_key: int | _SharedRows
+) -> tuple[int, int, int | None]:
+    """The panel, the tile's rows and, for tiles of two panels, the K pairs per
+    chunk of :class:`PrepackedLinear`'s calls whose tiles key is ``tiles_key``
+    for a ``[n, k_even]`` weight. Tiles of two panels that two threads share
+    where :func:`~.matmul.shared_panel_rows` has them, else one panel."""
+    shares = isinstance(tiles_key, _SharedRows)
+    rows = tiles_key.rows if shares else tiles_key
+    top = row_bucket(rows)
+    panel = _panel_of(n, k_even, top)
+    panels = -(-n // panel)
+    tile_m = (
+        top
+        if top < 2 * _HALF_TILE_ROWS
+        else _prepacked_tile_m(tile_rows(rows), panels, panel)
+    )
+    if shares and (tiles_of_two := shared_panel_rows(rows, k_even, panel)):
+        return panel, *tiles_of_two
+    return panel, tile_m, None
 
 
 class _HeldInputs:
@@ -511,8 +525,8 @@ class PrepackedLinear:
     static rule's (:func:`~.matmul.vnni_panel`) at the top row count of M's
     bucket (:func:`row_bucket`); the tile's rows
     (:func:`~.matmul._prepacked_tile_m`) at :func:`tile_rows` of M (above 256
-    rows up to eight per bucket). From ``_SHARED_ROWS_PER_COLUMN`` rows per
-    panel column two threads share the rows of two panels
+    rows up to eight per bucket). From :func:`~.matmul.shared_rows_from` rows
+    two threads share the rows of two panels
     (:func:`~.matmul.shared_panel_rows`), on the same pack. Other dtypes take
     :func:`matmul` with the weight converted per call. An odd K is copied per
     call into a buffer with a zero K column (the weight is packed with one). No
@@ -563,11 +577,10 @@ class PrepackedLinear:
         self._plain: dict[int | _SharedRows, Entry] = {}  # as _tiles: without bias
         self._dense = (self.k, 1)  # x's strides that the prepared calls take
         # Rows from which two threads share two panels, each half of the rows.
-        width, threads = even_panel(self.n), omp_threads()
-        panels = -(-self.n // width) if width else 0
+        width = even_panel(self.n)
         self._shared_from = (
-            _SHARED_ROWS_PER_COLUMN * width
-            if threads <= panels < 2 * threads and panels % 2 == 0
+            shared_rows_from(self.n, self.k_even, width, omp_threads())
+            if width
             else sys.maxsize
         )
         self._lock = threading.Lock()
@@ -575,31 +588,20 @@ class PrepackedLinear:
     def _panel_of(self, top: int) -> int:
         """The panel width of the bucket of up to ``top`` rows: one for every
         bucket, unless N has too few columns for the threads."""
-        return even_panel(self.n) or vnni_panel(top, self.n, self.k_even)
+        return _panel_of(self.n, self.k_even, top)
 
     def _tiles_of(self, tiles_key: int | _SharedRows) -> _Tiles:
         """The tiles of calls whose :func:`tile_rows` are ``tiles_key``: the panel
         of their bucket's top, the tile's rows of those rows. For
         :class:`_SharedRows` tiles of two panels that two threads share, where
-        those split the rows evenly."""
-        shares = isinstance(tiles_key, _SharedRows)
-        rows = tiles_key.rows if shares else tiles_key
+        those split the rows evenly (:func:`_row_tiles`)."""
         with self._lock:
             tiles = self._tiles.get(tiles_key)
             if tiles is None:
-                top = row_bucket(rows)
-                panel = self._panel_of(top)
+                shares = isinstance(tiles_key, _SharedRows)
+                top = row_bucket(tiles_key.rows if shares else tiles_key)
+                panel, tile_m, shared = _row_tiles(self.n, self.k_even, tiles_key)
                 panels = -(-self.n // panel)
-                tile_m = (
-                    top
-                    if top < 2 * _HALF_TILE_ROWS
-                    else _prepacked_tile_m(tile_rows(rows), panels, panel)
-                )
-                shared = None
-                if shares and (
-                    tiles_of_two := shared_panel_rows(rows, self.k_even, panel)
-                ):
-                    tile_m, shared = tiles_of_two
                 kernel, consts = prepacked_rows_kernel(
                     panel, self.k_even, tile_m, shared
                 )

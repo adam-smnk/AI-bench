@@ -33,6 +33,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import functools
 import os
+import sys
 import threading
 from typing import TYPE_CHECKING
 from typing import Callable
@@ -2468,23 +2469,96 @@ def shared_panel_rows(m: int, k: int, panel: int) -> tuple[int, int] | None:
     ``None`` where no height gives the two an even number of tiles: with an
     odd one, threads also run tiles of the next two panels and stream those.
 
-    While two panels stay within 3/4 of L2 K runs whole in tiles of 64 or 96
-    rows, else in chunks of 512 pairs in tiles of 256 or 352 rows; two heights
-    each, as every one is a compile. The larger ones fit the rows just above
-    a power of 2 (a prompt's 2048 rows and those of a few decode tokens)."""
-    if 2 * panel * k * 2 <= _SHARED_PANEL_BYTES:
-        heights, chunk = (64, 96), k // 2
-    else:
-        heights, chunk = (256, 352), 512
-    even = [rows for rows in heights if -(-m // rows) % 2 == 0]
+    While two panels of all of K stay within 3/4 of L2 K runs whole in tiles of
+    64 or 96 rows, else in chunks of 512 pairs in tiles of 256 or 352 rows; two
+    heights each, as every one is a compile. The larger ones fit the rows just
+    above a power of 2 (a prompt's 2048 rows and those of a few decode tokens).
+    With K in chunks a thread's tile more streams the two panels once more,
+    so there the busier thread may compute at most a register tile of rows
+    more than a thread with all rows of one panel (whose partial last tile
+    computes its rows rounded to a register tile); with K whole a tile more
+    only reads its rows of x."""
+    whole = _k_whole(k, panel)
+    heights = _SHARED_HEIGHTS if whole else (256, 352)
+    even = [
+        rows
+        for rows in heights
+        if -(-m // rows) % 2 == 0
+        and (whole or -(-m // rows) * rows <= _round_up(m, BLOCK_M) + BLOCK_M)
+    ]
     if not even:
         return None
-    return min(even, key=lambda rows: (-(-m // rows) * rows, rows)), chunk
+    return min(even, key=lambda rows: (-(-m // rows) * rows, rows)), shared_k_pairs(
+        k, panel
+    )
 
 
-# Bytes of two panels of all of K up to which :func:`shared_panel_rows` runs K
-# whole: 3/4 of L2, where they stay for the thread's row tiles.
-_SHARED_PANEL_BYTES = 3 * l2_bytes() // 4
+def shared_k_pairs(k: int, panel: int) -> int:
+    """K pairs per chunk of tiles of two panels (:func:`shared_panel_rows`)."""
+    return k // 2 if _k_whole(k, panel) else 512
+
+
+def _k_whole(k: int, panel: int) -> bool:
+    """Whether tiles of two ``panel``-column panels run all ``k`` columns at once:
+    while the two panels stay within 3/4 of L2, where they stay for the thread's
+    row tiles."""
+    return 2 * panel * k * 2 <= 3 * _L2_BYTES // 4
+
+
+def shared_rows_from(n: int, k: int, panel: int, threads: int) -> int:
+    """Rows of x from which two threads share the rows of two ``panel``-column
+    panels of a product to ``n`` columns over ``k`` (even) columns of x, or
+    ``sys.maxsize`` for never: the rule of :class:`~.linear.PrepackedLinear`
+    and of the fused kernels' products.
+
+    Only where each thread has about one panel: from ``threads`` panels to
+    fewer than twice as many, in pairs. A thread then either keeps its panel
+    and reads all rows of x, or shares two panels' rows with another thread
+    and reads half of them. Sharing pays where the two panels stay in L2 next
+    to a tile of rows and its sums, so x is read half for nothing more, and
+    where one panel doesn't stay either, as the weight then streams in both.
+    In between, a thread that shares streams its two panels once per tile of
+    ``h`` rows, ``2 * panel`` columns' worth of weight per row of x it no longer
+    reads: that pays only for tiles taller than ``2 * panel``. E.g. 96-column
+    panels of K 4096 in 2 MiB don't share, 32-column panels of K 10240 do."""
+    panels = -(-n // panel)
+    if not (threads <= panels < 2 * threads and panels % 2 == 0):
+        return sys.maxsize
+    if (
+        _panels_stay(2, k, panel)
+        or not _panels_stay(1, k, panel)
+        or max(_SHARED_HEIGHTS) > 2 * panel
+    ):
+        return _SHARED_ROWS_PER_COLUMN * panel
+    return sys.maxsize
+
+
+def _panels_stay(count: int, k: int, panel: int) -> bool:
+    """Whether ``count`` bf16 panels of ``panel`` columns and all ``k`` rows stay
+    in one core's L2 while a thread runs tiles of rows over them. Two panels
+    share it with a tile of the tallest shared height of x (bf16, K whole) and
+    its f32 sums; one panel, with all rows per thread, takes half of it, the
+    other half being the rows of x that stream past."""
+    weight = count * panel * k * 2
+    if count == 1:
+        return weight <= _L2_BYTES // 2
+    rows = max(_SHARED_HEIGHTS)
+    return weight + rows * k * 2 + rows * count * panel * 4 <= _L2_BYTES
+
+
+# The heights of tiles of two panels with K whole (:func:`shared_panel_rows`).
+_SHARED_HEIGHTS = (64, 96)
+# One core's L2, which :func:`shared_rows_from` and :func:`shared_panel_rows`
+# fit panels and tiles of rows into.
+_L2_BYTES = l2_bytes()
+# Rows per panel column from which threads share two panels' rows
+# (:func:`shared_rows_from`). With all rows per thread, every row of x has all
+# threads as readers, which slows whoever writes that memory next, and x is most
+# of what a thread reads. Two threads that share two panels read half of the
+# rows: from here on, 8 bytes or more of x less per byte of the weight more. The
+# 16 is measured, not derived: 64-column panels of K 4096 gain from 1024 rows,
+# on 64 threads of one socket.
+_SHARED_ROWS_PER_COLUMN = 16
 
 
 # K pairs per chunk of :func:`prepacked_rows_kernel` for tiles of one register tile
