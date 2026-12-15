@@ -356,3 +356,72 @@ def test_down_splits_rows_of_few_panels(monkeypatch):
         height = mlp_tiles(tiled_rows(rows), 2560, 10240, 2560).out_tile_m
         tiles = 40 * -(-run_rows(rows) // height)
         assert -(-tiles // 64) * height * 64 <= 1.35 * 40 * run_rows(rows)
+
+
+_ROWS_AT_THE_END = r"""
+import ctypes, mmap
+import torch
+from helion_mlir_cpu_utils import PrepackedLinear
+
+libc = ctypes.CDLL(None)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+page, guard, kept = mmap.PAGESIZE, 64 << 20, []
+
+
+def at_the_end(t):
+    # t's copy, ending right before inaccessible pages: a read past it faults.
+    size = t.numel() * t.element_size()
+    total = -(-size // page) * page + guard
+    buf = mmap.mmap(-1, total)
+    base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    assert libc.mprotect(base + total - guard, guard, 0) == 0  # PROT_NONE
+    x = torch.frombuffer(buf, dtype=torch.uint8, count=size, offset=total - guard - size)
+    x = x.view(t.dtype).view(t.shape)
+    x.copy_(t)
+    kept.append(buf)
+    return x
+
+
+inter, n, rows = 8192, 2048, 100
+g = torch.Generator().manual_seed(0)
+down = (torch.randn(n, inter, generator=g) * inter**-0.5).bfloat16()
+bias = torch.randn(n, generator=g).bfloat16()
+linear = PrepackedLinear(down)
+for b in (None, bias):
+    for _ in range(2):  # the checked path, then the prepared one
+        h = torch.randn(rows, inter, generator=g).bfloat16()
+        out = linear(at_the_end(h), b)
+        assert torch.equal(out, linear(h.clone(), b))
+        ref = h.double() @ down.double().T + (0 if b is None else b.double())
+        assert (out.double() - ref).abs().max() / ref.abs().max() < 2**-7
+print("rows at the end ok")
+"""
+
+
+@kernel_test
+@pytest.mark.timeout(900)
+def test_down_linear_reads_no_row_past_its_input():
+    """The separate down linear of the MLP's (8192, 2048, 2048) case at 100
+    rows on 16 threads, with its input right before inaccessible pages: the
+    edge row tile once read rows past the input and crashed the process, so
+    the check runs in a child process."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(
+        os.environ,
+        OMP_NUM_THREADS="16",
+        PYTHONPATH=os.pathsep.join(p for p in sys.path if p),
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", _ROWS_AT_THE_END],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert done.returncode == 0 and "rows at the end ok" in done.stdout, (
+        done.returncode,
+        done.stderr[-2000:],
+    )
