@@ -57,6 +57,7 @@ from .vllm_prepared import Entry
 from .vllm_prepared import Prepared
 from .vllm_prepared import as_dense
 from .vllm_prepared import check_index_range
+from .vllm_prepared import constant
 from .vllm_prepared import require
 from .vllm_rope import head_sum
 from .vllm_rope import inverse_rms
@@ -108,6 +109,8 @@ def _attention_block(
     stride: hl.constexpr,
     scale: hl.constexpr,
     eps: hl.constexpr,
+    norm_v: hl.constexpr,
+    stores_kv: hl.constexpr,
 ) -> Tensor:
     """The phases, a barrier after each:
 
@@ -135,7 +138,11 @@ def _attention_block(
     squares in ``sums`` ``[M, HQ + 2 HK, half/16]``, at ``place`` ``[N/32]``: its head
     in qkv times the parts, plus its part. Phase 2 scales q and k before the rotation
     by ``1 / sqrt(mean of squares + eps)`` of their head and by ``norm`` ``[2,
-    half/16, 2, 8, 2]`` (f32; q's weight, then k's)."""
+    half/16, 2, 8, 2]`` (f32; q's weight, then k's); with ``norm_v`` v by the former
+    alone.
+
+    Without ``stores_kv`` the projection has q's columns only, ``slots`` isn't read
+    and the cache holds the step's keys and values already."""
     m, k_pairs, _ = x3.shape
     k_pairs = hl.specialize(k_pairs)
     hl.specialize(x3.size(2))
@@ -243,7 +250,7 @@ def _attention_block(
                         q[t * heads + head, half + part * 16 + hl.arange(16)] = (
                             q2 * cos + q1 * sin
                         ).to(q.dtype)
-                else:
+                elif stores_kv:
                     for ts in hl.tile(tr.begin, tr.end, block_size=16):
                         # (Rows past the last repeat it: not consecutive.)
                         rows = torch.clamp(ts.begin + hl.arange(16), max=ts.end - 1)
@@ -292,6 +299,13 @@ def _attention_block(
                                     two = ts.begin + e * 2 + hl.arange(2)
                                     v1 = parts[two, pp, j, 0, :, :].reshape(2, 16)
                                     v2 = parts[two, pp, j, 1, :, :].reshape(2, 16)
+                                    if norm_v:
+                                        ve = sums[two, heads + kv_heads + head, :]
+                                        vms = head_sum(ve.reshape(1, 2, half // 16))
+                                        vr = inverse_rms(vms * (0.5 / half) + eps)
+                                        vr = vr.reshape(2, 1)
+                                        v1 = (v1.to(torch.float32) * vr).to(cache.dtype)
+                                        v2 = (v2.to(torch.float32) * vr).to(cache.dtype)
                                     lo = vat + e * 4 * half
                                     hi = lo + 2 * half
                                     run = hl.arange(32)
@@ -358,16 +372,31 @@ def _attention_block(
                                         w2 = w1 + 2 * half
                                         every = 2 * hl.arange(16)
                                         own = bk * kv_heads + head
+                                        z1 = parts[tt, pp, j, 0, :, :].reshape(16)
+                                        if norm_v:
+                                            ze = sums[tt, heads + kv_heads + head, :]
+                                            zms = head_sum(
+                                                ze.reshape(1, 1, half // 16)
+                                            ).reshape(())
+                                            zr = inverse_rms(zms * (0.5 / half) + eps)
+                                            z1 = (z1.to(torch.float32) * zr).to(
+                                                cache.dtype
+                                            )
                                         cache[
                                             own,
                                             w1 // (2 * block),
                                             w1 % (2 * block) + every,
-                                        ] = parts[tt, pp, j, 0, :, :].reshape(16)
+                                        ] = z1
+                                        z2 = parts[tt, pp, j, 1, :, :].reshape(16)
+                                        if norm_v:
+                                            z2 = (z2.to(torch.float32) * zr).to(
+                                                cache.dtype
+                                            )
                                         cache[
                                             own,
                                             w2 // (2 * block),
                                             w2 % (2 * block) + every,
-                                        ] = parts[tt, pp, j, 1, :, :].reshape(16)
+                                        ] = z2
     hl.barrier()
     for g in hl.grid(order.size(0)):
         w = order[g, 0]
@@ -519,12 +548,18 @@ def _k_chunk(pairs: int, most: int) -> int:
 
 
 @functools.cache
-def _block_kernel(qkv: GemmTiles, o: GemmTiles) -> helion.Kernel:
+def _block_kernel(
+    qkv: GemmTiles, o: GemmTiles, stores_kv: bool = True
+) -> helion.Kernel:
     stage = (qkv.panels, qkv.tile_m)
     # The rotation's rows go one by one or in groups of 16, so any tile does that gives
     # a thread its part of the stage. It mustn't be as tall as a store's index is long
-    # (a cache line's 32 elements): the backend would take one for the other.
-    again = (qkv.panels, 2 * BLOCK_M if qkv.tile_m == BLOCK_M else qkv.tile_m)
+    # (a cache line's 32 elements; q's 16, which the KV store's loop over 16 rows
+    # tells apart): the backend would take one for the other. (A workaround: the
+    # backend stores next to partial tiles since its 75bd852. Drop it once the
+    # served forms' bits and timings are checked without it.)
+    alike = qkv.tile_m == BLOCK_M or (qkv.tile_m < BLOCK_M and not stores_kv)
+    again = (qkv.panels, 2 * BLOCK_M if alike else qkv.tile_m)
     sizes = [*stage, qkv.k_chunk, *again, o.panels, o.tile_m, o.k_chunk]
     return helion.kernel(
         _attention_block,
@@ -539,7 +574,7 @@ def column_blocks(
     q_heads: int, kv_heads: int, head_dim: int
 ) -> list[tuple[int, int, int]]:
     """``(what, head, part)`` of each block of 32 columns, in packing order:
-    the k and v blocks spread evenly between the q blocks."""
+    the k and v blocks (none for 0 ``kv_heads``) spread evenly between the q blocks."""
     parts = head_dim // BLOCK_N
     q = [(_Q, h, c) for h in range(q_heads) for c in range(parts)]
     kv = [(w, h, c) for w in (_K, _V) for h in range(kv_heads) for c in range(parts)]
@@ -655,12 +690,23 @@ ON_CLEAR.append(_free_buffers)
 _PREPARED = Prepared()
 
 
+def _unread_slots() -> Tensor:
+    """The slots of a block that stores no keys and values. The kernel never reads
+    them, so its native call takes them at their priming size only."""
+    return constant(
+        ("unread_slots",), lambda: torch.full((PRIME_ROWS,), -1, dtype=torch.int64)
+    )
+
+
 class FusedAttention:
     """Llama's attention block: ``qkv`` ``[(HQ + 2 HK) D, K]`` and ``o`` ``[N, HQ
     D]`` (bf16, no bias) packed for :func:`_attention_block`. ``q_norm`` and ``k_norm``
     ``[D]`` (both or neither): the weights of an RMSNorm of each head of q and k before
-    the rotation (Qwen3). Weights it can't take raise here (ValueError), not at a
-    call.
+    the rotation (Qwen3); ``norm_v``: v gets one too, without a weight.
+
+    Without ``stores_kv`` the block reads the keys and values another layer stored in
+    this step: ``qkv`` is q's projection ``[HQ D, K]``, and there's no ``k_norm``.
+    Weights it can't take raise here (ValueError), not at a call.
 
     All blocks share the buffers between the phases, which grow with the rows of the
     longest step (a power of two) and stay until
@@ -671,6 +717,7 @@ class FusedAttention:
 
     _norm: tuple[Tensor, Tensor] | None = None
     _eps = 0.0
+    _norm_v, _stores_kv = False, True
 
     def __init__(
         self,
@@ -682,11 +729,14 @@ class FusedAttention:
         q_norm: Tensor | None = None,
         k_norm: Tensor | None = None,
         norm_eps: float = 1e-6,
+        norm_v: bool = False,
+        stores_kv: bool = True,
     ) -> None:
+        stored = kv_heads if stores_kv else 0  # heads of k and of v in qkv
         require(
             qkv.dtype == o.dtype == torch.bfloat16
             and qkv.dim() == o.dim() == 2
-            and qkv.shape[0] == (q_heads + 2 * kv_heads) * head_dim
+            and qkv.shape[0] == (q_heads + 2 * stored) * head_dim
             and o.shape[1] == q_heads * head_dim
             and q_heads > kv_heads
             and q_heads % kv_heads == 0
@@ -696,14 +746,22 @@ class FusedAttention:
             "FusedAttention",
             f"takes bf16 qkv [(HQ + 2 HK) D, K] and o [N, HQ D], D, K and N multiples "
             f"of 32, HQ > HK; got {tuple(qkv.shape)} of {qkv.dtype}, {tuple(o.shape)} "
-            f"of {o.dtype}, {q_heads} and {kv_heads} heads of {head_dim}",
+            f"of {o.dtype}, {q_heads} and {kv_heads} heads of {head_dim}"
+            f"{'' if stores_kv else ', without k and v (qkv [HQ D, K])'}",
         )
         norms = [w for w in (q_norm, k_norm) if w is not None]
+        both = len(norms) == 2 if stores_kv else k_norm is None
         require(
-            len(norms) != 1 and all(w.shape == (head_dim,) for w in norms),
+            (not norms or both) and all(w.shape == (head_dim,) for w in norms),
             "FusedAttention",
-            f"takes q_norm and k_norm [{head_dim}], both or neither, got "
+            f"takes q_norm and k_norm [{head_dim}], both or neither (without k and v "
+            f"no k_norm), got "
             f"{[None if w is None else tuple(w.shape) for w in (q_norm, k_norm)]}",
+        )
+        require(
+            not norm_v or (stores_kv and norms),
+            "FusedAttention",
+            "norm_v needs a layer with v, q_norm and k_norm",
         )
         require(
             not norms or norm_pieces(head_dim) > 0,
@@ -713,7 +771,8 @@ class FusedAttention:
         self.n, self.k = map(int, qkv.shape)
         self.n_out, self.k_out = map(int, o.shape)
         self.q_heads, self.kv_heads, self.head_dim = q_heads, kv_heads, head_dim
-        blocks = column_blocks(q_heads, kv_heads, head_dim)
+        self._norm_v, self._stores_kv = norm_v, stores_kv
+        blocks = column_blocks(q_heads, stored, head_dim)
         first = {_Q: 0, _K: q_heads, _V: q_heads + kv_heads}
         columns = [
             (first[what] + head) * head_dim + part * _HALF + i + partner
@@ -725,7 +784,7 @@ class FusedAttention:
             self._dest = torch.tensor(blocks, dtype=torch.int32)
             if norms:
                 halves = torch.stack([w.detach().float() for w in norms])
-                halves = halves.view(2, 2, head_dim // BLOCK_N, _HALF // 2, 2)
+                halves = halves.view(-1, 2, head_dim // BLOCK_N, _HALF // 2, 2)
                 place = column_places(blocks, q_heads, kv_heads)
                 self._norm = (
                     torch.tensor(place, dtype=torch.int32),
@@ -787,14 +846,16 @@ class FusedAttention:
         views[5] = tuple(cos_sin.shape)
         views[18] = (-1, self.k_out)
         # (None in place of the norm's tensors: the same kernel as without them.)
-        bound = tuple(hl.constexpr(c) for c in (*consts, self._eps))
+        options = (self._eps, self._norm_v, self._stores_kv)
+        bound = tuple(hl.constexpr(c) for c in (*consts, *options))
         if self._norm is None:
             bound = (None, None, None, *bound)
         else:
             sums = (self.n // self.head_dim, self.head_dim // BLOCK_N)
             prime += (torch.zeros(PRIME_ROWS, *sums, dtype=torch.float32), *self._norm)
             views += [(-1, self.n // BLOCK_N), None, None]
-        return (qkv, o), _block_kernel(qkv, o), prime, bound, views, (x3, stage, out)
+        kernel = _block_kernel(qkv, o, self._stores_kv)
+        return (qkv, o), kernel, prime, bound, views, (x3, stage, out)
 
     def _check_types(self, *tensors: Tensor) -> None:
         kinds = [t.dtype for t in tensors]
@@ -810,7 +871,8 @@ class FusedAttention:
         """Refuses positions from ``rows`` and slots from ``end`` on (the kernel
         doesn't look: it reads position 0 and stores nothing for these)."""
         check_index_range("positions", positions, rows, "FusedAttention")
-        check_slots("slots", slots, end, "FusedAttention")
+        if self._stores_kv:
+            check_slots("slots", slots, end, "FusedAttention")
         plan.buffers["block_checked"] = (positions, slots, rows, end)
 
     def _entry(self, key: tuple, cos_sin: Tensor, cache: Tensor) -> Entry:
@@ -821,6 +883,7 @@ class FusedAttention:
                 (
                     *(tiles, self.k, self.n_out, self.q_heads, self.kv_heads),
                     *(None if self._norm is None else self._eps, *key[1:]),
+                    *(self._norm_v, self._stores_kv),
                 ),
                 kernel,
                 prime,
@@ -836,7 +899,7 @@ class FusedAttention:
         x: Tensor,
         positions: Tensor,
         cos_sin: Tensor,
-        slots: Tensor,
+        slots: Tensor | None,
         cache: Tensor,
         block: int,
         k_row: int,
@@ -851,14 +914,21 @@ class FusedAttention:
         go to ``cache`` at ``slots`` ``[M]`` (int64; negative: not stored).
         ``cache``, ``k_row``, ``v_row``: :func:`cache_rows`, of blocks of ``block``
         tokens. ``cos_sin`` ``[L, D]`` (bf16) is read at ``positions`` ``[M]`` (int64).
+        Without ``stores_kv``, ``slots`` is None and ``cache`` is the other layer's.
         ``plan`` is the step's scheduler metadata, made from ``query_start_loc`` and
         ``seq_lens``; ``block_table`` (int32) has each request's blocks. Positions and
         slots are checked at a step's first layer, and again where a layer has other
         tensors, or a ``cos_sin`` or cache of another size."""
+        require(
+            (slots is not None) == self._stores_kv,
+            "FusedAttention",
+            "takes slots exactly if it stores keys and values",
+        )
         (m, k), table, stored = x.shape, cos_sin.shape, cache.shape
         if not (
             k == self.k
-            and positions.shape == slots.shape == (m,)
+            and positions.shape == (m,)
+            and (slots is None or slots.shape == (m,))
             and plan.qshape == (m, self.q_heads, self.head_dim)
             and plan.num_kv_heads == self.kv_heads
             and table[1] == self.head_dim
@@ -867,13 +937,15 @@ class FusedAttention:
                 False,
                 "FusedAttention",
                 f"shapes of x {tuple(x.shape)}, positions {tuple(positions.shape)}, "
-                f"slots {tuple(slots.shape)}, cos_sin {tuple(cos_sin.shape)} and a plan "
+                f"slots {None if slots is None else tuple(slots.shape)}, cos_sin {tuple(cos_sin.shape)} and a plan "
                 f"of [tokens, heads, head dim] {plan.qshape} and {plan.num_kv_heads} KV "
                 f"heads don't match a block of {self.q_heads} and {self.kv_heads} heads "
                 f"of {self.head_dim}",
             )
         if m == 0:
             return torch.empty(0, self.n_out, dtype=torch.bfloat16)
+        if slots is None:
+            slots = _unread_slots()
         rows, slots_end = table[0], stored[0] // self.kv_heads * block
         checked = plan.buffers.get("block_checked")
         if (

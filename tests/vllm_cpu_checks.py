@@ -15,6 +15,8 @@
   without +inf next to a NaN.
 - ``assert_parallel(kernel, args, phases)``: the kernel's ``phases`` top-level
   grids all run in parallel.
+- ``assert_native(prepared, work, calls)``: ``work()`` makes ``calls`` calls of
+  the entries of ``prepared`` (a ``Prepared``), and all of them run natively.
 - ``fresh_prepared(monkeypatch, module)``: the module's prepared-call
   registries and cached kernel factories replaced by empty ones for the
   test, e.g. to run its kernels in Helion's reference mode.
@@ -71,6 +73,35 @@ def assert_parallel(kernel, args, phases: int) -> None:
     from helion_mlir_backend import generate_mlir
 
     assert str(generate_mlir(kernel, list(args))).count("scf.forall (") == phases
+
+
+def _native_runs(prepared) -> dict[int, tuple]:
+    runs = {}
+    for entry in list(prepared.entries.values()):
+        for bound in list(getattr(entry.kernel, "_bound_kernels", {}).values()):
+            run = getattr(bound, "_run", None)
+            if hasattr(run, "refusals"):
+                runs[id(run)] = (run, run.native_calls, run.refusals)
+    return runs
+
+
+def assert_native(prepared, work, calls: int) -> None:
+    """Pass the model's own tensors: a native call refuses arguments that don't fit
+    its plan (e.g. a size the kernel never reads, kept from the priming run) and
+    takes the general path, with the same values, only many times slower."""
+    before = _native_runs(prepared)
+    work()
+    native = 0
+    for key, (run, count, refusals) in _native_runs(prepared).items():
+        _, count_before, refused_before = before.get(
+            key, (run, 0, (0,) * len(refusals))
+        )
+        assert refusals == refused_before, (
+            f"refused: (check, argument) {run.last_refusal}, counts per check "
+            f"{refusals}, before {refused_before}"
+        )
+        native += count - count_before
+    assert native == calls, f"{native} of {calls} calls ran natively"
 
 
 def fresh_prepared(monkeypatch, module) -> None:

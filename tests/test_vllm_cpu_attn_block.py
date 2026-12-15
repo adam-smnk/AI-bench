@@ -9,6 +9,7 @@ import itertools
 
 import pytest
 import torch
+from vllm_cpu_checks import assert_native
 from vllm_cpu_checks import assert_parallel
 from vllm_cpu_checks import in_threads
 from vllm_cpu_checks import kernel_test
@@ -28,6 +29,8 @@ SMALL, LARGE_BLOCKS, NARROW_HEADS, LLAMA, ONE_KV_HEAD = (
     (32, 8, 128, 4096, 4096, 128),
     (4, 1, 64, 128, 128, 32),
 )
+# CellGemma's layers with a sliding window and without.
+SLIDING, GLOBAL = (8, 2, 256, 2560, 2560, 256), (8, 2, 512, 2560, 2560, 128)
 # Requests (query tokens, KV length): decodes, prompts, both; slots and rows
 # that start or end inside a group of 16 or a block. The longest decode has its KV
 # blocks split over threads.
@@ -80,7 +83,7 @@ def _cos_sin(d):
 
 
 @functools.cache
-def _weights(shape, norm=False):
+def _weights(shape, norm=False, norm_v=False):
     from helion_mlir_cpu_utils.vllm_attn_block import FusedAttention
 
     hq, hk, d, k, n, _ = shape
@@ -88,7 +91,21 @@ def _weights(shape, norm=False):
     qkv = (torch.randn((hq + 2 * hk) * d, k) * k**-0.5).to(torch.bfloat16)
     o = (torch.randn(n, hq * d) * (hq * d) ** -0.5).to(torch.bfloat16)
     norms = _norms(shape) if norm else ()
-    return qkv, o, _cos_sin(d), FusedAttention(qkv, o, hq, hk, d, *norms)
+    return qkv, o, _cos_sin(d), FusedAttention(qkv, o, hq, hk, d, *norms, norm_v=norm_v)
+
+
+@functools.cache
+def _shared_weights(shape):
+    """A layer that reads another's keys and values: its q projection (and unused
+    columns for k and v), which isn't that layer's, and its block."""
+    from helion_mlir_cpu_utils.vllm_attn_block import FusedAttention
+
+    hq, hk, d, *_ = shape
+    qkv, o, _, _ = _weights(shape)
+    qkv = qkv.flip(1)
+    q_norm = _norms(shape)[0].flip(0)
+    block = FusedAttention(qkv[: hq * d], o, hq, hk, d, q_norm, stores_kv=False)
+    return qkv, q_norm, block
 
 
 @functools.cache
@@ -133,7 +150,7 @@ class _Step:
         )
         self.lengths = torch.tensor([r[1] for r in requests], dtype=torch.int32)
 
-    def plan(self, shape):
+    def plan(self, shape, window=-1):
         from helion_mlir_cpu_utils.vllm_paged_attention import get_scheduler_metadata
 
         hq, hk, d, _, _, bs = shape
@@ -146,7 +163,7 @@ class _Step:
             torch.bfloat16,
             self.starts,
             True,
-            -1,
+            window,
             "amx",
             block_size=bs,
         )
@@ -175,20 +192,38 @@ def _fused(shape, step, key_cache, value_cache, block=None, **other):
     return (block or _weights(shape)[3])(**{**args, **other})
 
 
-def _separate(shape, step, key_cache, value_cache, norm=False):
+def _normed(v, heads, d):
+    """v's norm without a weight: that of q with ones, rotated by nothing."""
+    from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
+
+    ones = torch.ones(d, dtype=v.dtype)
+    still = (torch.arange(d) < d // 2).to(v.dtype)[None]
+    at = torch.zeros(v.shape[0], dtype=torch.int64)
+    three = torch.cat([v] * 3, 1)
+    return qk_norm_rope(three, at, still, heads, heads, d, ones, ones)[0]
+
+
+def _separate(
+    shape, step, key_cache, value_cache, norm=False, norm_v=False, window=-1, shared=()
+):
+    """``shared``: the linear and the q norm of a layer that stores nothing."""
     from helion_mlir_cpu_utils import vllm_paged_attention as pa
     from helion_mlir_cpu_utils.vllm_rope import qk_norm_rope
 
     hq, hk, d, _, _, _ = shape
     rows = step.x.shape[0]
     qkv, o = _linears(shape)
-    y = qkv(step.x)
     norms = _norms(shape) if norm else ()
+    if shared:
+        qkv, norms = shared[0], (shared[1],) * 2
+    y = qkv(step.x)
     q, k = qk_norm_rope(y, step.positions, _weights(shape)[2], hq, hk, d, *norms)
-    v = y[:, (hq + hk) * d :].reshape(rows, hk, d)
-    pa.reshape_and_cache(
-        k.view(rows, hk, d), v, key_cache, value_cache, step.slots, "amx"
-    )
+    v = y[:, (hq + hk) * d :]
+    v = (_normed(v, hk, d) if norm_v else v).reshape(rows, hk, d)
+    if not shared:
+        pa.reshape_and_cache(
+            k.view(rows, hk, d), v, key_cache, value_cache, step.slots, "amx"
+        )
     out = torch.empty(rows, hq, d, dtype=torch.bfloat16)
     pa.attention_with_kv_cache(
         q.view(rows, hq, d),
@@ -200,10 +235,10 @@ def _separate(shape, step, key_cache, value_cache, norm=False):
         d**-0.5,
         True,
         None,
-        -1,
+        window,
         step.table,
         0.0,
-        step.plan(shape),
+        step.plan(shape, window),
         None,
     )
     return o(out.view(rows, hq * d))
@@ -213,7 +248,15 @@ def _bf16(z):
     return z.to(torch.bfloat16).double()
 
 
-def _f64(shape, step, whole, norm=False, stored=lambda z: z):
+def _f64(
+    shape,
+    step,
+    whole,
+    norm=False,
+    norm_v=False,
+    window=1 << 30,
+    stored=lambda z: z,
+):
     """The block in f64; ``whole`` is the cache before the step. ``stored`` is
     applied to every value that a bf16 block stores or multiplies by: with
     :func:`_bf16` this is the best such a block can do."""
@@ -238,6 +281,8 @@ def _f64(shape, step, whole, norm=False, stored=lambda z: z):
             )
         )
     q, k, v = stored(rotate(q)), stored(rotate(k)), v.unflatten(-1, (hk, d))
+    if norm_v:
+        v = stored(v * (v.square().mean(-1, keepdim=True) + 1e-6).rsqrt())
     outs, at = [], 0
     for r, (ql, kvl) in enumerate(step.requests):
         blocks = step.table[r, : -(-kvl // bs)].long()
@@ -247,8 +292,8 @@ def _f64(shape, step, whole, norm=False, stored=lambda z: z):
         vv[:, kvl - ql :] = v[at : at + ql].transpose(0, 1)
         kk, vv = (z.repeat_interleave(hq // hk, 0) for z in (kk, vv))
         s = q[at : at + ql].transpose(0, 1) @ kk.transpose(1, 2) * d**-0.5
-        later = torch.arange(kvl)[None] > torch.arange(kvl - ql, kvl)[:, None]
-        s = s.masked_fill(later, -torch.inf)
+        ahead = torch.arange(kvl)[None] - torch.arange(kvl - ql, kvl)[:, None]
+        s = s.masked_fill((ahead > 0) | (ahead <= -window), -torch.inf)
         weights = (s - s.amax(-1, keepdim=True)).exp()
         mean = stored(weights) @ vv / weights.sum(-1, keepdim=True)
         outs.append(stored(mean).transpose(0, 1).flatten(1))
@@ -258,6 +303,10 @@ def _f64(shape, step, whole, norm=False, stored=lambda z: z):
 
 def _error(got, ref):
     return float((got.double() - ref).abs().max() / ref.abs().max())
+
+
+def _rms_error(got, ref):
+    return float((got.double() - ref).square().mean().sqrt())
 
 
 @kernel_test
@@ -308,10 +357,90 @@ def test_q_and_k_norm(shape, requests):
         assert torch.equal(fused, separate)
         ref = _f64(shape, step, old, norm=True)
         rounded = _f64(shape, step, old, norm=True, stored=_bf16)
-        assert _error(out, ref) <= 1.3 * _error(rounded, ref)
+        assert _rms_error(out, ref) <= 1.05 * _rms_error(rounded, ref)
         assert _error(_fused(shape, step, *rest), ref) > 5e-2
         assert not torch.equal(plain, fused)
     assert all(entry.native for entry in _weights(shape, True)[3]._entries.values())
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    "shape,window,requests",
+    [
+        *((SMALL, window, r) for window in (-1, 64, 40) for r in (DECODES, MIXED)),
+        (LARGE_BLOCKS, 64, MIXED),
+        (NARROW_HEADS, 100, MIXED),
+        # Below, at and past the window; first blocks read in part.
+        (SLIDING, 512, [(1, 3), (1, 512), (1, 513), (1, 1100)]),
+        (SLIDING, 512, [(100, 100), (1, 700)]),
+        # The step's tokens open a new block, and cross into one.
+        (SLIDING, 512, [(1, 257), (1, 769), (20, 265), (300, 800)]),
+        (SLIDING, 512, [(514, 514)]),
+        (SLIDING, 512, [(1500, 1500)]),
+        (GLOBAL, -1, [(1, 3), (1, 512), (1, 1100)]),
+        (GLOBAL, -1, [(514, 514), (1, 130)]),
+        (GLOBAL, -1, [(1, 129), (20, 137), (200, 400)]),
+        # 17 to 32 rows: as tall a tile as a cache line of the KV store is long.
+        (SLIDING, 512, [(1, 241 + i) for i in range(17)]),
+        (GLOBAL, -1, [(1, 113 + i) for i in range(17)]),
+        (SLIDING, 512, [(25, 600)]),
+    ],
+    ids=str,
+)
+def test_norm_of_v_window_and_a_layer_without_kv(shape, window, requests):
+    """CellGemma's layers: one with a norm of q, k and v (v's without a weight), then
+    one that projects only q and reads what the first stored in the same step. Both
+    bit for bit the separate kernels', the first also as near f64 as rounding to bf16
+    allows; the second leaves the cache alone."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    block = _weights(shape, True, True)[3]
+    weight, q_norm, reader = _shared_weights(shape)
+    other = PrepackedLinear(weight), q_norm
+    for seed in (0, 1):
+        step = _Step(shape, requests, seed)
+        old, *_ = _cache(shape)
+        fused, *views = _cache(shape)
+        separate, *others = _cache(shape)
+        plan = step.plan(shape, window)
+        out = _fused(shape, step, *views, block, plan=plan)
+        options = {"norm": True, "norm_v": True, "window": window}
+        assert torch.equal(out, _separate(shape, step, *others, **options))
+        assert torch.equal(fused, separate)
+        if window < 0:
+            options.pop("window")
+        ref = _f64(shape, step, old, **options)
+        rounded = _f64(shape, step, old, **options, stored=_bf16)
+        assert _rms_error(out, ref) <= 1.05 * _rms_error(rounded, ref)
+        read = _fused(shape, step, *views, reader, plan=plan, slots=None)
+        alone = _separate(shape, step, *others, window=window, shared=other)
+        assert torch.equal(read, alone)
+        assert torch.equal(fused, separate)
+        assert not torch.equal(read, out)
+    for each in (block, reader):
+        assert all(entry.native for entry in each._entries.values())
+
+
+@kernel_test
+@pytest.mark.parametrize("shape", [SLIDING, GLOBAL], ids=str)
+def test_cellgemma_calls_run_natively(shape):
+    """Both of CellGemma's layers' blocks, called as in the model (the second
+    without slots), at decode and prompt sizes."""
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    block, reader = _weights(shape, True, True)[3], _shared_weights(shape)[2]
+    window = 512 if shape == SLIDING else -1
+    requests = [[(1, 300)], [(1, 3), (1, 700), (1, 129)], [(25, 600)], [(514, 514)]]
+    steps = [_Step(shape, r) for r in requests]
+
+    def work():
+        for step in steps:
+            plan = step.plan(shape, window)
+            _, *views = _cache(shape)
+            _fused(shape, step, *views, block, plan=plan)
+            _fused(shape, step, *views, reader, plan=plan, slots=None)
+
+    assert_native(ab._PREPARED, work, 2 * len(steps))
 
 
 @kernel_test
@@ -515,6 +644,15 @@ def test_refuses_at_construction():
     for norms in ((w,), (None, w), (w, w[:32]), (w[:, None], w[:, None])):
         with pytest.raises(ValueError, match="q_norm and k_norm"):
             FusedAttention(qkv, o, 8, 2, 64, *norms)
+    for block, options, what in (
+        (qkv, {"norm_v": True}, "norm_v"),
+        (qkv, {"stores_kv": False}, "without k and v"),
+        (qkv[:512], {}, "FusedAttention"),
+        (qkv[:512], {"stores_kv": False, "q_norm": w, "k_norm": w}, "no k_norm"),
+        (qkv[:512], {"stores_kv": False, "q_norm": w, "norm_v": True}, "norm_v"),
+    ):
+        with pytest.raises(ValueError, match=what):
+            FusedAttention(block, o, 8, 2, 64, **options)
     qkv, o = (
         torch.zeros(s, dtype=torch.bfloat16) for s in ((12 * 96, 256), (256, 768))
     )
@@ -537,14 +675,27 @@ def test_few_compiles_for_any_prompt():
 @pytest.mark.parametrize("norm", [False, True])
 def test_every_product_reaches_amx(shape, rows, q_tile, norm):
     """qkv, scores, values and o, in the decode and the prompt forms, for heads
-    wider than a KV block, narrower and equal; and all five phases run in parallel.
-    One off AMX or on one thread gives the same values within rounding, only many
-    times slower."""
+    wider than a KV block, narrower and equal."""
+    _check_form(shape, _weights(shape, norm)[3], rows, q_tile)
+
+
+@kernel_test
+@pytest.mark.parametrize("rows,q_tile", [(1, 1), (514, 16), (2048, 16)])
+@pytest.mark.parametrize("shape", [SLIDING, GLOBAL], ids=str)
+@pytest.mark.parametrize("stores_kv", [True, False])
+def test_every_product_of_cellgemma_reaches_amx(shape, rows, q_tile, stores_kv):
+    block = _weights(shape, True, True)[3] if stores_kv else _shared_weights(shape)[2]
+    _check_form(shape, block, rows, q_tile)
+
+
+def _check_form(shape, block, rows, q_tile):
+    """The products are on AMX, and all five phases run in parallel. One off AMX or
+    on one thread gives the same values within rounding, only many times slower."""
     from test_helion_mlir_cpu_models import _amx_contractions
 
     from helion_mlir_cpu_utils import vllm_attn_block as ab
 
-    _, _, cos_sin, block = _weights(shape, norm)
+    cos_sin = _cos_sin(shape[2])
     cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
     key = (ab.row_tiles(rows), cache.shape, cos_sin.shape, shape[5], k_row, v_row)
     _, kernel, prime, bound, *_ = block.form((*key, q_tile, 0.1), cos_sin, cache)
