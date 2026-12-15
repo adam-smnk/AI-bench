@@ -111,6 +111,52 @@ def test_layer_tail_form_checks_its_arguments():
 
 
 @kernel_test
+@pytest.mark.parametrize("kind", ["mlp", "rms_norm", "norm_add_norm", "tail"])
+def test_fallbacks_take_refused_arguments(kind):
+    """A strided x: the form's call refuses it, its fallback gives the wrapper's
+    bits. An x of another width: the fallback raises, as the wrapper does."""
+    from helion_mlir_cpu_utils.vllm_gemma4_layer import norm_add_norm
+    from helion_mlir_cpu_utils.vllm_gemma4_layer import norm_add_norm_form
+    from helion_mlir_cpu_utils.vllm_norm import rms_norm
+    from helion_mlir_cpu_utils.vllm_norm import rms_norm_form
+    from helion_mlir_cpu_utils.vllm_prepared import REFUSED
+
+    rows = 16
+    empty = lambda n: torch.empty(rows, n, dtype=torch.bfloat16)  # noqa: E731
+    if kind == "mlp":
+        _, _, mlp = _case(512, 256, 256)
+        torch.manual_seed(5)
+        n, x, slots = 256, torch.randn(rows, 256, dtype=torch.bfloat16), {}
+        made = [mlp(x)]
+        form = mlp.form(rows)
+    else:
+        n, p = SMALL
+        weight, _, _, _, next_weight = _weights(n, p)
+        x, residual, inputs = _inputs(rows, n, p, seed=9)
+        if kind == "rms_norm":
+            made, slots = [rms_norm(x, weight, EPS)], {}
+            form = rms_norm_form(torch.bfloat16, n, weight, EPS)
+        elif kind == "norm_add_norm":
+            made = list(norm_add_norm(x, residual, weight, next_weight, EPS))
+            slots = {"residual": residual, "total": empty(n), "out": empty(n)}
+            form = norm_add_norm_form(n, EPS, weight, next_weight)
+        else:
+            tail = _tail(n, p, 2, 1.0)
+            made = list(tail(x, residual, inputs, next_weight))
+            form = tail.form(rows, inputs.shape[1], next_weight)
+            slots = {"residual": residual, "inputs": inputs}
+            slots |= {"out": empty(n), "next_x": empty(n)}
+    strided = torch.cat([x, x], 1)[:, : x.shape[1]]
+    bound = _bind(form, x=strided, **slots)
+    assert form.call(*bound) is REFUSED
+    bound = _bind(form, x=strided, **slots)
+    got = _results(form, bound, form.fallback(*bound))
+    assert all(torch.equal(a, b) for a, b in zip(got, made, strict=True))
+    with pytest.raises((ValueError, RuntimeError)):
+        form.fallback(*_bind(form, x=x[:, :-32].contiguous(), **slots))
+
+
+@kernel_test
 def test_forms_are_none_before_a_first_call():
     from helion_mlir_cpu_utils.vllm_gemma4_layer import LayerTail
 
