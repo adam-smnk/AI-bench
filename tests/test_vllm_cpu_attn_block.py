@@ -524,6 +524,24 @@ def test_bits_at_the_served_sizes():
 
 
 @kernel_test
+def test_served_steps_without_a_norm_run_natively():
+    """Llama-3.1-8B's block, which has no norm, at served steps of 3, 20, 514 and
+    1031 rows: every call runs natively. (A norm's sizes fixed only where it is
+    given once took every call of a block without one off the native path.)"""
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+
+    steps = [_Step(LLAMA, SERVED[i]) for i in (0, 1, 2, 4)]
+    for step in steps:  # (the first call of a form makes it)
+        _fused(LLAMA, step, *_cache(LLAMA)[1:])
+
+    def work():
+        for step in steps:
+            _fused(LLAMA, step, *_cache(LLAMA)[1:])
+
+    assert_native(ab._PREPARED, work, len(steps))
+
+
+@kernel_test
 def test_negative_slots_are_not_written():
     """Tokens without a slot leave the cache alone, inside a whole group too."""
     shape = SMALL
