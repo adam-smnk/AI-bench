@@ -217,6 +217,8 @@ def _rope64(qkv, pos, cache, hq, hkv, d, qw, kw, eps):
         (23, 32, 8, 64, False),
         (130, 14, 2, 64, False),
         (65, 32, 8, 128, True),
+        (5, 40, 8, 128, True),
+        (3, 14, 2, 64, True),
     ],
 )
 def test_qk_norm_rope(tokens, hq, hkv, d, norm, dtype):
