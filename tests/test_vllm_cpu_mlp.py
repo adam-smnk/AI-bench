@@ -8,6 +8,7 @@ the activation. The kernels compile, so these tests run only with
 """
 
 import functools
+import importlib
 
 import pytest
 import torch
@@ -319,13 +320,29 @@ _FIXED_TILES = {
 
 @pytest.mark.parametrize(("sizes", "tiles"), _FIXED_TILES.items())
 def test_tiles_of_models_with_a_panel_per_thread(monkeypatch, sizes, tiles):
-    """Test the rules for fewer panels than threads leave these models' alone."""
+    """Test the rules for fewer panels than threads leave these models' alone,
+    on cores with 2 MiB of L2 each, whatever this machine has."""
     monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", 2 << 20)
     from helion_mlir_cpu_utils.vllm_mlp import mlp_tiles
     from helion_mlir_cpu_utils.vllm_mlp import tiled_rows
 
     for rows, want in tiles.items():
         assert mlp_tiles(tiled_rows(rows), *sizes) == want
+
+
+def test_tiles_follow_the_l2_size(monkeypatch):
+    """Test the down tiles depend on the L2 size, so the test above has to fix
+    it: with 4 MiB, Qwen3-8B's down phase takes other tiles."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    monkeypatch.setattr(matmul_mod, "_L2_BYTES", 4 << 20)
+    from helion_mlir_cpu_utils.vllm_mlp import mlp_tiles
+    from helion_mlir_cpu_utils.vllm_mlp import tiled_rows
+
+    sizes = (4096, 12288, 4096)
+    assert mlp_tiles(tiled_rows(512), *sizes) != _FIXED_TILES[sizes][512]
 
 
 def test_down_splits_rows_of_few_panels(monkeypatch):
