@@ -39,6 +39,7 @@ from .vllm_mlp import split_rows
 from .vllm_paged_attention import ON_CLEAR
 from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import Entry
+from .vllm_prepared import Form
 from .vllm_prepared import Prepared
 from .vllm_prepared import as_dense
 from .vllm_prepared import constant
@@ -324,6 +325,95 @@ def norm_add_norm(
     return total, out
 
 
+def norm_add_norm_form(
+    width: int, epsilon: float, weight: Tensor, next_weight: Tensor
+) -> Form | None:
+    """The :class:`~.vllm_prepared.Form` of :func:`norm_add_norm` with these
+    weights, any rows: args ``("x", "residual", weight, next_weight, "total",
+    "out")``, written into ``total`` and ``out``. None before a first call."""
+    entry = _PREPARED.get(("norm_add_norm", width, epsilon))
+    if entry is None or not entry.native:
+        return None
+
+    def fallback(x, residual, weight, next_weight, total, out):
+        made = norm_add_norm(x, residual, weight, next_weight, epsilon)
+        total.copy_(made[0])
+        out.copy_(made[1])
+
+    return Form(
+        ("norm_add_norm", width, epsilon, id(entry)),
+        entry.call,
+        ("x", "residual", as_dense(weight), as_dense(next_weight), "total", "out"),
+        ("total", "out"),
+        fallback,
+    )
+
+
+def step_slots(
+    plan,
+    positions: Tensor,
+    slots: Tensor | None,
+    block_table: Tensor,
+    query_start_loc: Tensor,
+    seq_lens: Tensor,
+    block: int,
+    cache: Tensor,
+    cos_sin: Tensor,
+    heads: tuple[int, int, int],
+) -> dict[str, object]:
+    """The tensors of one step of one KV group for the attention blocks'
+    :class:`~.vllm_prepared.Form` slots: ``positions``, ``cos_sin``, ``slots``,
+    ``cache``, ``block_table``, ``step 0`` ... (the step's arrays of the plan),
+    ``query_start_loc``, ``seq_lens``. ``cache`` is the rows view
+    (:func:`~.vllm_attn_block.cache_rows`) of the cache the blocks read;
+    ``slots`` None: blocks that store no keys and values (they get the
+    kernel's stand-in). ``heads`` are the blocks' (query heads, KV heads,
+    head size). Checks once per step, RoPE table and cache what the kernels
+    don't look at: positions within the table's rows, slots within the
+    cache, the plan's shape against the blocks'. Make it once per step and
+    group; a layer binds its Form's arguments from it."""
+    from . import vllm_attn_block as ab
+    from .vllm_paged_attention import check_slots
+    from .vllm_prepared import check_index_range
+
+    m = int(positions.shape[0])
+    q_heads, kv_heads, head_dim = heads
+    require(
+        positions.dtype == torch.int64
+        and positions.shape == (m,)
+        and (slots is None or (slots.dtype == torch.int64 and slots.shape == (m,)))
+        and plan.qshape == (m, q_heads, head_dim)
+        and plan.num_kv_heads == kv_heads
+        and cos_sin.dim() == 2
+        and cos_sin.shape[1] == head_dim,
+        "step_slots",
+        f"a step of {m} tokens with positions {tuple(positions.shape)}, a plan of "
+        f"{plan.qshape} and {plan.num_kv_heads} KV heads, and a RoPE table "
+        f"{tuple(cos_sin.shape)} for blocks of {heads}",
+    )
+    # By the bound each is checked against, and the tensor it was checked for
+    # (held here, so its identity stays its own).
+    checked = plan.buffers.setdefault("gemma4_checked", {})
+    rows, slots_end = int(cos_sin.shape[0]), int(cache.shape[0]) // kv_heads * block
+    if checked.get(("positions", rows)) is not positions:
+        check_index_range("positions", positions, rows, "step_slots")
+        checked["positions", rows] = positions
+    if slots is not None and checked.get(("slots", slots_end)) is not slots:
+        check_slots("slots", slots, slots_end, "step_slots")
+        checked["slots", slots_end] = slots
+    arrays = ab._step_arrays(plan, block)
+    return {
+        "positions": positions,
+        "cos_sin": cos_sin,
+        "slots": ab._unread_slots() if slots is None else slots,
+        "cache": cache,
+        "block_table": block_table,
+        **{f"step {k}": t for k, t in enumerate(arrays)},
+        "query_start_loc": query_start_loc,
+        "seq_lens": seq_lens,
+    }
+
+
 class _Buffers:
     """The tail's tensors between its phases, for up to the most rows seen: every
     layer's call reuses them, one call at a time (``_LOCK``)."""
@@ -474,6 +564,57 @@ class LayerTail:
                     (hl.constexpr(more), hl.constexpr(self.epsilon)),
                 )
         return entry, tiles
+
+    def form(
+        self, rows: int, layers: int, next_weight: Tensor | None = None
+    ) -> Form | None:
+        """The :class:`~.vllm_prepared.Form` of calls of ``rows`` rows with
+        per-layer inputs of ``layers`` layers: args ``("x", "residual",
+        "inputs", ...the layer's tensors and buffers..., "out", next_weight,
+        "next_x")``, written into ``out`` (and with ``next_weight`` the next
+        layer's normed input ``next_x``). Without ``next_weight`` the last two
+        are the kernel's stand-ins, never read or written. None before a call
+        of these rows compiled it."""
+        n, p = self.width, self.inputs_width
+        require(
+            self.layer < layers,
+            "LayerTail",
+            f"per-layer inputs of {layers} layers have no layer {self.layer}",
+        )
+        more = next_weight is not None
+        tiles = tail_tiles(tail_rows(rows), n, p)
+        entry = _PREPARED.get(("tail", tiles, n, p, layers, self.epsilon, more))
+        if entry is None or not entry.native:
+            return None
+        with _LOCK:
+            between = tuple(
+                _BUFFERS.get(name, rows, shape, dtype)
+                for name, shape, dtype in self._shapes(tiles)
+            )
+        return Form(
+            ("tail", rows, layers, more, id(entry)),
+            entry.call,
+            (
+                *("x", "residual", "inputs", self._layer, *self._weights),
+                *(*between, "out"),
+                as_dense(next_weight) if more else _unused_weight(n),
+                "next_x" if more else _unused_rows(n),
+            ),
+            ("out", "next_x") if more else ("out",),
+            self._fallback,
+        )
+
+    def _fallback(self, x, residual, inputs, *args) -> None:
+        """A form's call through the checked path, written into its ``out`` (and
+        ``next_x``)."""
+        out, next_weight, next_x = args[-3:]
+        more = next_x is not _unused_rows(self.width)
+        made = self(x, residual, inputs, next_weight if more else None)
+        if more:
+            out.copy_(made[0])
+            next_x.copy_(made[1])
+        else:
+            out.copy_(made)
 
     def __call__(
         self,

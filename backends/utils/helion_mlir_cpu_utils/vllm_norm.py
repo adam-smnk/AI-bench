@@ -176,6 +176,24 @@ def _weight(weight: Tensor | None, hidden: int) -> Tensor:
     return _ones(hidden) if weight is None else as_dense(weight)
 
 
+def rms_norm_form(x_dtype, hidden: int, weight: Tensor, epsilon: float):
+    """The :class:`~.vllm_prepared.Form` of :func:`rms_norm` of 2-D rows with
+    ``weight``, any rows: args ``("x", weight)``, a new result. None before a
+    first call."""
+    from .vllm_prepared import Form
+
+    entry = _CALLS.get(("rms", x_dtype, hidden, weight.dtype, epsilon, False))
+    if entry is None or not entry.native:
+        return None
+    return Form(
+        ("rms_norm", hidden, epsilon, id(entry)),
+        entry.call,
+        ("x", as_dense(weight)),
+        (),
+        lambda x, weight: rms_norm(x, weight, epsilon),
+    )
+
+
 def rms_norm(
     x: Tensor, weight: Tensor | None, epsilon: float, variance_size: int | None = None
 ) -> Tensor:

@@ -52,6 +52,7 @@ from .vllm_paged_attention import ON_CLEAR
 from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import REFUSED
 from .vllm_prepared import Entry
+from .vllm_prepared import Form
 from .vllm_prepared import Prepared
 from .vllm_prepared import as_dense
 from .vllm_prepared import require
@@ -381,6 +382,26 @@ class PrepackedGatedMLP:
             )
             made = self._entries[rows] = (entry, weights)
         return made
+
+    def form(self, rows: int) -> Form | None:
+        """The :class:`~.vllm_prepared.Form` of calls of ``rows`` rows: args
+        ``("x", activation, *weights)``, a new result. None where x is staged
+        (:func:`run_rows`), or before a call of these rows compiled it."""
+        if run_rows(rows) != rows:
+            return None
+        made = self._entries.get(tiled_rows(rows))
+        if made is None or not made[0].native:
+            return None
+        entry, weights = made
+        with _LOCK:
+            hs = _HS.get(rows, self.inter)
+        return Form(
+            ("mlp", rows, id(entry)),
+            entry.call,
+            ("x", hs, *weights),
+            (),
+            lambda x, *_: self(x),
+        )
 
     def __call__(self, x: Tensor) -> Tensor:
         if x.dim() != 2 or x.shape[1] != self.k or x.dtype != torch.bfloat16:
