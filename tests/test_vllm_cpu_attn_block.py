@@ -617,12 +617,13 @@ def test_negative_slots_are_not_written():
 def test_layers_share_the_forms_and_no_results():
     """A second block of the same sizes compiles nothing; results stay valid while
     the next call runs, also after the buffers were freed; two threads' calls don't
-    mix."""
+    mix. A form made before the buffers were freed has another key than one made
+    after, and the later one binds none of its buffers."""
     from helion_mlir_cpu_utils import vllm_attn_block as ab
     from helion_mlir_cpu_utils.vllm_paged_attention import clear_fast_paths
 
     shape = SMALL
-    qkv, o, _, first = _weights(shape)
+    qkv, o, cos_sin, first = _weights(shape)
     step = _Step(shape, [(7, 7)])
     out = _fused(shape, step, *_cache(shape)[1:])
     kept = out.clone()
@@ -632,9 +633,23 @@ def test_layers_share_the_forms_and_no_results():
     assert len(ab._PREPARED) == forms
     assert torch.equal(out, kept)
     assert not torch.equal(second, kept)
+    cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
+    form_args = (7, cos_sin, cache, shape[5], k_row, v_row)
+    form_args += (step.plan(shape).q_tile, shape[2] ** -0.5)
+    before = first.form(*form_args)
+    assert before.key == first.form(*form_args).key
+    buffers = (ab._STAGE, ab._QUERIES, ab._OUTPUTS)
+    held = {b._flat.untyped_storage().data_ptr() for b in buffers}
     clear_fast_paths()
     assert ab._STAGE._flat is ab._QUERIES._flat is ab._OUTPUTS._flat is None
     assert torch.equal(_fused(shape, step, *_cache(shape)[1:]), kept)
+    after = first.form(*form_args)
+    assert after.key != before.key
+    storages = lambda form: {  # noqa: E731
+        a.untyped_storage().data_ptr() for a in form.args if isinstance(a, torch.Tensor)
+    }
+    assert held <= storages(before)
+    assert not held & storages(after)
 
     def run(block, expected):
         for _ in range(20):

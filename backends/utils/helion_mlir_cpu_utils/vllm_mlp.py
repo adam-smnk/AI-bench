@@ -49,6 +49,7 @@ from .matmul import stage_rows_kernel
 from .vllm_attn_block import _Buffer
 from .vllm_ops import ACTIVATIONS
 from .vllm_paged_attention import ON_CLEAR
+from .vllm_paged_attention import clears
 from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import REFUSED
 from .vllm_prepared import Entry
@@ -396,7 +397,7 @@ class PrepackedGatedMLP:
         with _LOCK:
             hs = _HS.get(rows, self.inter)
         return Form(
-            ("mlp", rows, id(entry)),
+            ("mlp", rows, id(entry), clears()),
             entry.call,
             ("x", hs, *weights),
             (),

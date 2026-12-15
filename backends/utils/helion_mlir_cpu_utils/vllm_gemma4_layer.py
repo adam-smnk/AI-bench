@@ -37,6 +37,7 @@ from .matmul import _panels_dot
 from .matmul import pack_b_vnni_t
 from .vllm_mlp import split_rows
 from .vllm_paged_attention import ON_CLEAR
+from .vllm_paged_attention import clears
 from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import Entry
 from .vllm_prepared import Form
@@ -592,7 +593,7 @@ class LayerTail:
                 for name, shape, dtype in self._shapes(tiles)
             )
         return Form(
-            ("tail", rows, layers, more, id(entry)),
+            ("tail", rows, layers, more, id(entry), clears()),
             entry.call,
             (
                 *("x", "residual", "inputs", self._layer, *self._weights),

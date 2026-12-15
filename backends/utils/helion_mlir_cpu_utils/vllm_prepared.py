@@ -387,7 +387,9 @@ class Form(NamedTuple):
     result through the checked path. ``key`` tells a kernel's forms apart
     (the rows and the kernel's prepared call), not the callers that bind
     them (e.g. layers of other weights): a cached sequence of calls is stale
-    when a key changes."""
+    when a key changes. A teardown frees the buffers forms bind and changes
+    the keys of later forms; a caller drops its older forms then, or they keep
+    the freed buffers alive."""
 
     key: Hashable
     call: Callable[..., object]

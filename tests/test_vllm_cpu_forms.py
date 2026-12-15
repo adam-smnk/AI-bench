@@ -157,6 +157,30 @@ def test_fallbacks_take_refused_arguments(kind):
 
 
 @kernel_test
+def test_forms_made_after_a_teardown():
+    """The MLP's and the tail's forms keep their keys until the buffers are freed;
+    forms made after that have other keys and bind none of the freed buffers."""
+    from helion_mlir_cpu_utils.vllm_paged_attention import clear_fast_paths
+
+    _, _, mlp = _case(512, 256, 256)
+    mlp(torch.zeros(16, 256, dtype=torch.bfloat16))
+    n, p = SMALL
+    tail = _tail(n, p, 2, 1.0)
+    x, residual, inputs = _inputs(16, n, p, seed=11)
+    tail(x, residual, inputs)
+    make = (lambda: mlp.form(16), lambda: tail.form(16, inputs.shape[1]))
+    before = [f() for f in make]
+    assert [f.key for f in before] == [f().key for f in make]
+    clear_fast_paths()
+    after = [f() for f in make]
+    for old, new in zip(before, after, strict=True):
+        assert old.key != new.key
+        held = {a.data_ptr() for a in old.args if isinstance(a, torch.Tensor)}
+        made = {a.data_ptr() for a in new.args if isinstance(a, torch.Tensor)}
+        assert held - made, "the later form binds every tensor of the earlier one"
+
+
+@kernel_test
 def test_forms_are_none_before_a_first_call():
     from helion_mlir_cpu_utils.vllm_gemma4_layer import LayerTail
 

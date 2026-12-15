@@ -52,6 +52,7 @@ from .vllm_paged_attention import _scratch
 from .vllm_paged_attention import _vnni_cache
 from .vllm_paged_attention import _vnni_views
 from .vllm_paged_attention import check_slots
+from .vllm_paged_attention import clears
 from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import REFUSED
 from .vllm_prepared import Entry
@@ -1069,4 +1070,5 @@ class FusedAttention:
             with _LOCK:
                 return self._general(entry, args)
 
-        return Form(("attention", rows, id(entry)), entry.call, args, (), fallback)
+        key = ("attention", rows, id(entry), clears())
+        return Form(key, entry.call, args, (), fallback)

@@ -799,10 +799,22 @@ def clear_fast_paths() -> None:
     """Forgets the calls kept for later ones (and the caches their views keep
     alive) and frees the memory kept between calls (:data:`ON_CLEAR`): for an
     engine's teardown. The compiled forms stay."""
+    global _CLEARS
     for d in (_WRITE_FAST, _ATTN_FAST, _ATTN_LAYERS, _WRITE_LAYERS, _DECODE_PLANS):
         d.clear()
     for free in ON_CLEAR:
         free()
+    _CLEARS += 1
+
+
+def clears() -> int:
+    """How often the memory kept between calls was freed: part of the keys of
+    the forms that bind it, so a form made before a teardown isn't taken for
+    one made after it."""
+    return _CLEARS
+
+
+_CLEARS = 0
 
 
 # What frees the memory that kernels of other modules keep between calls.
