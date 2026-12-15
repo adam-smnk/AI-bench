@@ -70,6 +70,8 @@ from __future__ import annotations
 from collections import OrderedDict
 import threading
 from typing import Callable
+from typing import Hashable
+from typing import NamedTuple
 from typing import Sequence
 
 import helion_mlir_backend
@@ -371,6 +373,27 @@ class Prepared:
 
 _CONSTANTS: dict[tuple, object] = {}
 _CONSTANTS_LOCK = threading.Lock()
+
+
+class Form(NamedTuple):
+    """A kernel's prepared call for one row count, for a caller that runs it
+    with arguments it binds once (a decoder layer's calls per step):
+    ``call(*args)`` with every ``str`` of ``args`` replaced by the tensor the
+    caller has under that name (x, the outputs, the step's tensors), each
+    tensor of ``args`` passed as it is (weights, constants, the kernel's own
+    buffers for these rows). It writes the arguments named in ``results``, or
+    returns a new tensor where ``results`` is empty; a refusal returns
+    ``REFUSED``, and ``fallback`` with the same arguments then gives the same
+    result through the checked path. ``key`` tells a kernel's forms apart
+    (the rows and the kernel's prepared call), not the callers that bind
+    them (e.g. layers of other weights): a cached sequence of calls is stale
+    when a key changes."""
+
+    key: Hashable
+    call: Callable[..., object]
+    args: tuple
+    results: tuple[str, ...]
+    fallback: Callable[..., object]
 
 
 def constant(key: tuple, factory: Callable[[], object]) -> object:

@@ -443,6 +443,72 @@ def test_cellgemma_calls_run_natively(shape):
     assert_native(ab._PREPARED, work, 2 * len(steps))
 
 
+def _bound(form, step, plan, shape, cache):
+    """``form``'s args with the step's tensors in place of their names."""
+    from helion_mlir_cpu_utils.vllm_attn_block import _step_arrays
+
+    named = {
+        "x": step.x,
+        "positions": step.positions,
+        "cos_sin": _weights(shape)[2],
+        "slots": step.slots,
+        "cache": cache,
+        "block_table": step.table,
+        **{f"step {i}": a for i, a in enumerate(_step_arrays(plan, shape[5]))},
+        "query_start_loc": step.starts,
+        "seq_lens": step.lengths,
+    }
+    return [named[a] if isinstance(a, str) else a for a in form.args]
+
+
+@kernel_test
+@pytest.mark.parametrize("shape", [SLIDING, GLOBAL], ids=str)
+def test_bound_calls_give_the_bits_of_checked_ones(shape):
+    """CellGemma's blocks, one storing keys and values and one reading them, called
+    through their forms with the step's tensors bound: natively, the bits of
+    ``__call__``, outputs and cache; a refused call (x not dense) falls back to the
+    same bits with the same arguments (steps of more than one row). The bound call
+    checks the tensors' types, sizes and strides only; the plan's sizes and
+    ``q_tile``, positions within ``cos_sin`` and slots within the cache are the
+    caller's checks, once per step."""
+    from helion_mlir_cpu_utils import vllm_attn_block as ab
+    from helion_mlir_cpu_utils.vllm_prepared import REFUSED
+
+    block, reader = _weights(shape, True, True)[3], _shared_weights(shape)[2]
+    window, scale = (512 if shape == SLIDING else -1), shape[2] ** -0.5
+    for requests in (
+        [(1, 300)],
+        [(1, 3 + 20 * i) for i in range(16)],
+        [(40, 170), (1, 33), (17, 17), (1, 1), (1, 160)],
+        [(25, 600)],
+        [(514, 514)],
+    ):
+        step = _Step(shape, requests)
+        plan = step.plan(shape, window)
+        checked, *views = _cache(shape)
+        out = [
+            _fused(shape, step, *views, block, plan=plan),
+            _fused(shape, step, *views, reader, plan=plan, slots=None),
+        ]
+        bound, *others = _cache(shape)
+        cache, k_row, v_row = ab.cache_rows(*others)
+        m = step.x.shape[0]
+        for b, ref in zip((block, reader), out):
+            form = b.form(
+                m, _weights(shape)[2], cache, shape[5], k_row, v_row, plan.q_tile, scale
+            )
+            args = _bound(form, step, plan, shape, cache)
+            got = []
+            assert_native(ab._PREPARED, lambda: got.append(form.call(*args)), 1)
+            assert torch.equal(got[0], ref), requests
+            assert torch.equal(bound, checked), requests
+            if m > 1:  # (a row's stride doesn't matter for one row)
+                args[0] = torch.cat([step.x, step.x], 1)[:, : shape[3]]
+                assert form.call(*args) is REFUSED
+                assert torch.equal(form.fallback(*args), ref), requests
+                assert torch.equal(bound, checked), requests
+
+
 @kernel_test
 def test_bits_at_the_served_sizes():
     """Llama-3.1-8B's block: queries, attention, output and the whole cache bit for
@@ -618,7 +684,7 @@ def test_the_priming_call_stays_in_its_buffers():
     cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
     cos_sin, block = _weights(shape)[2:]
     key = (ab.row_tiles(1), cache.shape, cos_sin.shape, bs, k_row, v_row, 16, 0.1)
-    _, _, prime, bound, *_ = block.form(key, cos_sin, cache)
+    _, _, prime, bound, *_ = block.kernel_form(key, cos_sin, cache)
     order, obuf = prime[12], prime[13]
     rows = 16 * heads // kv_heads  # per item and KV head
     assert order[:, 1].max() < kv_heads
@@ -698,7 +764,7 @@ def _check_form(shape, block, rows, q_tile):
     cos_sin = _cos_sin(shape[2])
     cache, k_row, v_row = ab.cache_rows(*_cache(shape)[1:])
     key = (ab.row_tiles(rows), cache.shape, cos_sin.shape, shape[5], k_row, v_row)
-    _, kernel, prime, bound, *_ = block.form((*key, q_tile, 0.1), cos_sin, cache)
+    _, kernel, prime, bound, *_ = block.kernel_form((*key, q_tile, 0.1), cos_sin, cache)
     assert_parallel(kernel, (*prime, *bound), 5)
     on_amx, left = _amx_contractions(kernel, (*prime, *bound))
     assert left == 0

@@ -54,6 +54,7 @@ from .vllm_paged_attention import check_slots
 from .vllm_prepared import PRIME_ROWS
 from .vllm_prepared import REFUSED
 from .vllm_prepared import Entry
+from .vllm_prepared import Form
 from .vllm_prepared import Prepared
 from .vllm_prepared import as_dense
 from .vllm_prepared import check_index_range
@@ -796,7 +797,7 @@ class FusedAttention:
             self._o_weight = pack_b_vnni_t(o.detach(), panel_columns(self.n_out))
         self._entries: dict[tuple, Entry] = {}
 
-    def form(self, key: tuple, cos_sin: Tensor, cache: Tensor) -> tuple:
+    def kernel_form(self, key: tuple, cos_sin: Tensor, cache: Tensor) -> tuple:
         """What a call's ``key`` compiles: the tiles, the kernel, arguments of
         ``PRIME_ROWS`` rows that store nothing, the constants, the views of the
         caller's tensors and the shapes past their rows."""
@@ -877,7 +878,9 @@ class FusedAttention:
 
     def _entry(self, key: tuple, cos_sin: Tensor, cache: Tensor) -> Entry:
         with torch.inference_mode(False):
-            tiles, kernel, prime, bound, views, shapes = self.form(key, cos_sin, cache)
+            tiles, kernel, prime, bound, views, shapes = self.kernel_form(
+                key, cos_sin, cache
+            )
             # The weights vary: every block of these sizes shares the entry.
             entry = self._entries[key] = _PREPARED.prepare(
                 (
@@ -988,13 +991,69 @@ class FusedAttention:
                 args += [_SUMS.get(m, self.n // BLOCK_N), *self._norm]
             result = entry.call(*args)
             if result is REFUSED:  # (of other dtypes too)
-                self._check_types(x, cos_sin, cache)
-                x3, stage, out = entry.consts
-                args[0] = x.view(m, *x3)
-                args[1] = args[1].view(m, *stage)
-                args[5] = cos_sin.view(-1, 2, self.head_dim // BLOCK_N, _HALF // 2, 2)
-                args[18] = args[18].view(m, *out)
-                if self._norm is not None:
-                    args[20] = args[20].view(m, self.n // self.head_dim, -1)
-                result = entry.kernel(*args, *entry.bound).view(m, self.n_out)
+                result = self._general(entry, args)
         return result
+
+    def _general(self, entry: Entry, args: list) -> Tensor:
+        """The call of ``args`` (a native call's) through the checked path."""
+        x, cos_sin, cache = args[0], args[5], args[7]
+        self._check_types(x, cos_sin, cache)
+        m = x.shape[0]
+        x3, stage, out = entry.consts
+        args[0] = x.view(m, *x3)
+        args[1] = args[1].view(m, *stage)
+        args[5] = cos_sin.view(-1, 2, self.head_dim // BLOCK_N, _HALF // 2, 2)
+        args[18] = args[18].view(m, *out)
+        if self._norm is not None:
+            args[20] = args[20].view(m, self.n // self.head_dim, -1)
+        return entry.kernel(*args, *entry.bound).view(m, self.n_out)
+
+    def form(
+        self,
+        rows: int,
+        cos_sin: Tensor,
+        cache: Tensor,
+        block: int,
+        k_row: int,
+        v_row: int,
+        q_tile: int,
+        scale: float,
+    ) -> Form | None:
+        """The :class:`~.vllm_prepared.Form` of calls of ``rows`` rows with this
+        ``cos_sin`` and ``cache`` (their sizes), as ``__call__`` takes them, and the
+        plan's ``q_tile``; None before such a call compiled it. It returns a new
+        ``[rows, N]``. Its args name the step's tensors: "x" (dense), "positions",
+        "cos_sin", "slots" (only where the block stores keys and values), "cache",
+        "block_table", "step 0" to "step 5" (``_step_arrays(plan, block)``),
+        "query_start_loc" and "seq_lens".
+
+        The call checks the tensors' types, sizes and strides. The caller checks,
+        once per step and before the first call: the plan's ``qshape`` is ``(rows,
+        heads, head dim)`` and its KV heads and ``q_tile`` are the block's and the
+        form's; positions lie in ``cos_sin``'s rows and slots below the cache's
+        end, as ``_check_step`` does. The form holds buffers that all blocks'
+        calls share: run one call at a time."""
+        key = (row_tiles(rows), cache.shape, cos_sin.shape, block, k_row, v_row)
+        entry = self._entries.get((*key, q_tile, scale))
+        if entry is None or not entry.native:
+            return None
+        with _LOCK:
+            args = (
+                *("x", _STAGE.get(rows, self.n), self._weight, self._dest),
+                *("positions", "cos_sin"),
+                "slots" if self._stores_kv else _unread_slots(),
+                *("cache", _QUERIES.get(rows * self.q_heads, self.head_dim)),
+                "block_table",
+                *(f"step {i}" for i in range(6)),
+                *("query_start_loc", "seq_lens"),
+                *(_OUTPUTS.get(rows, self.k_out), self._o_weight),
+            )
+            if self._norm is not None:
+                args += (_SUMS.get(rows, self.n // BLOCK_N), *self._norm)
+
+        def fallback(*args: object) -> Tensor:
+            args = [as_dense(args[0]), *args[1:]]
+            with _LOCK:
+                return self._general(entry, args)
+
+        return Form(("attention", rows, id(entry)), entry.call, args, (), fallback)
