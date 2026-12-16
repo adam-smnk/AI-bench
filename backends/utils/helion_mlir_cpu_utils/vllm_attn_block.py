@@ -213,18 +213,17 @@ def _attention_block(
                 )
             stage[tm, tp, :] = acc.to(stage.dtype)
             if sums is not None:
-                # (Row by row from the stage, the parameter and not its view: summed
-                # from ``acc``, the product is computed again in each of the sums'
-                # tiles. A row is a tile of ``tm``, and ``tp`` the tile itself, as in
-                # the store: the phase runs in parallel only if every access of the
-                # stage has the grid's own indices in the same form.)
-                for row in hl.tile(tm.begin, tm.end, block_size=1):
-                    for piece in hl.grid(panel // 32):
-                        y = stage[row, tp, piece * 32 + hl.arange(32)]
-                        y = y.to(torch.float32)
-                        at = place[tp.begin * (panel // 32) + piece]
-                        e = head_sum(piece_sums(y * y)).sum(-1).sum(-1)  # (of size 1)
-                        sums[row, at // (half // 16), at % (half // 16)] = e
+                # (From the stage, the parameter and not its view: summed from
+                # ``acc``, the product is computed again in each of the sums' tiles.
+                # The tile's rows at once, with ``tm`` and ``tp`` as in the store: the
+                # phase runs in parallel only if every access of the stage has the
+                # grid's own indices in the same form.)
+                for piece in hl.grid(panel // 32):
+                    y = stage[tm, tp, piece * 32 + hl.arange(32)]
+                    y = y.to(torch.float32)
+                    at = place[tp.begin * (panel // 32) + piece]
+                    e = head_sum(piece_sums(y * y)).sum(-1).sum(-1)  # [rows]
+                    sums[tm, at // (half // 16), at % (half // 16)] = e
     # The same tiles again: a thread finds its part of the stage in its cache.
     hl.barrier()
     for th, tr in hl.tile([panels, staged]):
