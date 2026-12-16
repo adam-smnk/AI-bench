@@ -1481,9 +1481,11 @@ def _split_chunk(blocks: np.ndarray, block: int, kv_heads: int, q_tile: int) -> 
     return chunk if busiest(chunk) * block < whole * block - price else 0
 
 
-# Most requests whose plan is made item by item in Python (numpy's fixed cost
-# per call is higher below; see _plan_items).
+# Most requests, and most tokens, of a plan made item by item in Python
+# (numpy's fixed cost per call is higher below; the loop's grows with the
+# tokens; see _plan_items).
 PLAN_LOOP_MAX = 16
+PLAN_LOOP_TOKENS = 64
 
 
 def _plan_items_loop(plan: AttentionPlan, cache_block: int) -> None:
@@ -1587,7 +1589,9 @@ def _plan_items_built(plan: AttentionPlan, cache_block: int) -> None:
     """Work items over the blocks the kernel walks (:func:`_walk_block`), in
     numpy (one pass per field, not per item: a step's plan is made per step)."""
     qsl, kvl, flags, split = plan.buffers["spec"]
-    if len(qsl) <= PLAN_LOOP_MAX + 1:
+    if len(qsl) <= PLAN_LOOP_MAX + 1 and (
+        not qsl or qsl[-1] - qsl[0] <= PLAN_LOOP_TOKENS
+    ):
         _plan_items_loop(plan, cache_block)
         return
     bsz = _walk_block(cache_block)

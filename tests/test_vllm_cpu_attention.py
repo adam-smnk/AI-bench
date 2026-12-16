@@ -1191,16 +1191,43 @@ def test_decode_splits_only_where_they_pay(
     assert max(int(t.sum()) for t in threads) == busiest
 
 
-def test_numpy_plans_equal_the_loop(monkeypatch):
-    """Plans of more than PLAN_LOOP_MAX requests are built in numpy: the same
-    items, tokens, phase-2 tokens and grid order as the Python loop over
-    random steps (mixed lengths, windows, dynamic causal, splits, thread
-    counts, block sizes up to sub-blocks). No kernel runs."""
+def test_plan_of_a_step_without_queries():
+    """A step without queries (an empty or a zero query_start_loc) gets a plan
+    without items. No kernel runs."""
     pa = _pa()
-    rnd = random.Random(5)
+    for qsl in (torch.empty(0, dtype=torch.int32), torch.zeros(1, dtype=torch.int32)):
+        kvl = torch.empty(0, dtype=torch.int32)
+        plan = pa.get_scheduler_metadata(
+            0, 8, 2, 64, kvl, torch.bfloat16, qsl, True, -1, "amx", True, block_size=16
+        )
+        assert plan.work.shape[0] == 0 and plan.tok.shape[0] == 0
+
+
+@pytest.mark.parametrize("few", [False, True])
+def test_numpy_plans_equal_the_loop(few, monkeypatch):
+    """Plans of more than PLAN_LOOP_MAX requests, or of more than
+    PLAN_LOOP_TOKENS tokens (``few``: up to PLAN_LOOP_MAX requests, prefills
+    of up to 2048 tokens among them), are built in numpy: the same items,
+    tokens, phase-2 tokens and grid order as the Python loop over random
+    steps (mixed lengths, windows, dynamic causal, splits, thread counts,
+    block sizes up to sub-blocks), and these plans don't take the loop. No
+    kernel runs."""
+    pa = _pa()
+    rnd = random.Random(6 if few else 5)
+    loop = pa._plan_items_loop
+
+    def no_loop(*_):
+        raise AssertionError("this plan was built by the loop")
+
+    monkeypatch.setattr(pa, "_plan_items_loop", no_loop)
     for _ in range(150):
         monkeypatch.setenv("OMP_NUM_THREADS", str(rnd.choice([1, 8, 64, 96])))
-        seq = _plan_spec(rnd, rnd.randint(pa.PLAN_LOOP_MAX + 1, 60))
+        if few:
+            seq = _plan_spec(rnd, rnd.randint(1, pa.PLAN_LOOP_MAX))
+            ql = rnd.randint(pa.PLAN_LOOP_TOKENS + 1, 2048)
+            seq[rnd.randrange(len(seq))] = (ql, ql + rnd.choice([0, 0, 37, 3000]))
+        else:
+            seq = _plan_spec(rnd, rnd.randint(pa.PLAN_LOOP_MAX + 1, 60))
         hq, hk = rnd.choice([(32, 8), (8, 2), (4, 4), (16, 1), (28, 4)])
         cu = torch.tensor([0] + [s[0] for s in seq]).cumsum(0, dtype=torch.int32)
         kvl = torch.tensor([s[1] for s in seq], dtype=torch.int32)
@@ -1226,7 +1253,7 @@ def test_numpy_plans_equal_the_loop(monkeypatch):
             )
             for _ in range(2)
         )
-        pa._plan_items_loop(a, bs)
+        loop(a, bs)
         pa._plan_items_built(b, bs)
         assert (a.q_tile, a.nsplit) == (b.q_tile, b.nsplit)
         for x, y in (
