@@ -53,6 +53,7 @@ FAMILIES = (
 )
 OURS = {
     "decoder_layer": "layer",
+    "gemma4_layer": "layer",
     "linear": "linear",
     "rms_norm": "norm",
     "fused_add_rms_norm": "norm",
@@ -60,6 +61,8 @@ OURS = {
     "rope_neox": "rope",
     "qk_norm_rope": "rope",
     "embedding": "embed",
+    "scaled_embedding": "embed",
+    "gemma4_inputs": "embed",
 }
 VLLM = {
     "onednn_mm": "linear",

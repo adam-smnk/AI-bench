@@ -89,6 +89,25 @@ def test_the_fused_slot_hands_the_norms_over(monkeypatch):
     assert seen["eps"] == 1e-6
 
 
+@pytest.mark.parametrize("windows", [False, True])
+def test_the_fused_slot_takes_windows_only_where_asked(monkeypatch, windows):
+    """Llama's and Qwen3's layers with a sliding window keep the separate kernels
+    even in a tree whose block takes windows; Gemma 4's layers ask for them."""
+    ab = pytest.importorskip("helion_mlir_cpu_utils.vllm_attn_block")
+
+    class Block:
+        def __init__(self, *args, norm_v=False, stores_kv=True, **norms):
+            pass
+
+    monkeypatch.setattr(ab, "FusedAttention", Block)
+    spec = _spec()._replace(sliding_window=512)
+    if windows:
+        hook.FusedAttention(spec, windows=True)
+    else:
+        with pytest.raises(hook.UnsupportedError, match="sliding window"):
+            hook.FusedAttention(spec)
+
+
 def test_a_refused_block_runs_the_separate_kernels(monkeypatch, without_norm):
     monkeypatch.setenv("HMD_VLLM_LAYER_ATTN", "fused")
     weight = torch.ones(D, dtype=torch.bfloat16)

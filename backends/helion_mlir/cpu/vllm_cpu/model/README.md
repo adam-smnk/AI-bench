@@ -50,15 +50,17 @@ or bits are compared; its timings do.
 
 ## Decoder layers as one op (`HMD_VLLM_OPS=all,layer`)
 
-The family `layer` (`hmd_vllm/layer.py`) runs each decoder layer of Llama and Qwen3 as one op of ours.
-A layer or block it can't take keeps the per-op path, counted with its reason.
+The family `layer` runs each decoder layer of Llama and Qwen3 (`hmd_vllm/layer.py`) and of Gemma 4
+(`hmd_vllm/gemma4.py`) as one op of ours. A layer or block it can't take keeps the per-op path (a Gemma 4
+layer: vLLM's own forward), counted with its reason.
 
 | variable | |
 |---|---|
-| `HMD_VLLM_LAYER_ATTN`, `HMD_VLLM_LAYER_MLP` | the blocks: `separate` (default), `prepared` or `fused` |
+| `HMD_VLLM_LAYER_ATTN`, `HMD_VLLM_LAYER_MLP` | Llama, Qwen3: the blocks, `separate` (default), `prepared` or `fused` |
 | `HMD_VLLM_LAYER_STACK=1` | all layers of the model as one op |
-| `HMD_VLLM_LAYER_SEQUENCE=1` | with the stack and both fused blocks: a step's kernel calls as one native sequence |
-| `HMD_VLLM_LAYER_KEPT_ROWS` | token counts up to which the tensors between the blocks are kept (default 256) |
+| `HMD_VLLM_LAYER_SEQUENCE=1` | with the stack (and, for Llama and Qwen3, both fused blocks): a step's kernel calls as one native sequence |
+| `HMD_VLLM_LAYER_KEPT_ROWS` | token counts up to which the tensors between the blocks are kept (Llama, Qwen3: default 256; Gemma 4: default the scheduler's limit) |
+| `HMD_VLLM_LAYER_KEPT_SETS` | Gemma 4's sequence: sets of the kept norm tensors that the layers take in turn (default 3) |
 
 ## Checks
 

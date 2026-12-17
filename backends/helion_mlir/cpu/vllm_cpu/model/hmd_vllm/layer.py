@@ -1,9 +1,9 @@
 """Family ``layer``: one function of ours per decoder layer.
 
-The decoder layer's forward (:func:`_architectures`: Llama's, Qwen3's) becomes one
-op, ``hmd::decoder_layer``, in vLLM's compiled graph. Its body, :class:`Layer`, has
-vLLM's cut: it takes the last block's output and the residual before its add, and
-returns the same pair::
+The decoder layer's forward (:func:`_architectures`: Llama's, Qwen3's; Gemma 4's is in
+:mod:`.gemma4`) becomes one op, ``hmd::decoder_layer``, in vLLM's compiled graph. Its
+body, :class:`Layer`, has vLLM's cut: it takes the last block's output and the residual
+before its add, and returns the same pair::
 
     x, residual = add_norm(hidden, residual)  # the last MLP's residual add
     h = attention(x, step, kv)  # slot 1: an attention block
@@ -107,6 +107,11 @@ class AttentionSpec(NamedTuple):
     None without one. A block that can't apply it must refuse the layer."""
     k_norm: Tensor | None
     norm_eps: float
+    norm_v: bool = False
+    """v gets that norm too, without a weight (Gemma 4)."""
+    stores_kv: bool = True
+    """False: ``qkv`` is q's projection alone, and the layer reads the keys and
+    values another one stored in this step. Only the fused block takes these two."""
 
     def cos_sin(self, dtype: torch.dtype) -> Tensor:
         """RoPE's ``[positions, ..., head_dim]`` cos and sin in ``dtype``."""
@@ -144,6 +149,8 @@ class SeparateAttention:
         from helion_mlir_cpu_utils import vllm_paged_attention as pa
         from helion_mlir_cpu_utils import vllm_rope
 
+        if spec.norm_v or not spec.stores_kv:
+            raise UnsupportedError("v norm or no k and v with the separate kernels")
         self.spec = spec
         self._rope = vllm_rope.qk_norm_rope
         self._write = pa.reshape_and_cache
@@ -398,9 +405,11 @@ class FusedMLP:
 
 
 class FusedAttention:
-    """The fused attention block kernel (``FusedAttention``)."""
+    """The fused attention block kernel (``FusedAttention``). ``windows``: the
+    caller's layers may have a sliding window (Gemma 4's, whose blocks were tested
+    with them); other layers with one are refused."""
 
-    def __init__(self, spec: AttentionSpec) -> None:
+    def __init__(self, spec: AttentionSpec, windows: bool = False) -> None:
         try:
             from helion_mlir_cpu_utils import vllm_attn_block as ab
         except ImportError as e:
@@ -409,18 +418,25 @@ class FusedAttention:
         # (A kernel tree without an option takes such a layer's weights and would skip
         # it without a word.)
         known = inspect.signature(ab.FusedAttention).parameters
+        if spec.norm_v or not spec.stores_kv:
+            if "norm_v" not in known:
+                raise UnsupportedError("v norm or no k and v")
+            norms = {"norm_v": spec.norm_v, "stores_kv": spec.stores_kv}
         if spec.q_norm is not None or spec.k_norm is not None:
             if "q_norm" not in known:
                 raise UnsupportedError("q/k norm")
-            norms = {
+            norms |= {
                 "q_norm": spec.q_norm,
                 "k_norm": spec.k_norm,
                 "norm_eps": spec.norm_eps,
             }
         if spec.qkv_bias is not None or spec.o_bias is not None:
             raise UnsupportedError("bias")
-        if spec.softcap or spec.sliding_window > 0:
-            raise UnsupportedError("softcap or sliding window")
+        if spec.softcap:
+            raise UnsupportedError("softcap")
+        if spec.sliding_window > 0 and (not windows or "norm_v" not in known):
+            # (Only Gemma 4's layers ask; older trees' blocks weren't tested with them.)
+            raise UnsupportedError("sliding window")
         self.spec = spec._replace(qkv=None, o=None)  # (not the packs)
         self._cache_rows = ab.cache_rows
         self._rows: tuple | None = None  # (the cache's tensor, its rows' view)
@@ -448,14 +464,15 @@ class FusedAttention:
 
     def __call__(self, x: Tensor, step: Step, kv: KV) -> Tensor:
         s = self.spec
-        if step.metadata is None or step.slots is None:  # a warm-up, no requests
+        if step.metadata is None or (s.stores_kv and step.slots is None):
+            # A warm-up without requests.
             return torch.zeros(x.shape[0], self._call.n_out, dtype=x.dtype)
         cache, k_row, v_row = self.rows_of(kv)
         return self._call(
             x,
             step.positions,
             s.cos_sin(x.dtype),
-            step.slots,
+            step.slots if s.stores_kv else None,
             cache,
             kv.block_size,
             k_row,
@@ -1177,6 +1194,8 @@ def _why_not_attention(a: torch.nn.Module) -> str | None:
 
 def build(model: torch.nn.Module, vllm_config) -> None:
     """Our :class:`Layer` for every decoder layer of ``model`` we can take."""
+    from . import gemma4
+
     by_forward = {a.layer.forward: a for a in _architectures()}
     found = 0
     for module in model.modules():
@@ -1203,7 +1222,7 @@ def build(model: torch.nn.Module, vllm_config) -> None:
         stats.event("layer_hmd")
     if found and os.environ.get("HMD_VLLM_LAYER_STACK", "0") == "1":
         _stack(model, found, vllm_config)
-    if not found:
+    if not found and not gemma4.build(model, vllm_config):
         NOT_TAKEN[
             f"model: {type(model).__name__} has no layers of a known forward"
         ] += 1
@@ -1256,6 +1275,8 @@ def install() -> None:
 
     from helion_mlir_cpu_utils import vllm_prepared
 
+    from . import gemma4
+
     global _LIB, REFUSED
     REFUSED = vllm_prepared.REFUSED
     lib = _LIB = torch.library.Library("hmd", "FRAGMENT")
@@ -1275,6 +1296,7 @@ def install() -> None:
 
     for arch in _architectures():
         arch.layer.forward = _forward(arch.layer.forward)
+    gemma4.install(lib)
     load = BaseModelLoader.load_model
 
     def load_model(self, vllm_config, *args, **kwargs):
