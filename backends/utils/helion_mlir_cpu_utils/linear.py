@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import math
 import os
 import sys
 import threading
@@ -509,6 +510,17 @@ def drop_held_inputs() -> None:
     _HELD_INPUTS.clear()
 
 
+def _checked_softcap(softcap: float | None) -> float | None:
+    if softcap is not None:
+        softcap = float(softcap)
+        require(
+            math.isfinite(softcap) and softcap > 0,
+            "PrepackedLinear",
+            f"softcap must be finite and above 0, got {softcap}",
+        )
+    return softcap
+
+
 class PrepackedLinear:
     """A constant ``[N, K]`` weight packed for AMX, called as ``h(x, bias=None)``
     for ``x @ weight.T + bias``: the form of vLLM's ``create_onednn_mm`` handle
@@ -557,14 +569,21 @@ class PrepackedLinear:
     copied bias), and for an odd K a staging buffer per prepared call of up to
     twice the largest M. All handles together also keep the memory of their last
     large inputs from reuse (:class:`_HeldInputs`). The result is ``[M, N]``,
-    fresh per call (a view of ``[M, N_pad]`` for a ragged N)."""
+    fresh per call (a view of ``[M, N_pad]`` for a ragged N).
 
-    def __init__(self, weight: Tensor) -> None:
+    ``softcap`` (a final logit softcap, as vLLM applies after an LM head;
+    ``None``: none) caps the result as ``softcap * tanh(r / softcap)``: on bf16 ``x`` in the
+    GEMM's f32 result before its one rounding, on other dtypes by
+    :func:`~.vllm_sampling_ops.softcap` after the GEMM. :meth:`with_softcap`
+    makes a capped handle of an existing one on the same packs."""
+
+    def __init__(self, weight: Tensor, softcap: float | None = None) -> None:
         require(
             weight.dim() == 2,
             "PrepackedLinear",
             f"weight must be [N, K], got {tuple(weight.shape)}",
         )
+        self.softcap = _checked_softcap(softcap)
         self.n, self.k = map(int, weight.shape)
         self.k_even = self.k + self.k % 2
         # A weight of another dtype is kept for x of its dtype; bf16 only packed.
@@ -591,6 +610,22 @@ class PrepackedLinear:
         )
         self._lock = threading.Lock()
 
+    def with_softcap(self, softcap: float) -> PrepackedLinear:
+        """A handle of this weight whose results are capped by ``softcap``
+        (see the class), on this handle's packs: nothing is packed again, and
+        its tiles and prepared calls are its own."""
+        capped = object.__new__(PrepackedLinear)
+        with self._lock:
+            capped.__dict__.update(self.__dict__)
+            capped._packed = dict(self._packed)
+        capped.softcap = _checked_softcap(softcap)
+        capped._tiles = {}
+        capped._calls = Prepared()
+        capped._direct = {}
+        capped._plain = {}
+        capped._lock = threading.Lock()
+        return capped
+
     def _panel_of(self, top: int) -> int:
         """The panel width of the bucket of up to ``top`` rows: one for every
         bucket, unless N has too few columns for the threads."""
@@ -611,7 +646,7 @@ class PrepackedLinear:
                 panel, tile_m, shared = _row_tiles(self.n, self.k_even, tiles_key)
                 panels = -(-self.n // panel)
                 kernel, consts = prepacked_rows_kernel(
-                    panel, self.k_even, tile_m, shared
+                    panel, self.k_even, tile_m, shared, self.softcap or 0.0
                 )
                 packed = self._packed.get(panel)
                 if packed is None:
@@ -620,7 +655,7 @@ class PrepackedLinear:
                     used = {t.panel for t in self._tiles.values()}
                     self._packed = {p: t for p, t in self._packed.items() if p in used}
                     self._packed[panel] = packed
-                key = (panel, tile_m, shared, *(int(c) for c in consts))
+                key = (panel, tile_m, shared, *(c.value for c in consts))
                 tiles = self._tiles[tiles_key] = _Tiles(
                     key, packed, kernel, consts, panels, panel, tile_m
                 )
@@ -751,7 +786,12 @@ class PrepackedLinear:
             )
         if x.dtype != torch.bfloat16:
             weight = self.unpacked_weight().to(dtype=x.dtype, device=x.device)
-            return matmul(x, weight, trans_b=True, bias=bias)
+            out = matmul(x, weight, trans_b=True, bias=bias)
+            if self.softcap is None or out.numel() == 0:
+                return out
+            from .vllm_sampling_ops import softcap
+
+            return softcap(out, self.softcap)
         m = int(x.shape[0])
         if m == 0:
             return torch.empty(0, self.n, dtype=x.dtype, device=x.device)

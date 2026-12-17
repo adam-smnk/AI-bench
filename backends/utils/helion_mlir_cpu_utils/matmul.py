@@ -2374,10 +2374,13 @@ def _matmul_prepacked_vnni_bias(
     bias2: Tensor,
     pairs_chunked: hl.constexpr,
     pairs_even: hl.constexpr,
+    softcap: hl.constexpr,
 ) -> Tensor:
     """:func:`_matmul_prepacked_vnni` with a bias (zeros for none) and the
     row count a runtime size: every other dim fixed by hl.specialize, with
-    no branch in the host code (which keeps its call native)."""
+    no branch in the host code (which keeps its call native). A ``softcap``
+    above 0 caps the result as ``softcap * tanh(r / softcap)``, in f32 before
+    the one rounding to x's dtype (0: no cap)."""
     m, pairs, _ = a3.shape
     panels, _, panel, _ = b4.shape
     pairs = hl.specialize(pairs)
@@ -2400,6 +2403,8 @@ def _matmul_prepacked_vnni_bias(
             for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
                 acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_tail)
         acc = acc + bias2[tile_p, :]
+        if softcap > 0.0:
+            acc = torch.tanh(acc * (1.0 / softcap)) * softcap
         result[tile_m, tile_p, :] = acc.to(a3.dtype)
     return result
 
@@ -2418,6 +2423,7 @@ def _matmul_prepacked_vnni_panels(
     bias2: Tensor,
     pairs_chunked: hl.constexpr,
     pairs_even: hl.constexpr,
+    softcap: hl.constexpr,
 ) -> Tensor:
     """:func:`_matmul_prepacked_vnni_bias` in tiles of several panels, which
     share the tile's K chunk of x. The grid's outer dim is the panels: a
@@ -2448,6 +2454,8 @@ def _matmul_prepacked_vnni_panels(
             for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
                 acc = acc + _panels_dot(a3, b4, tile_p, tile_m, tile_tail)
         acc = acc + bias2[tile_p, :].unsqueeze(1)
+        if softcap > 0.0:
+            acc = torch.tanh(acc * (1.0 / softcap)) * softcap
         result[tile_m, tile_p, :] = acc.permute(1, 0, 2).to(a3.dtype)
     return result
 
@@ -2608,7 +2616,7 @@ def _rows_k_chunk(pairs_even: int, panel: int, tile_m: int) -> int:
 
 
 def prepacked_rows_kernel(
-    panel: int, k: int, tile_m: int, shared: int | None = None
+    panel: int, k: int, tile_m: int, shared: int | None = None, softcap: float = 0.0
 ) -> tuple[helion.Kernel, tuple[hl.constexpr, ...]]:
     """The kernel and constexpr arguments of ``x @ B + bias`` for bf16 ``x``
     ``[M, k]`` (k even, viewed ``[M, k/2, 2]``) of any row count M and B
@@ -2618,7 +2626,8 @@ def prepacked_rows_kernel(
     rows), called as ``kernel(x3, b4, bias2, *consts)`` with ``bias2``
     ``[N_pad/P, P]`` (zeros for none). K is chunked by
     :func:`_rows_k_chunk`; with ``shared`` (K pairs per chunk) tiles are two
-    panels wide (:func:`shared_panel_rows`)."""
+    panels wide (:func:`shared_panel_rows`). A ``softcap`` above 0 caps the
+    result, ``softcap * tanh(r / softcap)`` (vLLM's final logit softcap)."""
     if k % 2:
         raise ValueError(f"the rows kernel needs an even K, got {k}")
     pairs_even = k // 2 // BLOCK_K * BLOCK_K
@@ -2629,5 +2638,9 @@ def prepacked_rows_kernel(
     tiles = (2, tile_m, chunk, rest) if shared else (tile_m, 1, chunk, rest)
     return (
         _matmul_prepacked_vnni_rows(tiles),
-        (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even)),
+        (
+            hl.constexpr(pairs_chunked),
+            hl.constexpr(pairs_even),
+            hl.constexpr(float(softcap)),
+        ),
     )

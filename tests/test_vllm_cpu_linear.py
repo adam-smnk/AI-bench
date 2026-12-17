@@ -1221,3 +1221,127 @@ def test_tile_rules_at_any_thread_count(monkeypatch, threads):
                     // max(matmul_mod._prepacked_tile_m(top, -(-n // wide), wide), 1)
                 )
                 assert tiles >= threads or wide == 32, (n, k, m, wide)
+
+
+# Gemma's final logit softcap (30 in its configs) on the LM head's result.
+CAP = 30.0
+
+
+@functools.cache
+def _vocab_weight(n, k):
+    """An LM head weight whose logits reach past the cap's knee (|x @ w.T| up to
+    about 40 for x of std 2)."""
+    g = torch.Generator().manual_seed(n)
+    return (torch.randn(n, k, generator=g) * 0.2).to(torch.bfloat16)
+
+
+def _check_capped(got, x, weight, bias=None, cap=CAP):
+    """``got`` against ``cap * tanh((x @ weight.T + bias) / cap)`` in f64:
+    within one rounding to bf16 (half an ulp is at most 2^-8 of the value)
+    plus the f32 accumulation's error."""
+    ref = torch.tanh(_ref(x, weight, bias) / cap) * cap
+    assert got.dtype == x.dtype and got.shape == ref.shape
+    excess = (got.double() - ref).abs() - (2**-8 * ref.abs() + 1e-4)
+    assert excess.max().item() <= 0, excess.max().item()
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    ("n", "k", "m"),
+    [
+        (262144, 256, 1),
+        (262144, 256, 17),
+        (262144, 256, 514),
+        (282240, 256, 5),
+        (282240, 256, 100),
+        (1001, 15, 7),
+        (1001, 15, 300),
+    ],
+)
+def test_softcap_against_f64(n, k, m):
+    """Test the capped LM head against f64 on Gemma's vocabularies (262144,
+    282240) and a ragged N with an odd K, at decode and prompt row counts:
+    tiles of one panel and of two (514 rows), each rounded once."""
+    weight = _vocab_weight(n, k)
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    handle = PrepackedLinear(weight, softcap=CAP)
+    x = _bf16(m, k, seed=m) * 2
+    _check_capped(handle(x), x, weight)
+
+
+@kernel_test
+@pytest.mark.parametrize(("n", "k", "m"), [(4096, 256, 17), (1001, 15, 5)])
+def test_softcap_with_a_bias(n, k, m):
+    """Test the cap comes after the bias: read in place (whole panels) and
+    copied (a ragged N)."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight, bias = _vocab_weight(n, k), _bf16(n, seed=50) * 4
+    handle = PrepackedLinear(weight, softcap=CAP)
+    x = _bf16(m, k, seed=51) * 2
+    for _ in range(2):
+        _check_capped(handle(x, bias), x, weight, bias)
+
+
+@kernel_test
+def test_with_softcap_shares_the_packs():
+    """Test a capped handle made from an existing one uses its packs (nothing
+    packed again), caps its results, and leaves the uncapped handle's
+    results as they were, called in either order."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = _vocab_weight(4096, 256)
+    base = PrepackedLinear(weight)
+    x = _bf16(17, 256, seed=52) * 2
+    before = base(x)
+    capped = base.with_softcap(CAP)
+    assert capped.softcap == CAP and base.softcap is None
+    assert all(capped._packed[p] is t for p, t in base._packed.items())
+    _check_capped(capped(x), x, weight)
+    assert torch.equal(base(x), before)
+    _check(base, x, weight, None)
+    assert torch.equal(PrepackedLinear(weight, softcap=None)(x), before)
+
+
+@kernel_test
+def test_with_softcap_packs_a_panel_width_of_its_own():
+    """Test a capped handle whose calls need a panel width the base handle
+    hasn't packed: it packs that width into its own packs (the base's stay
+    as they were) and its results are right against f64."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+    from helion_mlir_cpu_utils.linear import row_bucket
+
+    weight = _vocab_weight(1001, 15)
+    base = PrepackedLinear(weight)
+    few, many = _bf16(5, 15, seed=53) * 2, _bf16(300, 15, seed=54) * 2
+    base(few)
+    widths = set(base._packed)
+    capped = base.with_softcap(CAP)
+    wide = capped._panel_of(row_bucket(300))
+    assert wide not in widths, (wide, widths)
+    _check_capped(capped(many), many, weight)
+    assert wide in capped._packed and set(base._packed) == widths
+    _check_capped(capped(few), few, weight)
+
+
+@kernel_test
+def test_softcap_on_other_dtypes():
+    """Test an f32 x (the GEMM in f32, then the standalone softcap kernel)."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+
+    weight = _vocab_weight(1001, 64)
+    x = _bf16(3, 64, seed=53).float() * 2
+    got = PrepackedLinear(weight, softcap=CAP)(x)
+    ref = torch.tanh(_ref(x, weight) / CAP) * CAP
+    assert got.dtype == torch.float32
+    torch.testing.assert_close(got.double(), ref, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("cap", [0.0, -30.0, float("inf"), float("nan")])
+def test_softcap_contract(cap):
+    """Test a cap that is not finite and above 0 is refused (no kernels run)."""
+    pytest.importorskip("helion_mlir_backend")
+    linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
+    with pytest.raises(ValueError, match="softcap"):
+        linear_mod._checked_softcap(cap)
