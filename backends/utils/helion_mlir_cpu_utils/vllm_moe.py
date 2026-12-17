@@ -341,11 +341,51 @@ def _moe_up_busy(
     """:func:`_moe_up_grouped` over a 1-D grid of tasks, vLLM's form: task
     ``(e, u, tiles)`` of the table of :func:`_moe_task_table` is expert
     ``e``'s ``group`` neighbouring panels ``u`` over all of its row tiles,
-    each tile's rows shared by the group's panels. The table holds the tasks
-    with work, heaviest first; with the dynamic schedule each thread starts
-    on its own tasks and threads that run out take tasks from the others, so
-    that a router's uneven loads don't leave threads idle. Empty slots do
-    nothing."""
+    each tile's rows shared by the group's panels: they are gathered from
+    ``x`` once per tile, over the whole K, and every panel of the group reads
+    them from there (tiles up to ``_STAGE_BYTES``, else
+    :func:`_moe_up_busy_chunked`). The table holds the tasks with work,
+    heaviest first; with the dynamic schedule each thread starts on its own
+    tasks and threads that run out take tasks from the others, so that a
+    router's uneven loads don't leave threads idle. Empty slots do nothing."""
+    n_slots = tasks.size(0)
+    _, _, tm = lst3.shape
+    _, _, _, panel, _ = wg.shape
+    for ts in hl.tile(n_slots, block_size=1):
+        s = ts.begin
+        for e in hl.grid(tasks[s, 0], tasks[s, 0] + 1):
+            for u in hl.grid(tasks[s, 1], tasks[s, 1] + 1):
+                for i in hl.grid(tasks[s, 2]):
+                    a = x3[lst3[e, i, :] // k, :, :]
+                    for q in hl.grid(group):
+                        p = u * group + q
+                        ag = hl.zeros([tm, panel], dtype=torch.float32)
+                        au = hl.zeros([tm, panel], dtype=torch.float32)
+                        ag = ag + torch.einsum("mcv,cnv->mn", a, wg[e, p, :, :, :])
+                        au = au + torch.einsum("mcv,cnv->mn", a, wu[e, p, :, :, :])
+                        if bg is not None:
+                            ag = ag + bg[e, p, :][None, :]
+                        if bu is not None:
+                            au = au + bu[e, p, :][None, :]
+                        hs[e, i, :, p, :] = _act(ag, au, act).to(hs.dtype)
+
+
+def _moe_up_busy_chunked(
+    x3: Tensor,
+    lst3: Tensor,
+    wg: Tensor,
+    wu: Tensor,
+    bg: Tensor | None,
+    bu: Tensor | None,
+    tasks: Tensor,
+    hs: Tensor,
+    k: hl.constexpr,
+    act: hl.constexpr,
+    group: hl.constexpr,
+) -> None:
+    """:func:`_moe_up_busy` for row tiles too large to stage (see
+    :func:`_stage_rows`): each panel gathers the tile's rows again per K
+    chunk."""
     n_slots = tasks.size(0)
     _, _, tm = lst3.shape
     _, pairs, _ = x3.shape
@@ -369,6 +409,25 @@ def _moe_up_busy(
                         if bu is not None:
                             au = au + bu[e, p, :][None, :]
                         hs[e, i, :, p, :] = _act(ag, au, act).to(hs.dtype)
+
+
+# Bytes of a gathered row tile (TM x H bf16) up to which the task grids' up
+# GEMM stages it once per tile. The backend promotes buffers up to 1 MiB to
+# the stack, so the tile lives on the stack of each thread of the parallel
+# region, once per task (not per loop iteration). It must stay well inside
+# the smallest thread stack it runs on, assuming the default stack sizes:
+# the OpenMP workers' (libomp and libiomp5: 4 MiB on x86-64; vLLM sets no
+# KMP_STACKSIZE or OMP_STACKSIZE) and the calling thread's (the process's
+# stack limit, 8 MiB by default). It also sits next to the task's weight
+# panels in L2 (_task_group counts one row tile there).
+_STAGE_BYTES = 512 << 10
+
+
+def _stage_rows(tm: int, hidden: int) -> bool:
+    """Whether the task grids' up GEMM stages a row tile of ``tm`` rows of
+    ``hidden`` bf16 (:func:`_moe_up_busy`) or gathers per K chunk
+    (:func:`_moe_up_busy_chunked`)."""
+    return 2 * tm * hidden <= _STAGE_BYTES
 
 
 def _moe_down_busy(
@@ -699,7 +758,14 @@ class _Form:
             if self.tasks is not None:
                 g, _, table = self.tasks[0 if up else 1]
                 args[at - 1] = table
-                out.append((_kernel(busy, chunk, schedule=_TASK_SCHEDULE), (*args, g)))
+                blocks = (chunk,)
+                if up and _stage_rows(self.tm, h):
+                    blocks = ()  # (the whole K at once)
+                elif up:
+                    busy = _moe_up_busy_chunked
+                out.append(
+                    (_kernel(busy, *blocks, schedule=_TASK_SCHEDULE), (*args, g))
+                )
                 continue
             g = self._groups(panel, n)
             # The grouped kernel indexes the output by groups.

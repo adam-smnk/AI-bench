@@ -185,6 +185,14 @@ def _skewed(t, e, k, kind, seed=3, s=1.5):
     return tw.contiguous(), tid.to(torch.int32).contiguous()
 
 
+def test_row_staging_rule():
+    """The task grids' up GEMM stages row tiles up to 512 KiB of bf16."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    assert M._stage_rows(32, 8192) and M._stage_rows(16, 16384)
+    assert not M._stage_rows(32, 8224) and not M._stage_rows(16, 16416)
+
+
 def test_entry_grids_rule():
     """The (panel, entry) grids up to one entry per eight experts."""
     from helion_mlir_cpu_utils import vllm_moe as M
@@ -290,6 +298,49 @@ def test_uneven_routing_and_task_grids(t, monkeypatch):
         assert [g for g, _, _ in moe._forms[(t, k)].tasks] == [3, 2]
         _check(out, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
         assert torch.equal(out, out2)
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    ("threads", "h", "bias"),
+    [
+        (16, 1056, False),
+        (2, 256, False),
+        (64, 256, False),
+        (16, 8192, False),
+        (16, 8448, True),
+    ],
+)
+def test_task_grids_share_the_gathered_rows(threads, h, bias, monkeypatch):
+    """The up GEMM of the task grids gathers a row tile once for all the
+    panels of its task: tasks of one panel (64 threads), of 3 and of all
+    panels (2 threads), a K of 33 AMX steps (H 1056), partial row tiles
+    (T 100), the largest tile staged on the worker threads (32 rows of H
+    8192); a row tile too large to stage (H 8448, with biases) gathers per
+    K chunk; right against f64 and equal to the expert groups' grids bit
+    for bit."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(M, "omp_threads", lambda: threads)
+    e, i, k, t = 16, 192, 8, 100
+    w13, w2, b13, b2 = _weights(e, h, i, bias)
+    x = (
+        torch.randn((t, h), generator=torch.Generator().manual_seed(2)) / (0.5 * h**0.5)
+    ).to(torch.bfloat16)
+    moe = M.PrepackedMoE(w13, w2, b13, b2)
+    groups = M.PrepackedMoE(w13, w2, b13, b2)
+    tw, tid = _skewed(t, e, k, "zipf", s=1.0)
+    out, out2 = _task_grids_against_groups(moe, groups, x, tw, tid, monkeypatch)
+    form = moe._forms[(t, k)]
+    # (H 8192 and 8448: the L2 holds one panel next to the row tile.)
+    want = 1 if h > 4096 else {16: 3, 2: 6, 64: 1}[threads]
+    assert form.tasks[0][0] == want
+    up = form.kernels(moe)[3][0].fn
+    staged = M._stage_rows(form.tm, h)
+    assert form.tm == 32 and staged == (h <= 8192)
+    assert up is (M._moe_up_busy if staged else M._moe_up_busy_chunked)
+    _check(out, _ref64(x, w13, w2, b13, b2, tw, tid, "silu"))
+    assert torch.equal(out, out2)
 
 
 @kernel_test
