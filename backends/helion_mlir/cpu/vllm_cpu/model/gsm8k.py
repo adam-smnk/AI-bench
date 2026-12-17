@@ -3,7 +3,7 @@
 unmodified vLLM (``HMD_VLLM_OPS=``), in process, greedy.
 
   gsm8k.py --out DIR --eval-dir DIR_OF_gsm8k_eval.py [--questions 1319]
-           [--max-num-seqs 16] [--max-tokens 256] [--data DIR]
+           [--max-num-seqs 16] [--max-tokens 256] [--data DIR] [--chat]
   gsm8k.py --compare DIR_A DIR_B
 
 The script's ``evaluate_gsm8k_offline`` runs as it is; only the requests' outputs
@@ -38,7 +38,46 @@ def rope_refusal(tables: dict[str, int], unchecked: list[str]) -> str | None:
     return None
 
 
+def keep_outputs(llm) -> list[dict]:
+    """The outputs of ``llm``'s requests from now on, as the evaluation makes
+    them through ``generate`` (completions) or ``chat`` (``--chat``): each
+    request once, also where one calls the other."""
+    kept, depth = [], [0]
+
+    def keeping(run):
+        def call(*args, **kwargs):
+            depth[0] += 1
+            try:
+                done = run(*args, **kwargs)
+            finally:
+                depth[0] -= 1
+            if depth[0] == 0:
+                kept.extend(
+                    {
+                        "prompt_tokens": len(r.prompt_token_ids),
+                        "ids": list(r.outputs[0].token_ids),
+                        "text": r.outputs[0].text,
+                        "finish": r.outputs[0].finish_reason,
+                    }
+                    for r in done
+                )
+            return done
+
+        return call
+
+    llm.generate, llm.chat = keeping(llm.generate), keeping(llm.chat)
+    return kept
+
+
 def compare(a: str, b: str) -> None:
+    for d in (a, b):
+        n = len(json.loads((Path(d) / "result.json").read_text())["labels"])
+        outputs = Path(d) / "outputs.json"
+        if not outputs.exists():
+            sys.exit(f"{d}: no outputs.json (a run that stopped early): can't compare")
+        kept = len(json.loads(outputs.read_text()))
+        if kept != n:
+            sys.exit(f"{d}: {kept} outputs kept for {n} questions: can't compare")
     sys.path.insert(0, json.loads((Path(a) / "result.json").read_text())["eval_dir"])
     from gsm8k_eval import INVALID
     from gsm8k_eval import get_answer_value
@@ -78,6 +117,9 @@ def main() -> None:
     ap.add_argument("--max-num-seqs", type=int, default=16)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--compare", nargs=2)
+    # vLLM's chat mode of the evaluation (its setting for instruct models whose
+    # chat template the plain few-shot prompt doesn't follow)
+    ap.add_argument("--chat", action="store_true")
     a = ap.parse_args()
     if a.compare:
         compare(*a.compare)
@@ -124,6 +166,7 @@ def main() -> None:
         "ops": os.environ.get("HMD_VLLM_OPS", ""),
         "eval_dir": a.eval_dir,
         "max_num_seqs": a.max_num_seqs,
+        "chat": a.chat,
         "load_seconds": round(time.time() - t0, 1),
         "rope_wrong": sum(tables.values()) if tables else None,
         "rope_not_checked": unchecked,
@@ -137,31 +180,21 @@ def main() -> None:
         (out / "result.json").write_text(json.dumps(result))
         sys.exit(why)
 
-    generate, kept = llm.generate, []
-
-    def generate_and_keep(*args, **kwargs):
-        done = generate(*args, **kwargs)
-        kept.extend(
-            {
-                "prompt_tokens": len(r.prompt_token_ids),
-                "ids": list(r.outputs[0].token_ids),
-                "text": r.outputs[0].text,
-                "finish": r.outputs[0].finish_reason,
-            }
-            for r in done
-        )
-        return done
-
-    llm.generate = generate_and_keep
+    generate = llm.generate  # (the op count below keeps nothing)
+    kept = keep_outputs(llm)
     scores = gsm8k_eval.evaluate_gsm8k_offline(
-        llm, num_questions=a.questions, max_tokens=a.max_tokens
+        llm,
+        num_questions=a.questions,
+        max_tokens=a.max_tokens,
+        **({"use_chat_completions": True} if a.chat else {}),
     )
     result["scores"] = {k: float(v) for k, v in scores.items()}
     (out / "outputs.json").write_text(json.dumps(kept))
     (out / "result.json").write_text(json.dumps(result, indent=1))
 
     # What ran on our kernels: blocks not taken and native calls refused in the whole
-    # run, then 16 of the prompts under the op counter.
+    # run, then 16 of the prompts under the op counter (as completion prompts,
+    # in --chat mode too: no chat template).
     if layer := sys.modules.get("hmd_vllm.layer"):
         result["not_taken"] = dict(layer.NOT_TAKEN)
         (out / "result.json").write_text(json.dumps(result, indent=1))

@@ -83,8 +83,9 @@ models (e.g. Qwen3-30B-A3B), the MLP block is the gate, the router's top-k and t
   cases; `--compare A B` compares two runs bit for bit (only on the same RoPE table).
 - `gemma4check.py --out DIR --model M`: the same for Gemma 4, with cases for its sliding window and
   the K and V of every layer; `--compare A B`.
-- `gsm8k.py --out DIR --eval-dir DIR --data DIR`: vLLM's own GSM8K evaluation (its prompts, stop strings,
-  answer extraction and score), greedy, in one process; `--compare A B` counts the answers that differ.
+- `gsm8k.py --out DIR --eval-dir DIR --data DIR [--chat]`: vLLM's own GSM8K evaluation (its prompts, stop
+  strings, answer extraction and score), greedy, in one process; `--chat` takes its chat mode (for instruct
+  models such as gemma-4-26B-A4B-it); `--compare A B` counts the answers that differ.
 - Op counts: with the op counter loaded (`hmd_vllm/opcount.py`, the plugin loads it), `bench.py` counts
   after its timed reps the calls on our kernels and every fallback to vLLM's or torch's own code, per
   family; torch ops outside ours that compute on the model's values count as fallbacks too
