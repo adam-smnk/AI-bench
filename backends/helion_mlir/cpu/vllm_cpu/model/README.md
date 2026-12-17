@@ -26,6 +26,11 @@ python bench_table.py runs --ours ours --vllm vllm
 
 Tests: `python -m pytest test_*.py`.
 
+`bench.py`'s prompts come from vLLM's own `random` dataset, the one its CPU serving benchmarks use
+(`--prompts vllm-random`, the default, with `--prompt-seed`): exact lengths, distinct requests. For a
+mixture-of-experts model the content sets the expert routing. `--prompts sentence` repeats one sentence,
+as the runs before them did; `layercheck.py` takes the same option (default `sentence`).
+
 For timings, both sides run the same way:
 
 - the engine in-process (`VLLM_ENABLE_V1_MULTIPROCESSING=0`), so the model runs in the driver's

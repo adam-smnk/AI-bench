@@ -29,6 +29,19 @@ def load(n):
 
 OURS = [load(n) for n in a.ours.split(",")]
 VLLM = [load(n) for n in a.vllm.split(",")]
+
+
+def prompts(info):
+    """A run's prompts: (mode, seed); a record without them ran the sentence."""
+    p = info.get("prompts") or {}
+    return p.get("mode", "sentence"), p.get("seed")
+
+
+used = {prompts(info) for info in OURS + VLLM}
+if len(used) != 1:
+    raise SystemExit(
+        f"the runs' prompts differ, not the same inputs: {sorted(used, key=str)}"
+    )
 cases = sorted(
     {
         m.group(1)

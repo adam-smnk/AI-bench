@@ -5,7 +5,11 @@
 
 Cases: single and batched prompts, uneven lengths, a long prompt, and requests of
 different output lengths over few slots, so that steps mix prompts and decode
-tokens. After each case the whole KV cache of every layer is hashed."""
+tokens. After each case the whole KV cache of every layer is hashed.
+--prompts sentence (default, as the earlier records) or vllm-random (bench.py's,
+request i of a case with seed --prompt-seed + i; vLLM's dataset refuses
+prompts no longer than the tokenizer's special tokens, e.g. the 1-token ones
+of one_token_prompt and uneven24 with a BOS)."""
 
 import argparse
 import hashlib
@@ -16,7 +20,8 @@ import pickle
 import sys
 
 from bench import MODEL
-from bench import prompt_ids
+from bench import PROMPTS
+from bench import case_prompts
 import ropetable
 
 # name: prompt lengths, output tokens (cycled)
@@ -47,6 +52,10 @@ CASES = {
 def compare(a: str, b: str) -> int:
     x, y = (pickle.loads((Path(d) / "outputs.pkl").read_bytes()) for d in (a, b))
     tables = x.pop("rope", None), y.pop("rope", None)
+    prompts = [z.pop("prompts", ("sentence", None)) for z in (x, y)]
+    if prompts[0] != prompts[1]:
+        print(f"prompts differ: not the same input {prompts}")
+        return 1
     if tables[0] != tables[1]:
         print(f"RoPE tables differ or unknown: not the same input {tables}")
     bad = 0
@@ -71,6 +80,8 @@ def main() -> None:
         "--save-kv", type=int, default=0, help="layers whose cache is saved"
     )
     ap.add_argument("--max-num-seqs", type=int, default=16)
+    ap.add_argument("--prompts", choices=PROMPTS, default="sentence")
+    ap.add_argument("--prompt-seed", type=int, default=0)
     a = ap.parse_args()
     if a.compare:
         sys.exit(bool(compare(*a.compare)))
@@ -134,13 +145,18 @@ def main() -> None:
         if isinstance(getattr(m, "cos_sin_cache", None), torch.Tensor)
     }
     print("RoPE tables", sorted(rope))
+    seed = a.prompt_seed if a.prompts == "vllm-random" else 0
     res = {"rope": sorted(rope)}
+    if a.prompts != "sentence":  # (records without the key: sentence)
+        res["prompts"] = (a.prompts, seed)
     for name in a.cases.split(","):
         lens, outs = CASES[name]
         steps.clear()
         decode_rows.clear()
         prompts = [
-            TokensPrompt(prompt_token_ids=prompt_ids(tok, n, s))
+            TokensPrompt(
+                prompt_token_ids=case_prompts(tok, a.prompts, n, 1, seed + s)[0]
+            )
             for s, n in enumerate(lens)
         ]
         params = [

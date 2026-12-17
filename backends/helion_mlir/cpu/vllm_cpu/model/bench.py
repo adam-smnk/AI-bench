@@ -4,7 +4,8 @@ HMD_VLLM_OPS), prefill and decode separately, compiles excluded.
   bench.py --out DIR [--model M] [--mode time|share] [--reps 5]
            [--decode-cases 1:16,4:16,16:16] [--decode-tokens 64]
            [--prefill-lens 128,512,960] [--max-model-len 1024]
-           [--max-num-batched-tokens T]
+           [--max-num-batched-tokens T] [--prompts vllm-random|sentence]
+           [--prompt-seed 0]
 
 One LLM (greedy, ignore_eos, prefix caching off, chunked prefill off,
 max_num_seqs = the largest decode batch). Prompts are not split, but the
@@ -26,6 +27,11 @@ steps. Cases:
              decode-only step time plus the share of mixed steps when prompts
              don't fit one step together.
   prefill L: one prompt of L tokens, 1 output token; TTFT = its wall time.
+Prompts (--prompts): vllm-random (default) takes them from vLLM's own random
+dataset, as its CPU serving benchmarks do, with --prompt-seed: exact lengths,
+distinct requests. For an MoE model the content sets the expert routing.
+sentence repeats one sentence (the earlier prompts). bench.json records
+the mode and seed.
 --decode-batches B,.. is the old spelling of --decode-cases B:16,..
 Every case runs once as warm-up (all compiles happen there; the stats hooks record
 compile times with timestamps, so DIR/stats shows whether any fell in a timed
@@ -61,6 +67,43 @@ def prompt_ids(tok, n: int, seed: int) -> list[int]:
     text = " ".join(words[(seed * 7 + i) % len(words)] for i in range(4 * n))
     ids = tok.encode(text, add_special_tokens=False)
     return ids[:n]
+
+
+PROMPTS = ("vllm-random", "sentence")
+
+
+def vllm_random_prompts(tok, n: int, num: int, seed: int) -> list[list[int]]:
+    """``num`` distinct prompts of ``n`` token ids each from vLLM's ``random``
+    dataset, the one its CPU serving benchmarks use: consecutive vocabulary ids
+    from a random offset per request, special tokens excluded, decoded and
+    re-encoded to the exact length. Exact lengths, no prefix; the text is
+    encoded as vLLM's server encodes a completion prompt (with the tokenizer's
+    special tokens, which the dataset leaves room for)."""
+    from vllm.benchmarks.datasets import RandomDataset
+
+    reqs = RandomDataset(random_seed=seed).sample(
+        tokenizer=tok,
+        num_requests=num,
+        prefix_len=0,
+        range_ratio=0.0,
+        input_len=n,
+        output_len=1,
+    )
+    ids = [tok.encode(r.prompt) for r in reqs]
+    bad = [len(x) for x in ids if len(x) != n]
+    assert not bad, f"vllm-random: prompts of {bad} tokens, not {n}"
+    return ids
+
+
+def case_prompts(tok, mode: str, n: int, num: int, seed: int) -> list[list[int]]:
+    """``num`` distinct prompts of ``n`` tokens: vLLM's random dataset with
+    ``seed`` (``vllm-random``), or the sentence of ``prompt_ids`` with seeds
+    ``seed``, ``seed + 1``, .. (``sentence``)."""
+    if mode == "vllm-random":
+        return vllm_random_prompts(tok, n, num, seed)
+    ps = [prompt_ids(tok, n, seed + s) for s in range(num)]
+    assert all(len(x) == n for x in ps), f"prompt text too short for {n} tokens"
+    return ps
 
 
 def rss_gb() -> float:
@@ -181,6 +224,19 @@ def main():
         help="profiled reps per prefill case (share mode)",
     )
     ap.add_argument("--turns", default="", help="DIR:I:N, see Turns")
+    ap.add_argument(
+        "--prompts",
+        choices=PROMPTS,
+        default="vllm-random",
+        help="vllm-random: vLLM's random dataset (its CPU serving benchmarks'); "
+        "sentence: one repeated sentence (the earlier prompts)",
+    )
+    ap.add_argument(
+        "--prompt-seed",
+        type=int,
+        default=0,
+        help="vllm-random's seed (vLLM's default 0); every case starts from it",
+    )
     a = ap.parse_args()
     turns = Turns(a.turns) if a.turns else None
     out = Path(a.out)
@@ -356,12 +412,13 @@ def main():
 
     cases = []
     for b, p in dcases:
-        ps = [prompt_ids(tok, p, s) for s in range(b)]
-        assert all(len(x) == p for x in ps), f"prompt text too short for {p} tokens"
+        seed = a.prompt_seed if a.prompts == "vllm-random" else 0
+        ps = case_prompts(tok, a.prompts, p, b, seed)
         cases.append((f"decode_b{b}_p{p}_n1", ps, 1))
         cases.append((f"decode_b{b}_p{p}_n{a.decode_tokens}", ps, a.decode_tokens))
     for L in lens:
-        cases.append((f"prefill_l{L}", [prompt_ids(tok, L, 100 + L)], 1))
+        seed = a.prompt_seed if a.prompts == "vllm-random" else 100 + L
+        cases.append((f"prefill_l{L}", case_prompts(tok, a.prompts, L, 1, seed), 1))
 
     info = {
         "rope_table_bad_entries": rope_tables,
@@ -369,6 +426,10 @@ def main():
         "model": a.model,
         "ops": ops,
         "mode": a.mode,
+        "prompts": {
+            "mode": a.prompts,
+            "seed": a.prompt_seed if a.prompts == "vllm-random" else None,
+        },
         "load_seconds": round(load, 2),
         "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
         "bind": os.environ.get("VLLM_CPU_OMP_THREADS_BIND"),
