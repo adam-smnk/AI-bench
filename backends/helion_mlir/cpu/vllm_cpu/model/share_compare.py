@@ -24,6 +24,8 @@ FAMS = [
     "act",
     "rope",
     "embed",
+    "router",
+    "moe",
     "inductor_other",
     "hmd_other",
 ]

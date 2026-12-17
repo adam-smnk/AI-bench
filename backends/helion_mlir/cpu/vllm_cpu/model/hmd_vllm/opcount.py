@@ -48,6 +48,8 @@ FAMILIES = (
     "act",
     "rope",
     "embed",
+    "moe_router",
+    "moe",
     "inductor_other",
     "unmapped",
 )
@@ -63,12 +65,18 @@ OURS = {
     "embedding": "embed",
     "scaled_embedding": "embed",
     "gemma4_inputs": "embed",
+    "moe_topk": "moe_router",
+    "moe_experts": "moe",
 }
 VLLM = {
     "onednn_mm": "linear",
     "cpu_attention_with_kv_cache": "attn",
     "get_scheduler_metadata": "attn_meta",
     "cpu_attn_reshape_and_cache": "kv_write",
+    "cpu_fused_moe": "moe",
+    "weight_packed_linear": "linear",
+    "biased_topk_cpu": "moe_router",
+    "hash_topk_cpu": "moe_router",
 }
 TORCH = {
     "mm": "linear",
@@ -83,6 +91,10 @@ TORCH = {
     "rms_norm": "norm",
     "layer_norm": "norm",
     "scaled_dot_product_attention": "attn",
+    "topk": "moe_router",
+    "softmax": "moe_router",
+    "_softmax": "moe_router",
+    "logsumexp": "moe_router",
 }
 # Transparent: what runs inside them is counted (a copy), if anything does.
 _THROUGH = {"to", "contiguous", "reshape", "flatten", "type_as", "float", "item"}

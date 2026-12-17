@@ -14,9 +14,13 @@ editing vLLM. ``HMD_VLLM_OPS``: comma list of families, or ``all``:
   embed   UnquantizedEmbeddingMethod.embedding (the token embedding gather)
   attn    vllm._cpu_ops' three CPU attention entry points (scheduler
           metadata, KV-cache write, paged attention) set to ours
-  qknorm  Qwen3Attention.forward: per-head q/k RMSNorm and NeoX RoPE as one
-          qk_norm_rope call (a model-level hook; vLLM runs q_norm, k_norm
-          and rotary_emb separately); other models are untouched
+  qknorm  Qwen3Attention.forward (and Qwen3MoeAttention's): per-head q/k
+          RMSNorm and NeoX RoPE as one qk_norm_rope call (a model-level
+          hook; vLLM runs q_norm, k_norm and rotary_emb separately); other
+          models are untouched
+  moe     the CPU MoE: CPURouter's softmax top-k (our router's top-k) and
+          the bf16 x86 experts (PrepackedMoE, packed at load in place of
+          vLLM's prepack); other routings and experts stay vLLM's
   layer   the decoder layer's forward (Llama, Qwen3, Gemma 4): one op of ours
           per layer (layer.py, gemma4.py), not part of ``all``: ``all,layer``.
           Layers it can't take keep the families above
@@ -31,7 +35,17 @@ import torch
 from torch import Tensor
 
 _KV_DENSE = os.environ.get("HMD_VLLM_KV_DENSE", "1") == "1"
-FAMILIES = ("norm", "act", "rope", "linear", "lm_head", "embed", "attn", "qknorm")
+FAMILIES = (
+    "norm",
+    "act",
+    "rope",
+    "linear",
+    "lm_head",
+    "embed",
+    "attn",
+    "qknorm",
+    "moe",
+)
 _DONE = False
 
 
@@ -93,6 +107,8 @@ def register() -> None:
         _attn()
     if "qknorm" in fams:
         _qknorm()
+    if "moe" in fams:
+        _moe()
     if "layer" in fams:
         from . import layer
 
@@ -427,44 +443,210 @@ def _attn() -> None:
 
 def _qknorm() -> None:
     from vllm.model_executor.models import qwen3
+    from vllm.model_executor.models import qwen3_moe
 
     from . import ops  # noqa: F401
     from . import stats  # noqa: F401
 
-    original = qwen3.Qwen3Attention.forward
+    def hook(cls: type) -> None:
+        original = cls.forward
 
-    def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
-    ) -> torch.Tensor:
-        re, qn, kn = self.rotary_emb, self.q_norm, self.k_norm
+        def forward(
+            self, positions: torch.Tensor, hidden_states: torch.Tensor
+        ) -> torch.Tensor:
+            re, qn, kn = self.rotary_emb, self.q_norm, self.k_norm
+            if (
+                type(re).__name__ not in ("RotaryEmbedding", "HmdRotaryEmbedding")
+                or re.rotary_dim != self.head_dim
+                or not re.is_neox_style
+                or not (qn.has_weight and kn.has_weight)
+                or qn.variance_epsilon != kn.variance_epsilon
+                or hidden_states.dtype not in (torch.bfloat16, torch.float32)
+            ):
+                stats.event("qknorm_fallback_vllm")
+                return original(self, positions, hidden_states)
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k = torch.ops.hmd.qk_norm_rope(
+                qkv,
+                positions,
+                re._match_cos_sin_cache_dtype(qkv),
+                qn.weight,
+                kn.weight,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                qn.variance_epsilon,
+            )
+            v = qkv[..., self.q_size + self.kv_size :]
+            attn_output = self.attn(q, k, v)
+            output, _ = self.o_proj(attn_output)
+            return output
+
+        cls.forward = forward
+
+    hook(qwen3.Qwen3Attention)
+    hook(qwen3_moe.Qwen3MoeAttention)
+
+
+def moe_refusal(experts, layer: torch.nn.Module) -> str | None:
+    """Why the MoE family can't take the experts ``experts`` (vLLM's experts
+    object) of ``layer`` at load, or None. What ``apply`` would refuse is
+    refused here, before vLLM's weights are dropped."""
+    from helion_mlir_cpu_utils import vllm_moe
+
+    config = experts.moe_config
+    act = str(config.activation.value).lower()
+    w13, w2 = layer.w13_weight, layer.w2_weight
+    if act not in vllm_moe.ACTIVATIONS:
+        return f"activation {act}"
+    if w13.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
+        return f"weights of {w13.dtype}"
+    if w13.dim() != 3 or w13.shape[2] % 32:
+        return f"weights {tuple(w13.shape)}"
+    return moe_parallel_refusal(config, layer)
+
+
+def moe_parallel_refusal(config, layer: torch.nn.Module) -> str | None:
+    """Why the experts of vLLM's MoE config ``config`` (``layer``: its experts
+    module) aren't all in this process as one set, so our kernels can't run
+    them, or None: expert parallelism or EPLB, redundant experts, an expert
+    map."""
+    parallel = getattr(config, "moe_parallel_config", None)
+    if parallel is not None and (parallel.ep_size > 1 or parallel.enable_eplb):
+        return "expert parallelism or EPLB"
+    if not (
+        config.num_experts == config.num_local_experts == config.num_logical_experts
+    ):
+        return "an expert map or redundant experts"
+    if getattr(layer, "expert_map", None) is not None:
+        return "an expert map"
+    return None
+
+
+def _moe() -> None:
+    """vLLM's CPU MoE is traced by Dynamo (no opaque op on CPU): the gate
+    linear (``cpu_linear``, the linear family), ``CPURouter``'s routing (torch
+    ops, Inductor), then the experts' ``apply`` (``_C::cpu_fused_moe``). The
+    plain softmax top-k becomes ``hmd::moe_topk`` (our router's top-k); the
+    bf16 x86 experts pack their weights at load for ``hmd::moe_experts``
+    (``PrepackedMoE``; vLLM's own prepack is skipped and its weight
+    parameters keep their shapes over one element of storage)."""
+    from vllm.model_executor.layers.fused_moe.experts import cpu_moe
+    from vllm.model_executor.layers.fused_moe.router import cpu_router
+
+    from . import ops
+    from . import stats
+
+    compute = cpu_router.CPURouter._compute_routing
+
+    def _compute_routing(
+        self, hidden_states, router_logits, indices_type, *, input_ids=None
+    ):
         if (
-            type(re).__name__ not in ("RotaryEmbedding", "HmdRotaryEmbedding")
-            or re.rotary_dim != self.head_dim
-            or not re.is_neox_style
-            or not (qn.has_weight and kn.has_weight)
-            or qn.variance_epsilon != kn.variance_epsilon
-            or hidden_states.dtype not in (torch.bfloat16, torch.float32)
+            self.use_grouped_topk
+            or self.scoring_func != "softmax"
+            or self.custom_routing_function is not None
+            or router_logits.dim() != 2
+            or router_logits.dtype not in (torch.bfloat16, torch.float32)
         ):
-            stats.event("qknorm_fallback_vllm")
-            return original(self, positions, hidden_states)
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k = torch.ops.hmd.qk_norm_rope(
-            qkv,
-            positions,
-            re._match_cos_sin_cache_dtype(qkv),
-            qn.weight,
-            kn.weight,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            qn.variance_epsilon,
+            return compute(
+                self, hidden_states, router_logits, indices_type, input_ids=input_ids
+            )
+        routing = ops.MOE_ROUTINGS.index(
+            "renormalize" if self.renormalize else "logsumexp"
         )
-        v = qkv[..., self.q_size + self.kv_size :]
-        attn_output = self.attn(q, k, v)
-        output, _ = self.o_proj(attn_output)
-        return output
+        return torch.ops.hmd.moe_topk(router_logits, self.top_k, routing)
 
-    qwen3.Qwen3Attention.forward = forward
+    cpu_router.CPURouter._compute_routing = _compute_routing
+
+    cls = cpu_moe.X86CPUUnquantizedExperts
+    load, apply = cls.process_weights_after_loading, cls.apply
+
+    def is_zentorch(layer) -> bool:
+        try:
+            return bool(cpu_moe.is_zentorch_moe_supported(layer))
+        except Exception:
+            return False
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        act = str(self.moe_config.activation.value).lower()
+        w13, w2 = layer.w13_weight, layer.w2_weight
+        b13, b2 = getattr(self, "w1_bias", None), getattr(self, "w2_bias", None)
+        why = "zentorch" if is_zentorch(layer) else moe_refusal(self, layer)
+        if why is not None:
+            # (vLLM's own weights and kernel stay: a visible fallback.)
+            stats.event(f"moe_experts_vllm:{why}")
+            return load(self, layer)
+        assert getattr(self, "_hmd_moe", None) is None, "experts shared by layers"
+        self._use_zentorch = False
+        with torch.inference_mode(False):
+            self._hmd_moe = ops.new_moe(w13.data, w2.data, b13, b2, act)
+        layer._hmd_moe = self._hmd_moe  # (the layer family finds it here)
+        stats.event(f"moe_experts_hmd:{act}:{tuple(w13.shape)}")
+        # Shapes kept for vLLM's checks, storage dropped (one element each;
+        # vLLM's replace_parameter would copy into the loaded storage).
+        for w in (w13, w2):
+            w.data = w.data.new_zeros(1).expand(w.shape)
+
+    def apply_(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
+        handle = getattr(self, "_hmd_moe", None)
+        if handle is None:
+            return apply(
+                self,
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                apply_router_weight_on_input,
+            )
+        if (
+            expert_map is not None
+            or str(activation.value).lower() != ops.MOES[handle].act
+        ):
+            raise RuntimeError(
+                "hmd moe: expert maps and other activations are not supported"
+            )
+        # apply_router_weight_on_input: already applied to hidden_states
+        # (prepare); topk is 1 then and vLLM's op skips the weights.
+        if apply_router_weight_on_input:
+            topk_weights = torch.ones_like(topk_weights)
+        torch.ops.hmd.moe_experts(
+            output,
+            hidden_states,
+            topk_weights.to(torch.float32),
+            topk_ids.to(torch.int32),
+            handle,
+        )
+
+    cls.process_weights_after_loading = process_weights_after_loading
+    cls.apply = apply_
 
 
 def _trace_steps() -> None:

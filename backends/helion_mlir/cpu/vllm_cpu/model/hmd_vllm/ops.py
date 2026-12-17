@@ -371,3 +371,61 @@ else:
     @torch.library.register_fake("hmd::linear", lib=_LINEAR_LIB)
     def _(x, bias, handle):
         return x.new_empty((*x.shape[:-1], LINEARS[handle].n))
+
+
+# -- MoE: the router's top-k on given logits, and the bf16 experts by handle --
+
+MOES: list = []  # PrepackedMoE per handle
+_TOPKS: dict = {}
+MOE_ROUTINGS = ("renormalize", "logsumexp")
+
+
+def new_moe(w13: Tensor, w2: Tensor, w13_bias, w2_bias, act: str) -> int:
+    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+
+    MOES.append(PrepackedMoE(w13, w2, w13_bias, w2_bias, act=act))
+    return len(MOES) - 1
+
+
+def _topk_of(experts: int, top_k: int, routing: str):
+    """MoERouter's top-k without its gate (the gate is the model's linear)."""
+    key = (experts, top_k, routing)
+    topk = _TOPKS.get(key)
+    if topk is None:
+        from helion_mlir_cpu_utils.vllm_moe import MoERouter
+
+        topk = _TOPKS[key] = MoERouter.without_gate(*key)
+    return topk
+
+
+_MOE_LIB = torch.library.Library("hmd", "FRAGMENT")
+_MOE_LIB.define("moe_topk(Tensor logits, int top_k, int routing) -> (Tensor, Tensor)")
+_MOE_LIB.define(
+    "moe_experts(Tensor(a!) out, Tensor x, Tensor topk_weights, Tensor topk_ids, int handle) -> ()"
+)
+
+
+def _moe_topk(logits, top_k, routing):
+    return _topk_of(int(logits.shape[1]), top_k, MOE_ROUTINGS[routing]).topk(logits)
+
+
+def _moe_experts(out, x, topk_weights, topk_ids, handle):
+    MOES[handle](out, x, topk_weights, topk_ids)
+
+
+_MOE_LIB.impl("moe_topk", _moe_topk, "CPU")
+_MOE_LIB.impl("moe_experts", _moe_experts, "CPU")
+
+
+@torch.library.register_fake("hmd::moe_topk", lib=_MOE_LIB)
+def _(logits, top_k, routing):
+    t = logits.shape[0]
+    return (
+        logits.new_empty((t, top_k), dtype=torch.float32),
+        logits.new_empty((t, top_k), dtype=torch.int32),
+    )
+
+
+@torch.library.register_fake("hmd::moe_experts", lib=_MOE_LIB)
+def _(out, x, topk_weights, topk_ids, handle):
+    return None

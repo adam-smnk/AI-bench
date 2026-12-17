@@ -62,6 +62,10 @@ FAMILIES = (
     "forward",
     "forward_native",
     "layer_native",
+    # The MoE: ours hmd::moe_experts and hmd::moe_topk, vLLM's _C::cpu_fused_moe (the
+    # gate's _C::weight_packed_linear counts as linear, vLLM's routing as Inductor's)
+    "moe",
+    "moe_router",
 )
 IDX = {f: i for i, f in enumerate(FAMILIES)}
 NS = [0] * len(FAMILIES)  # total ns per family
@@ -374,6 +378,11 @@ def install_ops() -> list[str]:
         ("hmd", "rope_neox", "rope"),
         ("hmd", "embedding", "embed"),
         ("hmd", "decoder_layer", "layer"),
+        ("hmd", "moe_experts", "moe"),
+        ("_C", "cpu_fused_moe", "moe"),
+        ("hmd", "moe_topk", "moe_router"),
+        ("_C", "weight_packed_linear", "linear"),
+        ("hmd", "qk_norm_rope", "rope"),
     ):
         space = getattr(torch.ops, ns)
         if not hasattr(space, name):

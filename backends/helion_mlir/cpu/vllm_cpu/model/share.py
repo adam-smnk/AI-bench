@@ -36,6 +36,8 @@ HMD = {  # our op scopes (stats.OpScope names)
     "attention": "attn",
     "attn": "attn",
     "kv_cache_write": "kv_write",
+    "moe_topk": "router",
+    "moe_experts": "moe",
 }
 
 
@@ -43,8 +45,12 @@ def inductor_family(name: str) -> str:
     """Inductor C++ kernel names list the fused ops; vLLM's graph fuses the
     embedding gather into the first add+RMSNorm kernel (counted as norm)."""
     n = name.lower()
+    if "softmax" in n:  # (an MoE router's weights)
+        return "router"
     if "rsqrt" in n or "mean" in n:
         return "norm"
+    if "gelu" in n:
+        return "act"
     if "silu" in n or "sigmoid" in n:
         return "act"
     if "index_select" in n or "cos" in n or "sin" in n:
@@ -90,6 +96,12 @@ def family(name: str, in_graph: bool) -> str | None:
         return "act"
     if name.startswith("_C::rotary_embedding"):
         return "rope"
+    if name == "_C::cpu_fused_moe":
+        return "moe"
+    if name == "_C::weight_packed_linear":  # (vLLM's small dense weights)
+        return "linear"
+    if name == "aten::topk":
+        return "router"
     return None
 
 

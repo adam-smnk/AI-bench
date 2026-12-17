@@ -54,6 +54,11 @@ The family `layer` runs each decoder layer of Llama and Qwen3 (`hmd_vllm/layer.p
 (`hmd_vllm/gemma4.py`) as one op of ours. A layer or block it can't take keeps the per-op path (a Gemma 4
 layer: vLLM's own forward), counted with its reason.
 
+The MoE family `moe` (in `all`) takes vLLM's softmax top-k router and every bf16 MoE of vLLM's x86
+AMX CPU experts class: they run on our kernels, packed at load in place of vLLM's own packing, whose
+weights are dropped then (reloading weights afterwards isn't supported). In a layer op of Qwen3's MoE
+models (e.g. Qwen3-30B-A3B), the MLP block is the gate, the router's top-k and the experts.
+
 | variable | |
 |---|---|
 | `HMD_VLLM_LAYER_ATTN`, `HMD_VLLM_LAYER_MLP` | Llama, Qwen3: the blocks, `separate` (default), `prepared` or `fused` |

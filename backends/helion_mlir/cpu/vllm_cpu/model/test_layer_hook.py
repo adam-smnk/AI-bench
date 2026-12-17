@@ -228,3 +228,80 @@ def test_a_refused_call_of_the_sequence_runs_on_the_stacks_step(monkeypatch):
     assert stack._run_sequence(step, t, None) is not None
     assert seen == [(step, layers[0]._kv), (step, layers[1]._kv)]
     assert hook.NOT_TAKEN["bound call refused: attention block"] == before + 2
+
+
+def _moe_block(**changes):
+    """A sparse MoE block as vLLM's Qwen3MoeSparseMoeBlock holds it, made of
+    vLLM's own classes without weights: experts packed by our MoE family, one
+    CPU router with a softmax top-k, a replicated gate packed by our linear
+    family. ``changes``: attributes to set on the block, the router or the gate
+    (``router_...``, ``gate_...``)."""
+    from vllm.model_executor.layers.fused_moe.router.cpu_router import CPURouter
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    router = CPURouter.__new__(CPURouter)
+    router.__dict__.update(
+        use_grouped_topk=False,
+        scoring_func="softmax",
+        custom_routing_function=None,
+        routed_scaling_factor=1.0,
+        e_score_correction_bias=None,
+    )
+    gate = ReplicatedLinear.__new__(ReplicatedLinear)
+    torch.nn.Module.__init__(gate)
+    gate.bias, gate._hmd_linear = None, 0
+    experts = torch.nn.Module()
+    experts._hmd_moe, experts.router = 0, router
+    mlp = torch.nn.Module()
+    mlp.experts, mlp.gate = experts, gate
+    for name, value in changes.items():
+        if name.startswith("router_"):
+            setattr(router, name[len("router_") :], value)
+        elif name.startswith("gate_"):
+            setattr(gate, name[len("gate_") :], value)
+        else:
+            setattr(mlp, name, value)
+    return mlp
+
+
+def test_a_moe_block_of_ours_is_taken():
+    mlp = _moe_block()
+    assert hook._moe_of(mlp) == (mlp.experts, mlp.experts.router)
+    assert hook._why_not_moe(mlp) is None
+    # A dense MLP is no MoE block: the plain MLP slot takes it.
+    assert hook._moe_of(torch.nn.Module()) is None
+
+
+@pytest.mark.parametrize(
+    ("changes", "why"),
+    [
+        # vLLM's own experts (not packed by our family) would run on our MLP slot.
+        ({"experts": torch.nn.Module()}, "MoE experts not ours"),
+        # The routings our top-k doesn't compute.
+        ({"router_use_grouped_topk": True}, "routing other than softmax top-k"),
+        ({"router_scoring_func": "sigmoid"}, "routing other than softmax top-k"),
+        ({"router_routed_scaling_factor": 2.5}, "routing other than softmax top-k"),
+        (
+            {"router_e_score_correction_bias": torch.zeros(4)},
+            "routing other than softmax top-k",
+        ),
+        # Parts the slot has no kernel for, or would skip.
+        ({"shared_expert": torch.nn.Module()}, "MoE with shared experts"),
+        ({"gate_bias": torch.nn.Parameter(torch.zeros(4))}, "MoE gate with a bias"),
+        ({"gate__hmd_linear": None}, "MoE gate without our packed weight"),
+        ({"tp_size": 2}, "tensor or expert-parallel"),
+        ({"ep_size": 2}, "tensor or expert-parallel"),
+        ({"is_sequence_parallel": True}, "sequence-parallel MoE"),
+    ],
+)
+def test_moe_blocks_we_refuse(changes, why):
+    assert why in hook._why_not_moe(_moe_block(**changes))
+
+
+def test_a_moe_block_needs_one_router():
+    """Two routers (or none) leave the top-k's routing unknown."""
+    mlp = _moe_block()
+    assert hook._why_not_moe(mlp) is None
+    cls = type(mlp.experts.router)
+    mlp.experts.other = cls.__new__(cls)
+    assert "without one CPU router" in hook._why_not_moe(mlp)

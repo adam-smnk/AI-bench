@@ -211,6 +211,31 @@ def test_vllm_and_region_ops():
     }
 
 
+def test_moe_ops_count_in_their_families():
+    # Our router's top-k and experts beside the layer op (the per-op path).
+    r = score([], top=[("hmd::moe_topk", []), ("hmd::moe_experts", [])])
+    assert r["families"]["moe_router"]["ours"] == 1
+    assert r["families"]["moe"]["ours"] == 1
+    assert r["all_ours"] is True
+    # vLLM's experts and its routing in torch ops are fallbacks of those families.
+    r = score(
+        [],
+        top=[
+            ("_C::cpu_fused_moe", []),
+            ("aten::softmax", []),
+            ("aten::topk", []),
+            ("_C::weight_packed_linear", []),
+        ],
+    )
+    assert r["families"]["moe"]["fallback_ops"] == {"_C::cpu_fused_moe": 1}
+    assert r["families"]["moe_router"]["fallback_ops"] == {
+        "aten::softmax": 1,
+        "aten::topk": 1,
+    }
+    assert r["families"]["linear"]["fallback_ops"] == {"_C::weight_packed_linear": 1}
+    assert r["all_ours"] is False
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

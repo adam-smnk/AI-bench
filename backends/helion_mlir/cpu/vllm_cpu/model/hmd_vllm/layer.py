@@ -128,6 +128,30 @@ class MLPSpec(NamedTuple):
     down_bias: Tensor | None
 
 
+class MoESpec(NamedTuple):
+    """A sparse MoE block without shared experts: the gate's PrepackedLinear,
+    the top-k (``MoERouter`` without its gate) and the experts
+    (``PrepackedMoE``)."""
+
+    gate: object
+    topk: object
+    experts: object
+
+
+class MoEMLP:
+    """The MLP slot of a sparse MoE layer: the gate linear, the router's top-k
+    and the experts, a kernel each."""
+
+    def __init__(self, spec: MoESpec) -> None:
+        self.spec = spec
+
+    def __call__(self, x: Tensor) -> Tensor:
+        s = self.spec
+        tw, tid = s.topk.topk(_dense(s.gate(x, None)))
+        out = torch.empty_like(x)
+        return s.experts(out, x, tw, tid)
+
+
 # -- the separate kernels ------------------------------------------------------
 
 
@@ -772,15 +796,32 @@ class Layer:
                 1e-6 if qn is None else qn.variance_epsilon,
             ),
         )
-        self._mlp = _block(
-            "mlp",
-            MLPSpec(
-                linear(mlp.gate_up_proj),
-                mlp.gate_up_proj.bias,
-                linear(mlp.down_proj),
-                mlp.down_proj.bias,
-            ),
-        )
+        moe = _moe_of(mlp)
+        if moe is not None:
+            experts, router = moe
+            self._mlp = MoEMLP(
+                MoESpec(
+                    linear(mlp.gate),
+                    ops._topk_of(
+                        # (the gate's own weight is gone after packing)
+                        ops.MOES[experts._hmd_moe].experts,
+                        router.top_k,
+                        "renormalize" if router.renormalize else "logsumexp",
+                    ),
+                    ops.MOES[experts._hmd_moe],
+                )
+            )
+            stats.event("layer_mlp:moe")
+        else:
+            self._mlp = _block(
+                "mlp",
+                MLPSpec(
+                    linear(mlp.gate_up_proj),
+                    mlp.gate_up_proj.bias,
+                    linear(mlp.down_proj),
+                    mlp.down_proj.bias,
+                ),
+            )
 
         self._fused = (
             _BIND
@@ -1060,6 +1101,7 @@ def _architectures() -> tuple[Architecture, ...]:
     from vllm.model_executor.models import llama
     from vllm.model_executor.models import qwen2
     from vllm.model_executor.models import qwen3
+    from vllm.model_executor.models import qwen3_moe
 
     return (
         Architecture(
@@ -1074,7 +1116,67 @@ def _architectures() -> tuple[Architecture, ...]:
             qwen2.Qwen2MLP,
             qwen3.Qwen3Model,
         ),
+        Architecture(
+            qwen3_moe.Qwen3MoeDecoderLayer,
+            qwen3_moe.Qwen3MoeAttention,
+            qwen3_moe.Qwen3MoeSparseMoeBlock,
+            qwen3_moe.Qwen3MoeModel,
+        ),
     )
+
+
+def _moe_of(mlp: torch.nn.Module) -> tuple | None:
+    """A sparse MoE block's experts module of ours and its CPU router, or None
+    (not a MoE block)."""
+    if not hasattr(mlp, "experts") or not hasattr(mlp, "gate"):
+        return None
+    from vllm.model_executor.layers.fused_moe.router.cpu_router import CPURouter
+
+    experts = next(
+        (m for m in mlp.modules() if getattr(m, "_hmd_moe", None) is not None), None
+    )
+    routers = {
+        id(v): v
+        for m in mlp.modules()
+        for v in vars(m).values()
+        if isinstance(v, CPURouter)
+    }
+    router = next(iter(routers.values())) if len(routers) == 1 else None
+    return experts, router
+
+
+def _why_not_moe(mlp: torch.nn.Module) -> str | None:
+    """Why a sparse MoE block can't be taken, or None."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    experts, router = _moe_of(mlp)
+    if experts is None:
+        return "MoE experts not ours"
+    if router is None:
+        return "MoE without one CPU router"
+    if (
+        router.use_grouped_topk
+        or router.scoring_func != "softmax"
+        or router.custom_routing_function is not None
+        or router.routed_scaling_factor != 1.0
+        or router.e_score_correction_bias is not None
+    ):
+        return "MoE routing other than softmax top-k"
+    if getattr(mlp, "shared_expert", None) is not None:
+        return "MoE with shared experts"
+    gate = mlp.gate
+    if (
+        not isinstance(gate, ReplicatedLinear)
+        or getattr(gate, "_hmd_linear", None) is None
+    ):
+        return "MoE gate without our packed weight"
+    if gate.bias is not None:
+        return "MoE gate with a bias"
+    if getattr(mlp, "tp_size", 1) != 1 or getattr(mlp, "ep_size", 1) != 1:
+        return "MoE of a tensor or expert-parallel group"
+    if getattr(mlp, "is_sequence_parallel", False):
+        return "sequence-parallel MoE"
+    return None
 
 
 _QK_NORMS = ("q_norm", "k_norm")
@@ -1126,11 +1228,22 @@ def _why_not(layer: torch.nn.Module, vllm_config, arch: Architecture) -> str | N
     why = _why_not_norms(attn)
     if why is not None:
         return why
+    moe = _moe_of(mlp) is not None
+    if moe:
+        why = _why_not_moe(mlp)
+        if why is not None:
+            return why
     for linear, cls in (
         (attn.qkv_proj, QKVParallelLinear),
         (attn.o_proj, RowParallelLinear),
-        (mlp.gate_up_proj, MergedColumnParallelLinear),
-        (mlp.down_proj, RowParallelLinear),
+        *(
+            ()
+            if moe
+            else (
+                (mlp.gate_up_proj, MergedColumnParallelLinear),
+                (mlp.down_proj, RowParallelLinear),
+            )
+        ),
     ):
         why = _why_not_linear(linear, cls)
         if why is not None:
@@ -1138,7 +1251,7 @@ def _why_not(layer: torch.nn.Module, vllm_config, arch: Architecture) -> str | N
     for norm in (layer.input_layernorm, layer.post_attention_layernorm):
         if type(norm) is not RMSNorm or norm.variance_size_override is not None:
             return f"norm {type(norm).__name__}"
-    if not isinstance(mlp.act_fn, SiluAndMul):
+    if not moe and not isinstance(mlp.act_fn, SiluAndMul):
         return f"activation {type(mlp.act_fn).__name__}"
     rope = attn.rotary_emb
     plain = (RotaryEmbedding, Llama3RotaryEmbedding)
@@ -1212,11 +1325,15 @@ def build(model: torch.nn.Module, vllm_config) -> None:
             LAYERS.append(Layer(module))
         module._hmd_layer = len(LAYERS) - 1
         # The blocks hold the packs they use; the modules' own linears are gone.
+        mlp = module.mlp
         for linear in (
             module.self_attn.qkv_proj,
             module.self_attn.o_proj,
-            module.mlp.gate_up_proj,
-            module.mlp.down_proj,
+            *(
+                (mlp.gate,)
+                if _moe_of(mlp) is not None
+                else (mlp.gate_up_proj, mlp.down_proj)
+            ),
         ):
             ops.LINEARS[linear._hmd_linear] = None
         stats.event("layer_hmd")

@@ -105,7 +105,8 @@ def main() -> None:
     engine = llm.llm_engine
     tok = llm.get_tokenizer()
     attention = engine.vllm_config.compilation_config.static_forward_context
-    caches = [m.kv_cache for m in attention.values()]
+    # (The context also holds layers without a cache: MoE runners.)
+    caches = [m.kv_cache for m in attention.values() if hasattr(m, "kv_cache")]
     sched = engine.engine_core.engine_core.scheduler
     schedule, steps, decode_rows = sched.schedule, [], []
 
@@ -181,6 +182,10 @@ def main() -> None:
             if k.startswith("layer")
         }
         if layer
+        else {},
+        # the plugin's events: MoE routers and experts taken or not, fallbacks
+        "events": dict(sys.modules["hmd_vllm.stats"].EVENTS)
+        if "hmd_vllm.stats" in sys.modules
         else {},
         "caches": [len(caches), list(caches[0].shape)],
     }
