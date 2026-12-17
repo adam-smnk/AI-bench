@@ -16,6 +16,9 @@ editing vLLM. ``HMD_VLLM_OPS``: comma list of families, or ``all``:
   qknorm  Qwen3Attention.forward: per-head q/k RMSNorm and NeoX RoPE as one
           qk_norm_rope call (a model-level hook; vLLM runs q_norm, k_norm
           and rotary_emb separately); other models are untouched
+  layer   the decoder layer's forward (Llama, Qwen3): one op of ours per
+          layer (layer.py), not part of ``all``: ``all,layer``. Layers it can't
+          take keep the families above
 
 Hooks used: the IR provider and CustomOp OOT are vLLM's plugin hooks; linear,
 lm_head, embed and attn replace module attributes at plugin load (vLLM's own
@@ -36,7 +39,7 @@ def enabled() -> set[str]:
     fams = {f.strip() for f in raw.split(",") if f.strip()}
     if "all" in fams:
         fams = (fams - {"all"}) | set(FAMILIES)
-    unknown = fams - set(FAMILIES)
+    unknown = fams - set(FAMILIES) - {"layer"}
     if unknown:
         raise ValueError(f"HMD_VLLM_OPS: unknown families {sorted(unknown)}")
     return fams
@@ -89,6 +92,10 @@ def register() -> None:
         _attn()
     if "qknorm" in fams:
         _qknorm()
+    if "layer" in fams:
+        from . import layer
+
+        layer.install()
     if os.environ.get("HMD_VLLM_DIAG") == "1":
         _diag()
     opcount.install_early()  # after our replacements, as the next

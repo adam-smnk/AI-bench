@@ -16,7 +16,7 @@ this directory is on `PYTHONPATH`, so nothing is installed into the environment.
 - `VT`: vLLM's source tree, whose `tests/` the logprob comparisons use.
 
 ```
-HMD_VLLM_OPS=all python bench.py --out runs/ours --model unsloth/Meta-Llama-3.1-8B-Instruct
+HMD_VLLM_OPS=all,layer python bench.py --out runs/ours --model unsloth/Meta-Llama-3.1-8B-Instruct
 python bench.py --out runs/vllm --model unsloth/Meta-Llama-3.1-8B-Instruct
 python bench_table.py runs --ours ours --vllm vllm
 ```
@@ -47,6 +47,18 @@ vLLM process started without this harness may not have. `HMD_ROPE_WARMUP=0` turn
 The cause inside torch is only inferred. So every run also checks its table (`ropetable.check`) and writes
 the number of wrong entries to its JSON file. A run with wrong entries doesn't count when tokens, logprobs
 or bits are compared; its timings do.
+
+## Decoder layers as one op (`HMD_VLLM_OPS=all,layer`)
+
+The family `layer` (`hmd_vllm/layer.py`) runs each decoder layer of Llama and Qwen3 as one op of ours.
+A layer or block it can't take keeps the per-op path, counted with its reason.
+
+| variable | |
+|---|---|
+| `HMD_VLLM_LAYER_ATTN`, `HMD_VLLM_LAYER_MLP` | the blocks: `separate` (default), `prepared` or `fused` |
+| `HMD_VLLM_LAYER_STACK=1` | all layers of the model as one op |
+| `HMD_VLLM_LAYER_SEQUENCE=1` | with the stack and both fused blocks: a step's kernel calls as one native sequence |
+| `HMD_VLLM_LAYER_KEPT_ROWS` | token counts up to which the tensors between the blocks are kept (default 256) |
 
 ## Checks
 
