@@ -302,6 +302,87 @@ def test_uneven_routing_and_task_grids(t, monkeypatch):
 
 @kernel_test
 @pytest.mark.parametrize(
+    ("t", "kind"),
+    [(37, "none"), (514, "zipf"), (128, "worst"), (2048, "worst"), (2048, "hot")],
+)
+def test_task_grids_pack_the_experts_tiles(t, kind, monkeypatch):
+    """The task grids pack the experts' row tiles in expert order: the
+    offsets are the tile counts summed, the buffers hold the bound of at most
+    one partial tile per expert and every row the call writes lies below the
+    tiles' sum. Experts without entries (``none``: half of them), skewed
+    routing, all experts with a partial last tile at the most tiles the
+    bound allows (``worst``, 16-row tiles at 128 tokens, 32-row tiles at
+    2048), one expert in every token (``hot``); right against f64 and equal
+    to the expert groups' grids bit for bit."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(
+        M,
+        "_SCRATCH",
+        [torch.empty(0, dtype=torch.bfloat16), torch.empty(0, dtype=torch.float32), 0],
+    )
+    e, h, i, k = 16, 128, 64, 4
+    if kind == "none":
+        tw, tid = _routing(t, e // 2, k)
+        tid = (tid * 2).contiguous()
+    elif kind == "worst" and t * k <= 32 * e:
+        # 16-row tiles; per expert 16 m + 1 entries, at most t each.
+        tw, _ = _routing(t, e, k)
+        rest, per = (t * k - e) // 16, []
+        assert (t * k - e) % 16 == 0
+        for _ in range(e):
+            m = min(rest, (t - 1) // 16)
+            per.append(16 * m + 1)
+            rest -= m
+        ids = torch.cat([torch.full((n,), x) for x, n in enumerate(per)])
+        tid = ids.view(k, t).t().to(torch.int32).contiguous()
+        assert all(len(set(r.tolist())) == k for r in tid)
+    elif kind == "worst":
+        # 32-row tiles; per expert 32 m + 1 entries but for the last expert.
+        tw, _ = _routing(t, e, k)
+        per = [(t * k // e // 32 - 1) * 32 + 1] * (e - 1)
+        per.append(t * k - sum(per))
+        ids = torch.cat([torch.full((n,), x) for x, n in enumerate(per)])
+        # Token r's ids are ids[j * t + r]: distinct, each run is below t.
+        tid = ids.view(k, t).t().to(torch.int32).contiguous()
+        assert all(len(set(r.tolist())) == k for r in tid)
+    else:
+        tw, tid = _skewed(t, e, k, kind)
+    w13, w2, _, _ = _weights(e, h, i, False)
+    x = (
+        torch.randn((t, h), generator=torch.Generator().manual_seed(2)) / (0.5 * h**0.5)
+    ).to(torch.bfloat16)
+    moe, groups = M.PrepackedMoE(w13, w2), M.PrepackedMoE(w13, w2)
+    out, out2 = _task_grids_against_groups(moe, groups, x, tw, tid, monkeypatch)
+    _check(out, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
+    assert torch.equal(out, out2)
+    # (The expert groups' call grew the shared storage: moe's next call makes
+    # its form again, on the grown storage.)
+    monkeypatch.setattr(M, "_TASK_GRID", True)
+    out3 = torch.empty_like(out)
+    moe(out3, x, tw, tid)
+    form = moe._forms[(t, k)]
+    assert form.tasks is not None
+    cnt = torch.bincount(tid.view(-1).long(), minlength=e)
+    tiles = (cnt + form.tm - 1) // form.tm
+    assert torch.equal(form.ntile.long(), tiles)
+    assert torch.equal(form.off.long(), torch.cumsum(tiles, 0) - tiles)
+    bound = min(e * form.nt, (t * k + e * (form.tm - 1)) // form.tm)
+    assert form.hs.shape[0] == form.ys.shape[0] == bound * form.tm
+    if kind == "worst":
+        assert int(tiles.sum()) == bound
+    # The rows past the tiles' sum are never written: a call over sentinels
+    # leaves them.
+    used = int(tiles.sum()) * form.tm
+    form.hs[used:] = 7.0
+    form.ys[used:] = 7.0
+    moe(out3, x, tw, tid)
+    assert torch.equal(out3, out)
+    assert (form.hs[used:] == 7.0).all() and (form.ys[used:] == 7.0).all()
+
+
+@kernel_test
+@pytest.mark.parametrize(
     ("threads", "h", "bias"),
     [
         (16, 1056, False),
@@ -554,11 +635,13 @@ def test_experts_refuse_ids_outside_and_no_tokens():
 
 
 @kernel_test
-@pytest.mark.parametrize(("e", "t"), [(8, 3), (64, 1)])
+@pytest.mark.parametrize(("e", "t"), [(8, 3), (8, 40), (64, 1)])
 def test_repeated_ids_in_a_row_stay_inside_the_buffers(e, t):
     """Repeated ids aren't allowed (vLLM's op doesn't check them either); a
     call with them runs without writing or reading outside the buffers, on
-    the expert groups' grids (8 experts) and on the entry grids (64)."""
+    the task grids' packed tiles (8 experts; at 40 tokens one expert gets
+    more entries than tokens) and on the entry grids (64). On the task grids
+    rows past the experts' tiles keep their sentinels."""
     from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
 
     moe = PrepackedMoE(*_weights(e, 64, 32, False))
@@ -567,7 +650,17 @@ def test_repeated_ids_in_a_row_stay_inside_the_buffers(e, t):
     tid = torch.full((t, 4), 7, dtype=torch.int32)
     moe(out, x, torch.ones((t, 4)), tid)
     assert out.isfinite().all()
-    assert moe._forms[(t, 4)].slots is (e == 64)
+    form = moe._forms[(t, 4)]
+    assert form.slots is (e == 64)
+    assert (form.tasks is not None) is (e == 8)
+    if form.tasks is not None:
+        used = int(form.ntile.sum()) * form.tm
+        form.hs[used:] = 7.0
+        form.ys[used:] = 7.0
+        out2 = torch.empty_like(x)
+        moe(out2, x, torch.ones((t, 4)), tid)
+        assert torch.equal(out2, out)
+        assert (form.hs[used:] == 7.0).all() and (form.ys[used:] == 7.0).all()
 
 
 @kernel_test
@@ -608,12 +701,17 @@ def test_router_order_is_first_max_order(routing):
 
 
 @kernel_test
-def test_experts_buffers_shared_across_token_counts():
+def test_experts_buffers_shared_across_token_counts(monkeypatch):
     """Token counts and handles share the expert storage (grown to the
     largest call), and calls after a growth, with a smaller count or on
     another handle stay right."""
     from helion_mlir_cpu_utils import vllm_moe as M
 
+    monkeypatch.setattr(
+        M,
+        "_SCRATCH",
+        [torch.empty(0, dtype=torch.bfloat16), torch.empty(0, dtype=torch.float32), 0],
+    )
     w13, w2, _, _ = _weights(8, 64, 64, False)
     w13b, w2b, _, _ = _weights(8, 64, 64, False, seed=5)
     moe, other = M.PrepackedMoE(w13, w2), M.PrepackedMoE(w13b, w2b)
@@ -633,8 +731,9 @@ def test_experts_buffers_shared_across_token_counts():
         for f in h._forms.values()
         if f.generation == M._SCRATCH[2]
     )
-    # E x cap(300 tokens in 32-row tiles) x I at least
-    assert M._SCRATCH[0].numel() >= 8 * 320 * 64
+    # The largest call's packed tiles: 300 tokens x top-2 in 32-row tiles,
+    # at most (600 + 8 * 31) // 32 = 26 of them, x I.
+    assert M._SCRATCH[0].numel() == 26 * 32 * 64
     assert moe._lock is other._lock
 
 

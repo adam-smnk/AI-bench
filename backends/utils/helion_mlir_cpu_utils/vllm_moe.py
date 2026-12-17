@@ -10,13 +10,19 @@ native call (:mod:`.vllm_prepared`) over buffers of the token count:
    :func:`_moe_sort_one`, all experts in one iteration);
 2. the up GEMM: an expert's row tiles of ``x``, gathered through ``lst``,
    times the gate and up weights (AMX, VNNI panels packed at load), the
-   activation, rounded to bf16 into ``hs`` (``[E, cap, I]``, ``cap`` = the
-   token count rounded up to whole row tiles: an expert has at most one
-   entry per token; ``hs`` and ``ys`` are views of storage that every
-   handle and token count shares);
+   activation, rounded to bf16 into ``hs``, an expert's row tiles from
+   its offset ``off[e]`` on (``hs`` and ``ys`` are views of storage that
+   every handle and token count shares);
 3. the down GEMM, the same with the down weight, f32 into ``ys``;
 4. :func:`_moe_combine`, per token: the top-k weighted sum of its rows of
-   ``ys``, read at ``rank[tid[t, j], t * k + j]``.
+   ``ys``, read at ``off[e] * TM + rank[e, t * k + j]``, ``e = tid[t, j]``.
+
+With the task grids the experts' tiles are packed in expert order (the
+task table's kernel sums the tile counts into the offsets), so the buffers
+hold about T * k rows and a call touches only rows it writes; the other
+grids, for at most one entry per expert, give each expert ``cap`` rows (the
+token count rounded up to whole row tiles: an expert has at most one entry
+per token).
 
 The GEMMs' grids depend on the entries (T * k) per expert:
 
@@ -300,16 +306,24 @@ def _moe_down_slots(
                 ys[e, i, :, tp, :] = acc
 
 
-def _moe_task_table(ntile: Tensor, tasks: Tensor, per: hl.constexpr) -> None:
+def _moe_task_table(
+    ntile: Tensor, tasks: Tensor, off: Tensor, per: hl.constexpr
+) -> None:
     """The table of the tasks with work for :func:`_moe_up_busy` and
     :func:`_moe_down_busy`, in one iteration of one thread: ``tasks`` ``[E *
-    W, 3]``, slot ``s`` ``= (e, u, tiles)`` for the expert's ``per`` (W)
-    tasks, the experts by their row tiles, most first (a counting sort over
-    the tile counts), then empty slots (no tiles)."""
+    W, 4]``, slot ``s`` ``= (e, u, tiles, off[e])`` for the expert's ``per``
+    (W) tasks, the experts by their row tiles, most first (a counting sort
+    over the tile counts), then empty slots (no tiles); ``off`` ``[E]`` the
+    experts' first tiles in the packed buffers, the tile counts summed in
+    expert order."""
     n_exp = ntile.size(0)
     for _ in hl.grid(1):
         for s0 in hl.grid(tasks.size(0)):
             tasks[s0, 2] = 0
+        o = hl.zeros([], dtype=torch.int32)
+        for e1 in hl.grid(n_exp):
+            off[e1] = o
+            o = o + ntile[e1]
         top = hl.zeros([], dtype=torch.int32)
         for e0 in hl.grid(n_exp):
             top = torch.where(ntile[e0] > top, ntile[e0], top)
@@ -322,6 +336,7 @@ def _moe_task_table(ntile: Tensor, tasks: Tensor, per: hl.constexpr) -> None:
                         tasks[n, 0] = e
                         tasks[n, 1] = u
                         tasks[n, 2] = v
+                        tasks[n, 3] = off[e]
                         n = n + 1
 
 
@@ -339,15 +354,17 @@ def _moe_up_busy(
     group: hl.constexpr,
 ) -> None:
     """:func:`_moe_up_grouped` over a 1-D grid of tasks, vLLM's form: task
-    ``(e, u, tiles)`` of the table of :func:`_moe_task_table` is expert
-    ``e``'s ``group`` neighbouring panels ``u`` over all of its row tiles,
-    each tile's rows shared by the group's panels: they are gathered from
-    ``x`` once per tile, over the whole K, and every panel of the group reads
-    them from there (tiles up to ``_STAGE_BYTES``, else
+    ``(e, u, tiles, off[e])`` of the table of :func:`_moe_task_table` is
+    expert ``e``'s ``group`` neighbouring panels ``u`` over all of its row
+    tiles (``hs`` ``[tiles, TM, I/P, P]``, the expert's from tile ``off[e]``
+    on), each tile's rows shared by the group's panels: they are gathered
+    from ``x`` once per tile, over the whole K, and every panel of the group
+    reads them from there (tiles up to ``_STAGE_BYTES``, else
     :func:`_moe_up_busy_chunked`). The table holds the tasks with work,
     heaviest first; with the dynamic schedule each thread starts on its own
     tasks and threads that run out take tasks from the others, so that a
-    router's uneven loads don't leave threads idle. Empty slots do nothing."""
+    router's uneven loads don't leave threads idle. Empty slots do
+    nothing."""
     n_slots = tasks.size(0)
     _, _, tm = lst3.shape
     _, _, _, panel, _ = wg.shape
@@ -355,6 +372,10 @@ def _moe_up_busy(
         s = ts.begin
         for e in hl.grid(tasks[s, 0], tasks[s, 0] + 1):
             for u in hl.grid(tasks[s, 1], tasks[s, 1] + 1):
+                # The tile index o + i only in stores here: the down GEMM, which
+                # loads by it, loops over [off, off + tiles) instead, the form
+                # the valid-kernels check can follow.
+                o = tasks[s, 3]
                 for i in hl.grid(tasks[s, 2]):
                     a = x3[lst3[e, i, :] // k, :, :]
                     for q in hl.grid(group):
@@ -367,7 +388,7 @@ def _moe_up_busy(
                             ag = ag + bg[e, p, :][None, :]
                         if bu is not None:
                             au = au + bu[e, p, :][None, :]
-                        hs[e, i, :, p, :] = _act(ag, au, act).to(hs.dtype)
+                        hs[o + i, :, p, :] = _act(ag, au, act).to(hs.dtype)
 
 
 def _moe_up_busy_chunked(
@@ -394,6 +415,7 @@ def _moe_up_busy_chunked(
         s = ts.begin
         for e in hl.grid(tasks[s, 0], tasks[s, 0] + 1):
             for u in hl.grid(tasks[s, 1], tasks[s, 1] + 1):
+                o = tasks[s, 3]
                 for i in hl.grid(tasks[s, 2]):
                     rows = lst3[e, i, :] // k
                     for q in hl.grid(group):
@@ -408,7 +430,7 @@ def _moe_up_busy_chunked(
                             ag = ag + bg[e, p, :][None, :]
                         if bu is not None:
                             au = au + bu[e, p, :][None, :]
-                        hs[e, i, :, p, :] = _act(ag, au, act).to(hs.dtype)
+                        hs[o + i, :, p, :] = _act(ag, au, act).to(hs.dtype)
 
 
 # Bytes of a gathered row tile (TM x H bf16) up to which the task grids' up
@@ -438,25 +460,28 @@ def _moe_down_busy(
     ys: Tensor,
     group: hl.constexpr,
 ) -> None:
-    """The down GEMM over the tasks of :func:`_moe_up_busy`."""
+    """The down GEMM over the tasks of :func:`_moe_up_busy`: ``hs5``
+    ``[tiles, TM, I/2, 2]``, ``ys`` ``[tiles, TM, H/P, P]``, packed as
+    ``hs``."""
     n_slots = tasks.size(0)
-    _, _, tm, pairs, _ = hs5.shape
+    _, tm, pairs, _ = hs5.shape
     _, _, _, panel, _ = w2.shape
     for ts in hl.tile(n_slots, block_size=1):
         s = ts.begin
         for e in hl.grid(tasks[s, 0], tasks[s, 0] + 1):
             for u in hl.grid(tasks[s, 1], tasks[s, 1] + 1):
-                for i in hl.grid(tasks[s, 2]):
+                # (Over the packed tiles: see _moe_up_busy for o + i.)
+                for i in hl.grid(tasks[s, 3], tasks[s, 3] + tasks[s, 2]):
                     for q in hl.grid(group):
                         p = u * group + q
                         acc = hl.zeros([tm, panel], dtype=torch.float32)
                         for tk in hl.tile(pairs):
                             acc = acc + torch.einsum(
-                                "mcv,cnv->mn", hs5[e, i, :, tk, :], w2[e, p, tk, :, :]
+                                "mcv,cnv->mn", hs5[i, :, tk, :], w2[e, p, tk, :, :]
                             )
                         if b2 is not None:
                             acc = acc + b2[e, p, :][None, :]
-                        ys[e, i, :, p, :] = acc
+                        ys[i, :, p, :] = acc
 
 
 def _moe_combine(
@@ -465,13 +490,16 @@ def _moe_combine(
     out: Tensor,
     ys: Tensor,
     rank: Tensor,
+    off: Tensor,
+    tm: hl.constexpr,
     cap: hl.constexpr,
     bh: hl.constexpr,
 ) -> None:
-    """``out[t] = sum_j tw[t, j] * ys[e * cap + rank[e, t * k + j]]``, ``e =
-    tid[t, j]``, in f32, in vLLM's order (j = 0 first); ``ys`` ``[E * cap,
+    """``out[t] = sum_j tw[t, j] * ys[off[e] * tm + rank[e, t * k + j]]``,
+    ``e = tid[t, j]``, in f32, in vLLM's order (j = 0 first); ``ys`` ``[rows,
     H]`` (one row index: Helion's Triton code takes one tensor-valued index
-    per load)."""
+    per load); a rank is clamped to ``cap`` rows (an expert has at most one
+    entry per token)."""
     n_tok, k = tid.shape
     n_exp = rank.size(0)
     for tt, th in hl.tile([n_tok, out.size(1)], block_size=[1, bh]):
@@ -480,7 +508,7 @@ def _moe_combine(
         for j in hl.grid(k):
             e = torch.clamp(tid[t, j], min=0, max=n_exp - 1)
             r = torch.clamp(rank[e, t * k + j], max=cap - 1)
-            acc = acc + tw[t, j] * ys[e * cap + r, th]
+            acc = acc + tw[t, j] * ys[off[e] * tm + r, th]
         out[t, th] = acc.to(out.dtype)
 
 
@@ -624,14 +652,29 @@ class _Form:
         self.cnt = z(e, dtype=torch.int32)
         self.ntile = z(e, dtype=torch.int32)
         self.bytes = 4 * (self.lst.numel() + self.rank.numel())
-        hs, ys = moe._storage(e * cap * i, e * cap * h)
+        # More entries than experts: the task grids (vLLM's form).
+        packed = _TASK_GRID and self.entries > e
+        if packed:
+            # The experts' tiles packed in expert order from the offsets the
+            # task table's kernel writes: at most one partial tile per expert
+            # (and at most nt tiles each, the sort's clamp).
+            tiles = min(e * nt, (tokens * topk + e * (tm - 1)) // tm)
+            self.off = z(e, dtype=torch.int32)
+        else:
+            tiles = e * nt
+            self.off = torch.arange(0, tiles, nt, dtype=torch.int32)
+        hs, ys = moe._storage(tiles * tm * i, tiles * tm * h)
         self.generation = _SCRATCH[2]
-        self.hs = hs.view(e, cap, i)
-        self.ys = ys.view(e, cap, h)
-        self.ys2 = self.ys.view(e * cap, h)
-        self.hs_up = self.hs.view(e, nt, tm, i // _PANEL_UP, _PANEL_UP)
-        self.hs5 = self.hs.view(e, nt, tm, i // 2, 2)
-        self.ys_down = self.ys.view(e, nt, tm, h // moe.p_down, moe.p_down)
+        self.hs = hs.view(tiles * tm, i)
+        self.ys = ys.view(tiles * tm, h)
+        if packed:
+            self.hs_up = self.hs.view(tiles, tm, i // _PANEL_UP, _PANEL_UP)
+            self.hs5 = self.hs.view(tiles, tm, i // 2, 2)
+            self.ys_down = self.ys.view(tiles, tm, h // moe.p_down, moe.p_down)
+        else:
+            self.hs_up = self.hs.view(e, nt, tm, i // _PANEL_UP, _PANEL_UP)
+            self.hs5 = self.hs.view(e, nt, tm, i // 2, 2)
+            self.ys_down = self.ys.view(e, nt, tm, h // moe.p_down, moe.p_down)
         self.bh = _divisor(h, (256, 192, 128, 64, 32))
         # The weighted sum of few tokens takes a whole row per iteration:
         # one token is one iteration, with no parallel region.
@@ -640,17 +683,17 @@ class _Form:
         self.sort_one = e * tokens * topk <= _SMALL_SORT
         # Few entries: the (panel, entry) grids (_moe_up_slots).
         self.slots = _SLOT_GRID and _slot_grid(self.entries, e)
-        # More entries than experts: the task grids (vLLM's form), per GEMM
-        # (panels per task, tasks per expert, the busy tasks' table).
+        # The task grids' panels per task, tasks per expert and busy tasks'
+        # table, per GEMM.
         self.tasks = None
-        if _TASK_GRID and self.entries > e:
+        if packed:
             self.tasks = []
             for n, panel, weights, k_dim in (
                 (i // _PANEL_UP, _PANEL_UP, 2, h),
                 (h // moe.p_down, moe.p_down, 1, i),
             ):
                 g = _task_group(n, panel, weights, k_dim, tm, topk)
-                table = z(e * (n // g), 3, dtype=torch.int32)
+                table = z(e * (n // g), 4, dtype=torch.int32)
                 self.tasks.append((g, n // g, table))
                 self.bytes += 4 * table.numel()
         # (The entry grids and the task grids take other call arguments.)
@@ -713,11 +756,14 @@ class _Form:
                 chunk = _pairs_chunk(pairs, panel, weights, self.tm, False)
                 out.append((_kernel(fn, chunk), args))
             out.append(
-                (_kernel(_moe_combine), (self.ys2, self.rank, self.cap, self.bh_out))
+                (
+                    _kernel(_moe_combine),
+                    (self.ys, self.rank, self.off, self.tm, self.cap, self.bh_out),
+                )
             )
             return tuple(out)
         for _, per, table in self.tasks or ():
-            out.append((_kernel(_moe_task_table), (self.ntile, table, per)))
+            out.append((_kernel(_moe_task_table), (self.ntile, table, self.off, per)))
         for up, busy, grouped, panel, n, pairs, weights, args, at in (
             (
                 True,
@@ -772,7 +818,10 @@ class _Form:
             args[at] = args[at].view(e // g, g, *args[at].shape[1:])
             out.append((_kernel(grouped, chunk), tuple(args)))
         out.append(
-            (_kernel(_moe_combine), (self.ys2, self.rank, self.cap, self.bh_out))
+            (
+                _kernel(_moe_combine),
+                (self.ys, self.rank, self.off, self.tm, self.cap, self.bh_out),
+            )
         )
         return tuple(out)
 
@@ -820,9 +869,11 @@ class PrepackedMoE:
     checked: vLLM's op doesn't either; repeated ids stay inside the
     buffers), ``out`` ``[T, H]`` bf16. Calls are serialized across all
     handles: they share the expert buffers. Memory: the expert buffers
-    ``hs`` ``[E, cap, I]`` bf16 and ``ys`` ``[E, cap, H]`` f32 (``cap`` about
-    T) of the largest call seen by any handle, shared by every handle and T
-    (not zeroed: only the tiles of experts with entries are touched), plus
+    ``hs`` bf16 and ``ys`` f32 of ``R`` rows of I and H (``R`` about ``T *
+    k + E * TM``, or ``E`` times T rounded up to row tiles where the experts
+    have at most one entry each) of the largest call seen by any handle,
+    shared by every handle and T (not zeroed: only the tiles of experts with
+    entries are touched), plus
     per handle and ``(T, k)`` the sort's buffers (about ``8 E T k`` bytes),
     kept up to ``_FORM_BYTES`` for recent ``(T, k)``.
     """
