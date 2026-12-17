@@ -531,6 +531,104 @@ def test_vnni_cache_writes_in_slot_groups(monkeypatch, case):
     assert torch.equal(k[s0 // bs, 1, :, s0 % bs, :], key[0, 1].reshape(d // 2, 2))
 
 
+# Ops that run what they call, if anything (``to`` of the same dtype is a
+# no-op; a cast's copy is counted): their callees count, as in the model's op
+# counter.
+_THROUGH_OPS = {"aten::to", "aten::contiguous", "aten::reshape", "aten::flatten"}
+# Ops that only make views or buffers: no computation on any values (only
+# the outermost op of a call counts, as in the model's op counter).
+_VIEW_OPS = {
+    "aten::zeros",
+    "aten::view",
+    "aten::slice",
+    "aten::select",
+    "aten::as_strided",
+    "aten::reshape",
+    "aten::_reshape_alias",
+    "aten::alias",
+    "aten::empty",
+    "aten::empty_strided",
+    "aten::detach",
+    "aten::unsqueeze",
+    "aten::squeeze",
+    "aten::transpose",
+    "aten::permute",
+    "aten::expand",
+    "aten::narrow",
+    "aten::chunk",
+    "aten::split",
+    "aten::lift_fresh",
+    "aten::flatten",
+    "aten::resolve_conj",  # (of Tensor.numpy(): no copy)
+    "aten::resolve_neg",
+}
+
+
+@kernel_test
+def test_prefill_of_uneven_requests_writes_without_torch_ops(monkeypatch):
+    """A prefill step of four 500-token requests (Qwen3-30B-A3B's KV heads),
+    each from its own blocks: the groups of 16 slots that aren't consecutive
+    (across a request boundary, and the later requests' groups, shifted) are
+    rewritten token by token, and no torch op computes in a repeated
+    call (the fast path, as in a model's steps; the form's first call, not
+    profiled, compiles and prepares). The caches equal those of
+    token-by-token writes."""
+    pa = _pa()
+    g = torch.Generator().manual_seed(7)
+    hk, bs, d, n, per = 4, 128, 128, 4, 500
+    nb = n * 4
+    t = n * per
+    key = torch.randn(t, hk, d, generator=g).to(torch.bfloat16)
+    value = torch.randn(t, hk, d, generator=g).to(torch.bfloat16)
+    slots = torch.cat(
+        [torch.arange(per, dtype=torch.int64) + r * 4 * bs for r in range(n)]
+    )
+    spans = []
+    flagged = pa._write_bad_groups
+
+    def spy(bad, *args):
+        spans.append(int(bad.numpy()[:, 0].sum()))
+        flagged(bad, *args)
+
+    monkeypatch.setattr(pa, "_write_bad_groups", spy)
+    caches = []
+    for group in (pa.WRITE_GROUP, 1 << 30):
+        monkeypatch.setattr(pa, "WRITE_GROUP", group)
+        for call in range(2):
+            packed = torch.zeros(nb, hk, 2 * bs, d, dtype=torch.bfloat16)
+            pk, pv = packed.chunk(2, dim=2)
+            if call == 0:
+                pa.reshape_and_cache(key, value, pk, pv, slots, "amx")
+            else:
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU]
+                ) as prof:
+                    pa.reshape_and_cache(key, value, pk, pv, slots, "amx")
+            caches.append(packed)
+        ops = sorted(
+            {
+                e.name
+                for e in prof.events()
+                if e.name.startswith("aten::")
+                and not (
+                    e.cpu_parent
+                    and e.cpu_parent.name.startswith("aten::")
+                    and e.cpu_parent.name not in _THROUGH_OPS
+                )
+            }
+            - _VIEW_OPS
+            - _THROUGH_OPS
+        )
+        assert not ops, f"group {group}: torch ops {ops}"
+    # groups of 16 slots that aren't consecutive from a multiple of 16: the
+    # one across each request boundary and the later requests' shifted ones
+    grp = slots[: t // 16 * 16].view(-1, 16)
+    whole = (grp[:, 0] % 16 == 0) & (grp[:, 15] - grp[:, 0] == 15)
+    assert spans and set(spans) == {int((~whole).sum())}, spans
+    for c in caches[1:]:
+        assert torch.equal(c, caches[0])
+
+
 @kernel_test
 @pytest.mark.parametrize(
     "isa,kv", [("amx", "auto"), ("vec", "auto"), ("amx", "fp8_e4m3")]

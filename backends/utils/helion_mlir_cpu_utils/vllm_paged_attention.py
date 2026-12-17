@@ -768,8 +768,11 @@ def _write_bad_groups(
     if not flags.any():
         return
     g = slots.numel() // flags.size
-    keep = torch.from_numpy(flags.repeat(g).astype(bool))
-    masked = torch.where(keep, slots, -1)
+    v = slots.numpy()
+    # (in numpy: index work on the host, no torch op in the step)
+    masked = torch.from_numpy(
+        np.where(flags.repeat(g).astype(bool), v, v.dtype.type(-1))
+    )
     _write_run(_write_kernel(), (x, cache, masked), bound)
 
 
