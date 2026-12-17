@@ -42,7 +42,9 @@ from typing import NamedTuple
 import torch
 
 from . import ops
+from . import stack
 from . import stats
+from . import switches
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -427,6 +429,21 @@ class FusedMLP:
     def __call__(self, x: Tensor) -> Tensor:
         return self._call(x)
 
+    def calls(self, rows: int, x: str, out: str, width: int) -> list | None:
+        """The slot's :class:`~.stack.Call` for ``rows`` rows of input ``x``,
+        writing ``out`` (the shared stack); None before a first call."""
+        form = stack.mlp_form(self._call, rows)
+        return None if form is None else [stack.Call(form, {"x": x}, out, "MLP")]
+
+    def buffers(self, rows: int) -> dict:
+        return {}
+
+    def stamps(self) -> tuple:
+        return ()
+
+    def locks(self) -> tuple:
+        return ()
+
 
 class FusedAttention:
     """The fused attention block kernel (``FusedAttention``). ``windows``: the
@@ -575,7 +592,7 @@ PREPARED_NORM = os.environ.get("HMD_VLLM_LAYER_NORM", "prepared") == "prepared"
 # and short prompts, whose new tensors would come from the allocator's page heap in
 # every layer and fault on their first touch. Larger ones are new per layer: a kept
 # one that every thread has just read is slower to rewrite.
-_LAYER_ROWS = [int(os.environ.get("HMD_VLLM_LAYER_KEPT_ROWS", "256"))]
+_LAYER_ROWS = [256 if switches.KEPT_ROWS is None else switches.KEPT_ROWS]
 
 
 @functools.cache
@@ -831,10 +848,118 @@ class Layer:
             and self._post.weight is not None
         )
         self._bound: dict[tuple, Bound] = {}
+        self.stackable = (
+            type(self._attention) is FusedAttention
+            and hasattr(self._mlp, "calls")
+            and self._pre.weight is not None
+            and self._post.weight is not None
+        )
+        """Whether :meth:`calls` can give the layer's calls (the shared stack)."""
 
     def _kv_of(self, whole: Tensor, isa: str) -> KV:
         self._kv = kv_of(whole, isa)
         return self._kv
+
+    def context(self) -> tuple:
+        """The step's (metadata, slots, KV) of this layer's attention."""
+        metadata, attn, whole, slots = self._context(self._name)
+        kv = self._kv
+        if kv is None or kv.whole is not whole:
+            kv = self._kv_of(whole, attn.isa) if whole.dim() == 4 else None
+        return metadata, slots, kv
+
+    def calls(
+        self, rows: int, step: Step, kv: KV, absent: tuple, model: dict
+    ) -> list | None:
+        """The :class:`~.stack.Call` of each of the layer's calls for ``rows``
+        rows and ``step``'s plan (the generic stack, :mod:`.stack`), or None
+        while one has no form, or for blocks without them (the separate and
+        prepared ones). The MLP slot gives its own calls, buffers, stamps and
+        locks."""
+        from helion_mlir_cpu_utils.vllm_norm import fused_add_rms_norm_form
+        from helion_mlir_cpu_utils.vllm_norm import rms_norm_form
+
+        from .stack import STEP_NAMES
+        from .stack import Call
+
+        fa, mlp = self._attention, self._mlp
+        pre, post = self._pre.weight, self._post.weight
+        if type(fa) is not FusedAttention or pre is None or post is None:
+            return None
+        bf16, width = torch.bfloat16, int(pre.shape[0])
+        spec = fa.spec
+        cache, k_row, v_row = fa.rows_of(kv)
+        first = "residual" in absent
+        made = [
+            rms_norm_form(bf16, width, pre, self._pre.eps)
+            if first
+            else fused_add_rms_norm_form(bf16, width, pre, self._pre.eps),
+            fa._call.form(
+                rows,
+                spec.cos_sin(bf16),
+                cache,
+                kv.block_size,
+                k_row,
+                v_row,
+                step.plan.q_tile,
+                spec.scale,
+            ),
+            fused_add_rms_norm_form(bf16, width, post, self._post.eps),
+        ]
+        if any(f is None for f in made):
+            return None
+        norm, attention, between = made
+        steps = {name: f"step:{name}" for name in STEP_NAMES}
+        if first:  # vLLM's first layer: the residual is x itself
+            out = [Call(norm, {"x": "in:x"}, "n", "add + norm")]
+            normed, total = "n", "in:x"
+        else:
+            names = {
+                "x": "in:x",
+                "residual": "in:residual",
+                "out": "buf:normed",
+                "total": "buf:total",
+            }
+            out = [Call(norm, names, None, "add + norm")]
+            normed, total = "buf:normed", "buf:total"
+        out.append(
+            Call(
+                attention,
+                {"x": normed, **steps, "cache": cache},
+                "h",
+                "attention block",
+            )
+        )
+        names = {
+            "x": "h",
+            "residual": total,
+            "out": "buf:normed",
+            "total": "out:residual",
+        }
+        out.append(Call(between, names, None, "add + norm"))
+        if not hasattr(mlp, "calls"):
+            return None
+        slot = mlp.calls(rows, "buf:normed", "out:x", width)
+        if not isinstance(slot, list):  # None, or a Never
+            return slot
+        return out + slot
+
+    def buffers(self, rows: int) -> dict:
+        width = int(self._pre.weight.shape[0])
+        out = {name: (width, torch.bfloat16) for name in ("normed", "total")}
+        return out | self._mlp.buffers(rows)
+
+    def stamps(self) -> tuple:
+        from helion_mlir_cpu_utils.vllm_paged_attention import clears
+
+        return (clears, *self._mlp.stamps())
+
+    def locks(self) -> tuple:
+        return self._mlp.locks()
+
+    def rows_limit(self) -> int | None:
+        limit = getattr(self._mlp, "rows_limit", None)
+        return None if limit is None else limit()
 
     def __call__(
         self, positions: Tensor, x: Tensor, residual: Tensor | None
@@ -1005,7 +1130,7 @@ def _sequence(layers: list[Layer], args: StepArgs, running: list) -> Callable | 
     return prepared_sequence(calls, held, varying, ("x", "last residual"))
 
 
-_SEQUENCE = os.environ.get("HMD_VLLM_LAYER_SEQUENCE", "0") == "1"
+_SEQUENCE = switches.SEQUENCE
 
 
 class Stack:
@@ -1337,7 +1462,7 @@ def build(model: torch.nn.Module, vllm_config) -> None:
         ):
             ops.LINEARS[linear._hmd_linear] = None
         stats.event("layer_hmd")
-    if found and os.environ.get("HMD_VLLM_LAYER_STACK", "0") == "1":
+    if found and switches.STACK:
         _stack(model, found, vllm_config)
     if not found and not gemma4.build(model, vllm_config):
         NOT_TAKEN[
@@ -1350,25 +1475,25 @@ def _stack(model: torch.nn.Module, found: int, vllm_config) -> None:
     between them (pipeline stages, draft models)."""
     models = tuple(a.model for a in _architectures())
     taken = [m for m in model.modules() if getattr(m, "_hmd_layer", None) is not None]
-    why = (
-        "a layer not taken"
-        if not taken or len(taken) != found
-        else "several models"
-        if sum(isinstance(m, models) for m in model.modules()) != 1
-        else "a speculative config"
-        if vllm_config.speculative_config is not None
-        else "pipeline stages"
-        if vllm_config.parallel_config.pipeline_parallel_size != 1
-        else None
-    )
+    several = sum(isinstance(m, models) for m in model.modules()) != 1
+    why = stack.why_not(len(taken), found, vllm_config, (("several models", several),))
     if why is not None:
         NOT_TAKEN[f"stack: {why}"] += 1
         return
-    LAYERS.append(Stack([LAYERS[m._hmd_layer] for m in taken]))
-    for m in taken:
-        m._hmd_layer = -1
-    taken[0]._hmd_layer = len(LAYERS) - 1
-    stats.event("layer_stack")
+    layers = [LAYERS[m._hmd_layer] for m in taken]
+    kind = stack_of(layers)
+    if kind is stack.PairStack:
+        stats.event("layer_stack_generic")
+    stack.take(taken, "_hmd_layer", kind(layers), LAYERS)
+
+
+def stack_of(layers: list[Layer]) -> type:
+    """The stack of ``layers``: the shared one (:mod:`.stack`) with
+    ``HMD_VLLM_LAYER_GENERIC=1`` where every layer can give its calls, else
+    the bound calls' (:class:`Stack`)."""
+    if switches.GENERIC and all(layer.stackable for layer in layers):
+        return stack.PairStack
+    return Stack
 
 
 def _forward(original):

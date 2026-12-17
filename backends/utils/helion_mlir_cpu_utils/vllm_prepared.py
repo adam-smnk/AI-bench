@@ -375,6 +375,14 @@ _CONSTANTS: dict[tuple, object] = {}
 _CONSTANTS_LOCK = threading.Lock()
 
 
+class Never(NamedTuple):
+    """What a form maker gives for calls that never get a :class:`Form` (they
+    take another path at these rows, e.g. staged or held inputs): unlike
+    None (no form yet, a first call compiles it), asking again won't help."""
+
+    why: str
+
+
 class Form(NamedTuple):
     """A kernel's prepared call for one row count, for a caller that runs it
     with arguments it binds once (a decoder layer's calls per step):

@@ -50,6 +50,28 @@ def test_mlp_form(rows):
 
 
 @kernel_test
+@pytest.mark.parametrize("rows", [1, 5, 64])
+def test_fused_add_rms_norm_form(rows):
+    """The add + norm's form (the dense layers on the shared stack): its call
+    and its fallback give the wrapper's bits, and leave x and the residual."""
+    from helion_mlir_cpu_utils.vllm_norm import fused_add_rms_norm
+    from helion_mlir_cpu_utils.vllm_norm import fused_add_rms_norm_form
+
+    n, _ = SMALL
+    torch.manual_seed(rows)
+    x = torch.randn(rows, n, dtype=torch.bfloat16)
+    residual = torch.randn(rows, n, dtype=torch.bfloat16)
+    weight = torch.randn(n, dtype=torch.bfloat16)
+    copies = x.clone(), residual.clone()
+    made = list(fused_add_rms_norm(x, residual, weight, EPS))
+    form = fused_add_rms_norm_form(torch.bfloat16, n, weight, EPS)
+    assert form is not None
+    empty = lambda: torch.empty(rows, n, dtype=torch.bfloat16)  # noqa: E731
+    _check(form, made, x=x, residual=residual, out=empty(), total=empty())
+    assert torch.equal(x, copies[0]) and torch.equal(residual, copies[1])
+
+
+@kernel_test
 def test_mlp_form_is_none_for_staged_rows():
     _, _, mlp = _case(512, 256, 256)
     mlp(torch.zeros(40, 256, dtype=torch.bfloat16))
@@ -229,7 +251,7 @@ def test_step_slots_give_the_blocks_call_its_tensors():
     from test_vllm_cpu_attn_block import _weights as _block_weights
 
     from helion_mlir_cpu_utils import vllm_attn_block as ab
-    from helion_mlir_cpu_utils.vllm_gemma4_layer import step_slots
+    from helion_mlir_cpu_utils.vllm_attn_block import step_slots
     from helion_mlir_cpu_utils.vllm_prepared import ArgumentError
 
     hq, hk, d, _, _, bs = BLOCK

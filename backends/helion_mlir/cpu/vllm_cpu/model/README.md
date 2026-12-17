@@ -79,8 +79,9 @@ models (e.g. Qwen3-30B-A3B), the MLP block is the gate, the router's top-k and t
 | `HMD_VLLM_LAYER_ATTN`, `HMD_VLLM_LAYER_MLP` | Llama, Qwen3: the blocks, `separate` (default), `prepared` or `fused` |
 | `HMD_VLLM_LAYER_STACK=1` | all layers of the model as one op |
 | `HMD_VLLM_LAYER_SEQUENCE=1` | with the stack (and, for Llama and Qwen3, both fused blocks): a step's kernel calls as one native sequence |
-| `HMD_VLLM_LAYER_KEPT_ROWS` | token counts up to which the tensors between the blocks are kept (Llama, Qwen3: default 256; Gemma 4: default the scheduler's limit) |
-| `HMD_VLLM_LAYER_KEPT_SETS` | Gemma 4's sequence: sets of the kept norm tensors that the layers take in turn (default 3) |
+| `HMD_VLLM_LAYER_GENERIC=1` | opt-in, off by default: Llama's and Qwen3's dense layers on the stack that every layer kind can join (`hmd_vllm/stack.py`) instead of their bound calls |
+| `HMD_VLLM_LAYER_KEPT_ROWS` | token counts up to which the tensors between the blocks are kept (Llama, Qwen3: default 256, 0 keeps none; Gemma 4: default the scheduler's limit); the shared stack's sequence takes at most the rows its layers' kernels have forms for |
+| `HMD_VLLM_LAYER_KEPT_SETS` | the shared stack's sequence: sets of the kept tensors between calls that the layers take in turn (default 3) |
 
 ## Checks
 

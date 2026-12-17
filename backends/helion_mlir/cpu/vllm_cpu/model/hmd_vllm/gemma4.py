@@ -20,15 +20,15 @@ gemma-4-26B-A4B) are :mod:`.gemma4_moe`'s.
 
 from __future__ import annotations
 
-import functools
-import os
 from typing import TYPE_CHECKING
 
 import torch
 
 from . import gemma4_moe
 from . import ops
+from . import stack
 from . import stats
+from . import switches
 from .layer import KV
 from .layer import NOT_TAKEN
 from .layer import AttentionSpec
@@ -204,20 +204,21 @@ class Gemma4Layer:
         r, x = self._between(a, h, self._post_attention, self._pre_mlp, self._eps)
         return self._tail(self._mlp(x), r, inputs)
 
-    def forms(self, rows: int, step: Step, kv: KV, layers: int) -> tuple | None:
-        """The :class:`Form` of each of the layer's five calls for ``rows`` rows
-        and ``step``'s plan, or None while one has none (not compiled yet). Where
-        the MLP stages its input, its form is the MLP's own (Python) call."""
+    def calls(
+        self, rows: int, step: Step, kv: KV, absent: tuple, model: dict
+    ) -> list | None:
+        """The :class:`~.stack.Call` of each of the layer's five calls for
+        ``rows`` rows and ``step``'s plan, or None while one has no form (not
+        compiled yet). Where the MLP stages its input, its form is the MLP's own
+        (Python) call."""
         from helion_mlir_cpu_utils import vllm_gemma4_layer as kernels
-        from helion_mlir_cpu_utils.vllm_mlp import run_rows
         from helion_mlir_cpu_utils.vllm_norm import rms_norm_form
-        from helion_mlir_cpu_utils.vllm_prepared import Form
+
+        from .stack import STEP_NAMES
+        from .stack import Call
 
         spec = self._attention.spec
-        mlp = self._mlp.form(rows)
-        if mlp is None and run_rows(rows) != rows:
-            # Rows whose MLP stages its input: its own call, in Python.
-            mlp = Form(("staged mlp", rows, id(self._mlp)), self._mlp, ("x",), (), None)
+        mlp = stack.mlp_form(self._mlp, rows)
         cache, k_row, v_row = self._attention.rows_of(kv)
         made = (
             rms_norm_form(torch.bfloat16, self._width, self._input_weight, self._eps),
@@ -235,239 +236,83 @@ class Gemma4Layer:
                 self._width, self._eps, self._post_attention, self._pre_mlp
             ),
             mlp,
-            self._tail.form(rows, layers),
+            self._tail.form(rows, int(model["inputs"].shape[1])),
         )
-        return None if any(f is None for f in made) else made
+        if any(f is None for f in made):
+            return None
+        norm, attention, between, mlp, tail = made
+        steps = {name: f"step:{name}" for name in STEP_NAMES}
+        return [
+            Call(norm, {"x": "in:h"}, "x", "input norm"),
+            Call(
+                attention, {"x": "x", **steps, "cache": cache}, "a", "attention block"
+            ),
+            Call(
+                between,
+                {
+                    "x": "a",
+                    "residual": "in:h",
+                    "total": "buf:total",
+                    "out": "buf:normed",
+                },
+                None,
+                "norm, add, norm",
+            ),
+            Call(mlp, {"x": "buf:normed"}, "m", "MLP"),
+            Call(
+                tail,
+                {
+                    "x": "m",
+                    "residual": "buf:total",
+                    "inputs": "model:inputs",
+                    "out": "out:h",
+                },
+                None,
+                "tail",
+            ),
+        ]
+
+    def buffers(self, rows: int) -> dict:
+        return {name: (self._width, torch.bfloat16) for name in ("total", "normed")}
+
+    def stamps(self) -> tuple:
+        from helion_mlir_cpu_utils.vllm_paged_attention import clears
+
+        return (clears,)
+
+    def locks(self) -> tuple:
+        return ()
 
 
 # -- all layers as one op, their calls as one native sequence ---------------------
 
-_STACK = os.environ.get("HMD_VLLM_LAYER_STACK", "0") == "1"
-_SEQUENCE = os.environ.get("HMD_VLLM_LAYER_SEQUENCE", "0") == "1"
-# Token counts up to which the tensors between the calls are kept (default: the
-# scheduler's limit, set by :func:`build`). New ones would come from the allocator in
-# every layer.
-_KEPT_ROWS = [int(os.environ.get("HMD_VLLM_LAYER_KEPT_ROWS", "0"))]
-# Sets of the norm's total and output that the layers take in turn: a set is
-# rewritten _KEPT_SETS layers after the threads of the next calls read it
-# (rewriting memory that many threads just read is slow).
-_KEPT_SETS = int(os.environ.get("HMD_VLLM_LAYER_KEPT_SETS", "3"))
+_STACK = switches.STACK
+# Token counts up to which a step's layers run as one sequence (default: the
+# scheduler's limit, set by :func:`build`).
+_KEPT_ROWS = [switches.KEPT_ROWS or 0]
 
 
-@functools.cache
-def _kept(width: int) -> tuple[Tensor, ...]:
-    """The kept tensors of ``_KEPT_ROWS`` rows: the norm's totals and outputs
-    (``_KEPT_SETS`` each), and two layers' outputs taking turns."""
-    with torch.inference_mode(False):
-        return tuple(
-            torch.empty(_KEPT_ROWS[0], width, dtype=torch.bfloat16)
-            for _ in range(2 * _KEPT_SETS + 2)
-        )
-
-
-def _or(call, fallback, what: str) -> tuple:
-    """``call`` and the sequence's fallback for it: a refusal is counted, then the
-    form's checked path runs. A call that isn't a prepared native one (timed for a
-    host split) answers REFUSED itself."""
-    from . import layer as hook
-
-    def counted(*args):
-        NOT_TAKEN[f"bound call refused: {what}"] += 1
-        return fallback(*args)
-
-    if type(call).__name__ == "PreparedRun":
-        return call, counted
-
-    def either(*args):
-        out = call(*args)
-        return counted(*args) if out is hook.REFUSED else out
-
-    return either, None
-
-
-class Stack:
+class Stack(stack.Stack):
     """All Gemma 4 layers of a model as one op (``HMD_VLLM_LAYER_STACK=1``): the
     first layer's op runs them all, the others' forwards pass their input on. With
     ``HMD_VLLM_LAYER_SEQUENCE=1`` a step's calls of every layer run as one native
-    sequence where each call has a :class:`Form` for the step's rows."""
+    sequence (:mod:`.stack`) where each call has a form for the step's rows."""
+
+    carries = ("h",)
 
     def __init__(self, layers: list[Gemma4Layer]) -> None:
-        self.layers = layers
-        self._sequences: dict[tuple, tuple] = {}
-        """By (rows, each attention set's q_tile): the layers' KV caches when made,
-        the step tensors' sets and the sequence."""
+        super().__init__(layers, _KEPT_ROWS)
 
     def __call__(self, positions: Tensor, h: Tensor, inputs: Tensor) -> Tensor:
         first = self.layers[0]
         inputs = every_layers_inputs(inputs, first.index, first.layers)
-        if _SEQUENCE:
-            done = self._run_sequence(positions, h, inputs)
+        if switches.SEQUENCE:
+            done = self.run_sequence(positions, (h,), {"inputs": inputs})
             if done is not None:
-                return done
+                return done[0]
         for layer in self.layers:
             h = layer.run(positions, h, inputs)
         return h
-
-    def _contexts(self, positions: Tensor) -> list | None:
-        """Per layer: (step, KV); None in a warm-up without requests. Each
-        step's plan has its work items, so its ``q_tile`` is the step's (a
-        prefill's plan gets them at its first call otherwise)."""
-        from helion_mlir_cpu_utils.vllm_attn_block import _step_arrays
-
-        out = []
-        for layer in self.layers:
-            metadata, slots, kv = layer.context()
-            if metadata is None or kv is None:
-                return None
-            step = _step_of(metadata, slots, positions)
-            _step_arrays(step.plan, kv.block_size)
-            out.append((step, kv))
-        return out
-
-    def _run_sequence(self, positions: Tensor, h: Tensor, inputs: Tensor):
-        rows = int(h.shape[0])
-        if rows > _KEPT_ROWS[0] or h.dtype != torch.bfloat16:
-            return None
-        contexts = self._contexts(positions)
-        if contexts is None:
-            return None
-        key = (rows, *(step.plan.q_tile for step, _ in contexts))
-        made = self._sequences.get(key)
-        caches = tuple(kv.whole for _, kv in contexts)
-        if made is None or any(a is not b for a, b in zip(made[0], caches)):
-            made = self._sequence(rows, contexts, inputs.shape[1])
-            if made is None:
-                return None
-            if len(self._sequences) >= 256:
-                self._sequences.clear()
-            self._sequences[key] = made = (caches, *made)
-        _, sets, run = made
-        from helion_mlir_cpu_utils.vllm_gemma4_layer import step_slots
-
-        values = []
-        for at, (layer, cos_sin) in sets:
-            step, kv = contexts[at]
-            spec = layer._attention.spec
-            slots = step_slots(
-                step.plan,
-                step.positions,
-                step.slots if spec.stores_kv else None,
-                step.block_table,
-                step.query_start_loc,
-                step.seq_lens,
-                kv.block_size,
-                layer._attention.rows_of(kv)[0],
-                cos_sin,
-                (spec.q_heads, spec.kv_heads, spec.head_dim),
-            )
-            values.extend(slots[name] for name in _STEP_NAMES)
-        kept = [t[:rows] for t in _kept(int(h.shape[1]))]
-        return run(h, inputs, *kept, torch.empty_like(h), *values)[0]
-
-    def _sequence(self, rows: int, contexts: list, layers: int) -> tuple | None:
-        """The step tensors' sets and the prepared sequence of every layer's five
-        calls for ``rows`` rows; None while a call has no form."""
-        from helion_mlir_backend import prepared_sequence
-
-        forms = [
-            layer.forms(rows, step, kv, layers)
-            for layer, (step, kv) in zip(self.layers, contexts)
-        ]
-        if any(f is None for f in forms):
-            return None
-        # One set of step tensors per KV group (same plan), RoPE table and heads; the
-        # slots set by the group's first layer that stores keys and values.
-        sets, set_of = [], []
-        by = {}
-        for at, (layer, (step, kv)) in enumerate(zip(self.layers, contexts)):
-            spec = layer._attention.spec
-            table = spec.cos_sin(torch.bfloat16)
-            k = (
-                id(step),
-                id(table),
-                spec.q_heads,
-                spec.kv_heads,
-                spec.head_dim,
-                spec.stores_kv,
-            )
-            if k not in by:
-                by[k] = len(sets)
-                sets.append((at, (layer, table)))
-            set_of.append(by[k])
-        held, calls = {}, []
-        n = len(self.layers)
-        for i, (layer, made) in enumerate(zip(self.layers, forms)):
-            norm, attention, between, mlp, tail = made
-            h_in = "h" if i == 0 else f"h {(i - 1) % 2}"
-            h_out = "h out" if i == n - 1 else f"h {i % 2}"
-            total, normed = f"total {i % _KEPT_SETS}", f"normed {i % _KEPT_SETS}"
-            step_names = {name: f"set {set_of[i]} {name}" for name in _STEP_NAMES}
-            cache = layer._attention.rows_of(contexts[i][1])[0]
-            names = [
-                ({"x": h_in}, norm, "x", "input norm"),
-                (
-                    {"x": "x", **step_names, "cache": ("cache", i, cache)},
-                    attention,
-                    "a",
-                    "attention block",
-                ),
-                (
-                    {"x": "a", "residual": h_in, "total": total, "out": normed},
-                    between,
-                    None,
-                    "norm, add, norm",
-                ),
-                ({"x": normed}, mlp, "m", "MLP"),
-                (
-                    {"x": "m", "residual": total, "inputs": "inputs", "out": h_out},
-                    tail,
-                    None,
-                    "tail",
-                ),
-            ]
-            for mapping, form, result, what in names:
-                args = []
-                for k, arg in enumerate(form.args):
-                    if isinstance(arg, str):
-                        bound = mapping.get(arg)
-                        if bound is None:
-                            return None  # (a slot this hook doesn't know)
-                        if isinstance(bound, tuple):  # a tensor held per layer
-                            held[bound[:2]] = bound[2]
-                            bound = bound[:2]
-                        args.append(bound)
-                    else:
-                        held[("held", i, what, k)] = arg
-                        args.append(("held", i, what, k))
-                call, fallback = _or(form.call, form.fallback, what)
-                if form.results and result is not None:
-                    return None
-                calls.append(
-                    (call, tuple(args), result if not form.results else None, fallback)
-                )
-        varying = (
-            "h",
-            "inputs",
-            *(f"total {k}" for k in range(_KEPT_SETS)),
-            *(f"normed {k}" for k in range(_KEPT_SETS)),
-            "h 0",
-            "h 1",
-            "h out",
-            *(f"set {k} {name}" for k in range(len(sets)) for name in _STEP_NAMES),
-        )
-        stats.event("layer_sequence")
-        return sets, prepared_sequence(calls, held, varying, ("h out",))
-
-
-_STEP_NAMES = (
-    "positions",
-    "cos_sin",
-    "slots",
-    "block_table",
-    *(f"step {i}" for i in range(6)),
-    "query_start_loc",
-    "seq_lens",
-)
 
 
 _PARTS = {"self_attn", "mlp", *_NORMS, "per_layer_input_gate", "per_layer_projection"}
@@ -630,27 +475,13 @@ def _stack(found: list, vllm_config, inputs: bool) -> None:
     one after another on the same tokens (no pipeline stages, draft model or YOCO
     fast prefill)."""
     taken = [m for m in found if getattr(m, "_hmd_layer", None) is not None]
-    why = (
-        "a layer not taken"
-        if len(taken) != len(found)
-        else "per-layer inputs not ours"
-        if not inputs
-        else "a speculative config"
-        if vllm_config.speculative_config is not None
-        else "pipeline stages"
-        if vllm_config.parallel_config.pipeline_parallel_size != 1
-        else "fast prefill of shared KV"
-        if vllm_config.cache_config.kv_sharing_fast_prefill
-        else None
-    )
+    checks = (("per-layer inputs not ours", not inputs),)
+    why = stack.why_not(len(taken), len(found), vllm_config, checks)
     if why is not None:
         NOT_TAKEN[f"stack: {why}"] += 1
         return
-    LAYERS.append(Stack([LAYERS[m._hmd_layer] for m in taken]))
-    for m in taken:
-        m._hmd_layer = -1
-    taken[0]._hmd_layer = len(LAYERS) - 1
-    stats.event("layer_stack")
+    made = Stack([LAYERS[m._hmd_layer] for m in taken])
+    stack.take(taken, "_hmd_layer", made, LAYERS)
 
 
 def _why_not_inputs(model: torch.nn.Module) -> str | None:

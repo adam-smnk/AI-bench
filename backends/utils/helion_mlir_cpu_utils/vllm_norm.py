@@ -194,6 +194,30 @@ def rms_norm_form(x_dtype, hidden: int, weight: Tensor, epsilon: float):
     )
 
 
+def fused_add_rms_norm_form(x_dtype, hidden: int, weight: Tensor, epsilon: float):
+    """The :class:`~.vllm_prepared.Form` of :func:`fused_add_rms_norm` of 2-D
+    rows with ``weight``, any rows: args ``("x", "residual", weight, "out",
+    "total")``, written into ``out`` and ``total``. None before a first call."""
+    from .vllm_prepared import Form
+
+    entry = _CALLS.get(("add", x_dtype, hidden, weight.dtype, epsilon, False))
+    if entry is None or not entry.native:
+        return None
+
+    def fallback(x, residual, weight, out, total):
+        made = fused_add_rms_norm(x, residual, weight, epsilon)
+        out.copy_(made[0])
+        total.copy_(made[1])
+
+    return Form(
+        ("fused_add_rms_norm", hidden, epsilon, id(entry)),
+        entry.call,
+        ("x", "residual", as_dense(weight), "out", "total"),
+        ("out", "total"),
+        fallback,
+    )
+
+
 def rms_norm(
     x: Tensor, weight: Tensor | None, epsilon: float, variance_size: int | None = None
 ) -> Tensor:
