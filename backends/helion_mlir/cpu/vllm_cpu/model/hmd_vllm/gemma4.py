@@ -14,7 +14,8 @@ and the model's scaled token embedding and per-layer inputs (``[T, layers, P]``)
 Layers differ in head size, window and KV group, and some project only q and read
 the cache an earlier layer wrote in the same step. There are no separate kernels to
 fall back to: a layer we can't take keeps vLLM's forward, counted with its reason
-(``layer.NOT_TAKEN``).
+(``layer.NOT_TAKEN``). Layers with a mixture of experts next to the MLP (e.g.
+gemma-4-26B-A4B) are :mod:`.gemma4_moe`'s.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from . import gemma4_moe
 from . import ops
 from . import stats
 from .layer import KV
@@ -554,6 +556,12 @@ def build(model: torch.nn.Module, vllm_config) -> int:
     from vllm.model_executor.models.gemma4 import Gemma4DecoderLayer
 
     found = [m for m in model.modules() if type(m) is Gemma4DecoderLayer]
+    if found and all(gemma4_moe.is_moe(m) for m in found):
+        gemma4_moe.build(found, vllm_config)
+        _build_embedding(model)
+        return len(found)
+    # (Weights kept at load for MoE layers that no MoE layer op takes.)
+    gemma4_moe.drop_kept(model.modules())
     if not _KEPT_ROWS[0]:
         _KEPT_ROWS[0] = vllm_config.scheduler_config.max_num_batched_tokens
     for module in found:
@@ -587,6 +595,33 @@ def build(model: torch.nn.Module, vllm_config) -> int:
         if _STACK:
             _stack(found, vllm_config, inputs)
     return len(found)
+
+
+def _build_embedding(model: torch.nn.Module) -> None:
+    """The scaled token embedding on our kernel for a model without per-layer
+    inputs (e.g. gemma-4-26B-A4B)."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+    from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
+
+    # (In the multimodal wrapper, its language model.)
+    model = next((m for m in model.modules() if type(m) is Gemma4ForCausalLM), model)
+    decoder = model.model.self_decoder if type(model) is Gemma4ForCausalLM else None
+    table = None if decoder is None else decoder.embed_tokens
+    why = (
+        f"model {type(model).__name__}"
+        if decoder is None
+        else f"embedding {type(table).__name__}"
+        if type(table) is not VocabParallelEmbedding or table.tp_size != 1
+        else f"embedding of {table.weight.dtype}"
+        if table.weight.dtype != torch.bfloat16
+        else None
+    )
+    if why is not None:
+        NOT_TAKEN[f"embedding: {why}"] += 1
+        return
+    model.model._hmd_embed = True
 
 
 def _stack(found: list, vllm_config, inputs: bool) -> None:
@@ -681,6 +716,7 @@ def install(lib: torch.library.Library) -> None:
     from vllm.model_executor.models.gemma4 import Gemma4Model
 
     _install_inputs(lib, Gemma4Model)
+    gemma4_moe.install(lib)
     lib.define(
         "gemma4_layer(Tensor positions, Tensor x, Tensor inputs, int layer) -> Tensor"
     )
@@ -699,6 +735,10 @@ def install(lib: torch.library.Library) -> None:
     def forward(
         self, positions, hidden_states, residual, per_layer_input=None, **kwargs
     ):
+        moe = getattr(self, "_hmd_moe_layer", None)
+        if moe is not None:
+            h = torch.ops.hmd.gemma4_moe_layer(positions, hidden_states, moe)
+            return h, None
         layer = getattr(self, "_hmd_layer", None)
         if layer is None:
             return original(
@@ -743,7 +783,10 @@ def _install_inputs(lib: torch.library.Library, model: type) -> None:
     )
 
     def embed_input_ids(self, input_ids):
-        if getattr(self, "_hmd_inputs", None) is None or input_ids.dim() != 1:
+        ours = getattr(self, "_hmd_inputs", None) is not None or getattr(
+            self, "_hmd_embed", False
+        )
+        if not ours or input_ids.dim() != 1:
             return embed(self, input_ids)
         decoder = self.self_decoder
         return torch.ops.hmd.scaled_embedding(

@@ -114,6 +114,9 @@ def main() -> None:
             if ours
             else {},
         },
+        # HMD_LLM_EXTRA: JSON of further LLM() arguments, e.g.
+        # {"language_model_only": true} for a multimodal model's text part
+        **json.loads(os.environ.get("HMD_LLM_EXTRA", "{}")),
     )
     core = llm.llm_engine.engine_core.engine_core
     tables, unchecked = ropetable.check(llm)

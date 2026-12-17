@@ -230,6 +230,9 @@ def main():
         compilation_config={"cudagraph_capture_sizes": [1, 2]},
         kernel_config=kernel_config,
         **extra,
+        # HMD_LLM_EXTRA: JSON of further LLM() arguments, e.g.
+        # {"language_model_only": true} for a multimodal model's text part
+        **json.loads(os.environ.get("HMD_LLM_EXTRA", "{}")),
     )
     rope_tables, rope_unchecked = ropetable.check(llm)
     load = time.time() - t0

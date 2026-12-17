@@ -56,6 +56,7 @@ FAMILIES = (
 OURS = {
     "decoder_layer": "layer",
     "gemma4_layer": "layer",
+    "gemma4_moe_layer": "layer",
     "linear": "linear",
     "rms_norm": "norm",
     "fused_add_rms_norm": "norm",

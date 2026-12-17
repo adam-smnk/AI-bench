@@ -236,6 +236,13 @@ def test_moe_ops_count_in_their_families():
     assert r["all_ours"] is False
 
 
+def test_the_gemma4_moe_layer_op_is_a_layer_of_ours():
+    spec = [("opcount|step|0", [("hmd::gemma4_moe_layer", [("aten::empty", [])])])]
+    r = opcount._count(tree(spec), [("decode", 1, 1)])["decode"]
+    assert r["families"]["layer"] == {"ours": 1, "fallback": 0, "fallback_ops": {}}
+    assert r["all_ours"] is True
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

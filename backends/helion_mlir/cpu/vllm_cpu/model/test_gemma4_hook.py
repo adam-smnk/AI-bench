@@ -205,3 +205,201 @@ def test_fast_prefill_keeps_vllms_per_layer_inputs(monkeypatch):
     config = SimpleNamespace(cache_config=SimpleNamespace(kv_sharing_fast_prefill=True))
     assert gemma4._build_inputs(Model(), config) is False
     assert gemma4.NOT_TAKEN == {"per-layer inputs: fast prefill of shared KV": 1}
+
+
+def test_a_model_of_moe_layers_takes_the_moe_layer_op(monkeypatch):
+    """Layers with a mixture of experts (gemma-4-26B-A4B) go to the MoE layer
+    op, with the scaled embedding; none becomes a dense layer of ours."""
+    from vllm.model_executor.models import gemma4 as vllm_gemma4
+
+    class Decoder:
+        enable_moe_block = True
+
+    found = [Decoder() for _ in range(3)]
+    model = SimpleNamespace(modules=lambda: iter(found))
+    seen = []
+    monkeypatch.setattr(vllm_gemma4, "Gemma4DecoderLayer", Decoder)
+    monkeypatch.setattr(gemma4, "LAYERS", [])
+    monkeypatch.setattr(gemma4.gemma4_moe, "build", lambda f, c: seen.append(f))
+    monkeypatch.setattr(gemma4, "_build_embedding", lambda m: seen.append(m))
+    assert gemma4.build(model, SimpleNamespace()) == 3
+    assert seen == [found, model]
+    assert gemma4.LAYERS == []
+
+
+def test_a_moe_layers_forward_runs_our_op_before_the_dense_checks(monkeypatch):
+    """A MoE layer of ours has no per-layer input: its forward must run our MoE
+    layer op, not vLLM's forward (whose experts' weights are gone) nor the
+    dense layer's check (which refuses a layer without per-layer input)."""
+    from vllm.model_executor.layers.fused_moe.experts import cpu_moe
+    from vllm.model_executor.models import gemma4 as vllm_gemma4
+
+    class Decoder:
+        layer_idx = 0
+
+        def forward(self, *args, **kwargs):
+            return "vLLM's forward"
+
+    experts = cpu_moe.CPUUnquantizedExperts
+    monkeypatch.setattr(vllm_gemma4, "Gemma4DecoderLayer", Decoder)
+    monkeypatch.setattr(gemma4, "_install_inputs", lambda lib, model: None)
+    monkeypatch.setattr(
+        experts, "process_weights_after_loading", experts.process_weights_after_loading
+    )
+    monkeypatch.setattr(gemma4.gemma4_moe, "LAYERS", [lambda positions, x: x + 1])
+    lib = torch.library.Library("hmd", "FRAGMENT")
+    gemma4.install(lib)
+    x, positions = torch.zeros(2, 4), torch.arange(2)
+    moe, dense, other = Decoder(), Decoder(), Decoder()
+    moe._hmd_moe_layer = 0
+    dense._hmd_layer = 0
+    h, residual = Decoder.forward(moe, positions, x, None)
+    assert torch.equal(h, x + 1) and residual is None
+    with pytest.raises(hook.UnsupportedError, match="no per-layer input"):
+        Decoder.forward(dense, positions, x, None)
+    assert Decoder.forward(other, positions, x, None) == "vLLM's forward"
+
+
+def _moe_module(**weights):
+    """vLLM's MoE runner of a layer, its inner experts module holding
+    ``weights`` (attributes) and vLLM's packed w13/w2."""
+    inner = torch.nn.Module()
+    inner.w13_weight = torch.nn.Parameter(torch.ones(2, 4, 4), requires_grad=False)
+    inner.w2_weight = torch.nn.Parameter(torch.ones(2, 4, 2), requires_grad=False)
+    for name, value in weights.items():
+        setattr(inner, name, value)
+    runner = torch.nn.Module()
+    runner.inner = inner
+    return runner, inner
+
+
+@pytest.mark.parametrize("family", [False, True])
+def test_the_moe_layer_takes_kept_or_packed_experts(monkeypatch, family):
+    """The experts' weights come from the MoE family's packing where it took
+    them (``_hmd_moe``), else from the copies kept at load (``_hmd_weights``),
+    whose vLLM weights are freed once ours are packed."""
+    moe = gemma4.gemma4_moe
+    runner, inner = _moe_module(
+        **({"_hmd_moe": 3} if family else {"_hmd_weights": (1, 2)})
+    )
+    assert moe.routed(runner) is inner
+    assert moe.routed(_moe_module()[0]) is None
+    linear = SimpleNamespace(_hmd_linear=0)
+    layer = SimpleNamespace(
+        experts=runner,
+        self_attn=SimpleNamespace(qkv_proj=linear, o_proj=linear),
+        mlp=SimpleNamespace(gate_up_proj=linear, down_proj=linear),
+        router=SimpleNamespace(proj=linear),
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(top_k_experts=2))
+    )
+    monkeypatch.setattr(moe, "_why_not", lambda m, c: None)
+    monkeypatch.setattr(moe, "Gemma4MoELayer", lambda m, k: SimpleNamespace())
+    monkeypatch.setattr(moe, "LAYERS", [])
+    monkeypatch.setattr(moe.ops, "LINEARS", {0: object()})
+    moe.build([layer], config)
+    assert layer._hmd_moe_layer == 0
+    assert inner._hmd_weights is None
+    # The family's packing already dropped vLLM's weights; the kept copies'
+    # layer frees them here.
+    assert inner.w13_weight.numel() == (32 if family else 0)
+    assert inner.w2_weight.numel() == (16 if family else 0)
+
+
+def _moe_config(ep_size=1, eplb=False, local=2, logical=2):
+    """vLLM's MoE config of 2 experts, as RoutedExperts holds it (it has no
+    tp_size or ep_size of its own)."""
+    return SimpleNamespace(
+        num_experts=2,
+        num_local_experts=local,
+        num_logical_experts=logical,
+        moe_parallel_config=SimpleNamespace(ep_size=ep_size, enable_eplb=eplb),
+    )
+
+
+def _experts_module(route=None, **attrs):
+    """vLLM's experts module of a layer, routed by ``route``, with bf16 weights."""
+    m = torch.nn.Module()
+    m.w13_weight = torch.nn.Parameter(torch.ones(2, 8, 4, dtype=torch.bfloat16))
+    m.w2_weight = torch.nn.Parameter(torch.ones(2, 4, 4, dtype=torch.bfloat16))
+    m.custom_routing_function = route
+    m.activation = SimpleNamespace(value="gelu_tanh")
+    m.top_k = 2
+    m.moe_config = _moe_config()
+    for name, value in attrs.items():
+        setattr(m, name, value)
+    return m
+
+
+def test_weights_are_kept_for_gemma4_moe_layers_only():
+    """Copies of the experts' weights at load cost a model's whole experts:
+    only a Gemma 4 router's experts get them."""
+    from vllm.model_executor.models.gemma4 import Gemma4Router
+
+    router = Gemma4Router.__new__(Gemma4Router)
+    gemma, other = _experts_module(router.routing_function), _experts_module()
+    for m in (gemma, other):
+        gemma4.gemma4_moe.keep_weights(m)
+    assert gemma._hmd_weights is not None
+    assert getattr(other, "_hmd_weights", None) is None
+
+
+def test_a_refused_moe_layer_keeps_no_copy(monkeypatch):
+    moe = gemma4.gemma4_moe
+    runner, inner = _moe_module(_hmd_weights=(1, 2))
+    layer = SimpleNamespace(experts=runner)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(top_k_experts=2))
+    )
+    monkeypatch.setattr(moe, "_why_not", lambda m, c: "refused")
+    monkeypatch.setattr(moe, "LAYERS", [])
+    monkeypatch.setattr(moe, "NOT_TAKEN", hook.NOT_TAKEN.copy())
+    moe.build([layer], config)
+    assert inner._hmd_weights is None
+    assert not hasattr(layer, "_hmd_moe_layer")
+
+
+@pytest.mark.parametrize(
+    ("attrs", "why"),
+    [
+        ({"activation": SimpleNamespace(value="relu2")}, "activation relu2"),
+        ({"top_k": 4}, "top-k 4, not the model's 2"),
+        ({"w2_bias": torch.zeros(2, 4)}, "with a bias"),
+        ({"w13_bias": torch.zeros(2, 8)}, "with a bias"),
+        ({"moe_config": _moe_config(ep_size=2)}, "expert parallelism or EPLB"),
+        ({"moe_config": _moe_config(eplb=True)}, "expert parallelism or EPLB"),
+        ({"moe_config": _moe_config(local=1)}, "expert map or redundant experts"),
+        ({"moe_config": _moe_config(logical=1)}, "expert map or redundant experts"),
+        ({"expert_map": torch.arange(2)}, "an expert map"),
+    ],
+)
+def test_moe_layer_experts_we_refuse(attrs, why):
+    moe = gemma4.gemma4_moe
+    assert moe._why_not_experts(_experts_module(), 2) is None
+    assert why in moe._why_not_experts(_experts_module(**attrs), 2)
+
+
+def test_the_gemma4_check_survives_a_failing_import(monkeypatch):
+    """The copy hook runs for every CPU MoE model's load: where vLLM's Gemma 4
+    module can't be imported, the experts aren't Gemma 4's and the load goes
+    on."""
+    import builtins
+
+    real = builtins.__import__
+
+    def without_gemma4(name, *args, **kwargs):
+        if name == "vllm.model_executor.models.gemma4":
+            raise ImportError(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_gemma4)
+    m = _experts_module(lambda *a: None)
+    gemma4.gemma4_moe.keep_weights(m)
+    assert getattr(m, "_hmd_weights", None) is None
+
+
+def test_the_moe_layer_takes_the_experts_activation():
+    moe = gemma4.gemma4_moe
+    assert moe.activation_of(_experts_module()) == "gelu_tanh"
+    assert moe.activation_of(_experts_module(activation="silu")) == "silu"

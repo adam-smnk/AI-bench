@@ -100,6 +100,9 @@ def main() -> None:
             if {"all", "norm"} & set(os.environ.get("HMD_VLLM_OPS", "").split(","))
             else {},
         },
+        # HMD_LLM_EXTRA: JSON of further LLM() arguments, e.g.
+        # {"language_model_only": true} for a multimodal model's text part
+        **json.loads(os.environ.get("HMD_LLM_EXTRA", "{}")),
     )
     rope_tables, rope_unchecked = ropetable.check(llm)
     engine = llm.llm_engine

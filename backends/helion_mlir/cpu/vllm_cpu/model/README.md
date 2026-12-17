@@ -11,6 +11,9 @@ through installed distributions' entry points; `hmd_vllm-0.1.0.dist-info` provid
 this directory is on `PYTHONPATH`, so nothing is installed into the environment.
 
 - An environment with vLLM 0.34.0 (CPU), `helion_mlir_backend` and AI-bench's `helion_mlir_cpu_utils`.
+- `HMD_LLM_EXTRA`: JSON of further arguments for vLLM's `LLM()` in `bench.py`, `layercheck.py` and
+  `gsm8k.py`, the same on both sides of a comparison; e.g. `{"language_model_only": true}` runs a
+  multimodal model's text part alone (gemma-4-26B-A4B).
 - `PYTHONPATH` with this directory; run the scripts from it.
 - `HMD_VLLM_OPS`: the op families (`all`, or a comma list; see `hmd_vllm/plugin.py`); unset: unmodified vLLM.
 - `VT`: vLLM's source tree, whose `tests/` the logprob comparisons use.
@@ -53,6 +56,13 @@ or with no table checked, doesn't count when tokens, logprobs or bits are compar
 The family `layer` runs each decoder layer of Llama and Qwen3 (`hmd_vllm/layer.py`) and of Gemma 4
 (`hmd_vllm/gemma4.py`) as one op of ours. A layer or block it can't take keeps the per-op path (a Gemma 4
 layer: vLLM's own forward), counted with its reason.
+
+Gemma 4's layers with a mixture of experts next to the MLP (e.g. gemma-4-26B-A4B) run as one op each
+(`hmd_vllm/gemma4_moe.py`), without the stack and sequence. Their experts are the MoE family's (below)
+where it packed them. Without the MoE family, the layer op packs copies of vLLM's weights taken at load
+and frees vLLM's own packed ones then (`HMD_VLLM_KEEP_VLLM_EXPERTS=1` keeps them; only on this path). A
+layer whose experts the MoE family refused (e.g. expert parallelism) has no copy and keeps vLLM's
+forward.
 
 The MoE family `moe` (in `all`) takes vLLM's softmax top-k router and every bf16 MoE of vLLM's x86
 AMX CPU experts class: they run on our kernels, packed at load in place of vLLM's own packing, whose

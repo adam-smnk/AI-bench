@@ -378,6 +378,7 @@ def install_ops() -> list[str]:
         ("hmd", "rope_neox", "rope"),
         ("hmd", "embedding", "embed"),
         ("hmd", "decoder_layer", "layer"),
+        ("hmd", "gemma4_moe_layer", "layer"),
         ("hmd", "moe_experts", "moe"),
         ("_C", "cpu_fused_moe", "moe"),
         ("hmd", "moe_topk", "moe_router"),
