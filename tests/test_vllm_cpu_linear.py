@@ -1305,13 +1305,17 @@ def test_with_softcap_shares_the_packs():
 
 
 @kernel_test
-def test_with_softcap_packs_a_panel_width_of_its_own():
+def test_with_softcap_packs_a_panel_width_of_its_own(monkeypatch):
     """Test a capped handle whose calls need a panel width the base handle
     hasn't packed: it packs that width into its own packs (the base's stay
-    as they were) and its results are right against f64."""
+    as they were) and its results are right against f64. The panel widths
+    are chosen as for 64 threads, where 5 and 300 rows take different ones,
+    whatever the thread count the test runs on."""
     from helion_mlir_cpu_utils import PrepackedLinear
     from helion_mlir_cpu_utils.linear import row_bucket
 
+    matmul_mod = importlib.import_module("helion_mlir_cpu_utils.matmul")
+    monkeypatch.setattr(matmul_mod, "omp_threads", lambda: 64)
     weight = _vocab_weight(1001, 15)
     base = PrepackedLinear(weight)
     few, many = _bf16(5, 15, seed=53) * 2, _bf16(300, 15, seed=54) * 2
