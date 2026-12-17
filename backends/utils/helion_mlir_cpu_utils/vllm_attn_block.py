@@ -138,11 +138,12 @@ def _attention_block(
        result ``[M, N_o/P_o, P_o]``.
 
     With a q/k norm (None without one) phase 1 also stores each block's sum of
-    squares in ``sums`` ``[M, HQ + 2 HK, half/16]``, at ``place`` ``[N/32]``: its head
-    in qkv times the parts, plus its part. Phase 2 scales q and k before the rotation
-    by ``1 / sqrt(mean of squares + eps)`` of their head and by ``norm`` ``[2,
-    half/16, 2, 8, 2]`` (f32; q's weight, then k's); with ``norm_v`` v by the former
-    alone.
+    squares in ``sums`` ``[HQ + 2 HK, half/16, M]``, at ``place`` ``[N/32]``: its
+    head in qkv times the parts, plus its part (the rows innermost: a block's sums
+    of a tile are lines of their own, not shared with the threads of the row's
+    other blocks). Phase 2 scales q and k before the rotation by ``1 / sqrt(mean
+    of squares + eps)`` of their head and by ``norm`` ``[2, half/16, 2, 8, 2]``
+    (f32; q's weight, then k's); with ``norm_v`` v by the former alone.
 
     Without ``stores_kv`` the projection has q's columns only, ``slots`` isn't read
     and the cache holds the step's keys and values already."""
@@ -184,8 +185,8 @@ def _attention_block(
     if sums is not None:
         # (No view of ``sums`` here: in an ``if`` it takes the calls off the native
         # path.)
+        hl.specialize(sums.size(0))
         hl.specialize(sums.size(1))
-        hl.specialize(sums.size(2))
         hl.specialize(place.size(0))
         hl.specialize(norm.size(0))
         hl.specialize(norm.size(1))
@@ -223,7 +224,7 @@ def _attention_block(
                     y = y.to(torch.float32)
                     at = place[tp.begin * (panel // 32) + piece]
                     e = head_sum(piece_sums(y * y)).sum(-1).sum(-1)  # [rows]
-                    sums[tm, at // (half // 16), at % (half // 16)] = e
+                    sums[at // (half // 16), at % (half // 16), tm] = e
     # The same tiles again: a thread finds its part of the stage in its cache.
     hl.barrier()
     for th, tr in hl.tile([panels, staged]):
@@ -241,7 +242,7 @@ def _attention_block(
                         q1 = parts[t, pp, j, 0, :, :].to(torch.float32).reshape(16)
                         q2 = parts[t, pp, j, 1, :, :].to(torch.float32).reshape(16)
                         if sums is not None:
-                            qe = sums[t, head, :]
+                            qe = sums[head, :, t]
                             qms = head_sum(qe.reshape(1, 1, half // 16)).reshape(())
                             qr = inverse_rms(qms * (0.5 / half) + eps)
                             q1 = q1 * qr * norm[0, part, 0, :, :].reshape(16)
@@ -271,7 +272,7 @@ def _attention_block(
                                 kat = k_row + part * 8
                                 klanes = 2 * r + hl.arange(32)
                                 if sums is not None:
-                                    ke = sums[rs, heads + head, :]
+                                    ke = sums[heads + head, :, rs].permute(1, 0)
                                     kms = head_sum(ke.reshape(1, 16, half // 16))
                                     kr16 = inverse_rms(kms * (0.5 / half) + eps)
                                     kr16 = kr16.reshape(16, 1)
@@ -302,7 +303,8 @@ def _attention_block(
                                     v1 = parts[two, pp, j, 0, :, :].reshape(2, 16)
                                     v2 = parts[two, pp, j, 1, :, :].reshape(2, 16)
                                     if norm_v:
-                                        ve = sums[two, heads + kv_heads + head, :]
+                                        ve = sums[heads + kv_heads + head, :, two]
+                                        ve = ve.permute(1, 0)
                                         vms = head_sum(ve.reshape(1, 2, half // 16))
                                         vr = inverse_rms(vms * (0.5 / half) + eps)
                                         vr = vr.reshape(2, 1)
@@ -333,7 +335,7 @@ def _attention_block(
                                             (pt >= 0) & (pt < cos_sin.size(0)), pt, 0
                                         )
                                         if sums is not None:
-                                            te = sums[tt, heads + head, :]
+                                            te = sums[heads + head, :, tt]
                                             tms = head_sum(
                                                 te.reshape(1, 1, half // 16)
                                             ).reshape(())
@@ -376,7 +378,7 @@ def _attention_block(
                                         own = bk * kv_heads + head
                                         z1 = parts[tt, pp, j, 0, :, :].reshape(16)
                                         if norm_v:
-                                            ze = sums[tt, heads + kv_heads + head, :]
+                                            ze = sums[heads + kv_heads + head, :, tt]
                                             zms = head_sum(
                                                 ze.reshape(1, 1, half // 16)
                                             ).reshape(())
@@ -670,7 +672,17 @@ _LOCK = threading.Lock()
 _STAGE = _Buffer()
 _QUERIES = _Buffer()
 _OUTPUTS = _Buffer()
-_SUMS = _Buffer(torch.float32)
+
+
+class _ColumnsFirst(_Buffer):
+    """A :class:`_Buffer` whose ``get(rows, cols)`` is laid out ``[cols, rows]``."""
+
+    def get(self, rows: int, cols: int) -> Tensor:
+        return super().get(cols, rows)
+
+
+# The q/k norm's sums, the rows innermost (see ``_attention_block``).
+_SUMS = _ColumnsFirst(torch.float32)
 
 
 def _free_buffers() -> None:
@@ -858,8 +870,8 @@ class FusedAttention:
             bound = (None, None, None, *bound)
         else:
             sums = (self.n // self.head_dim, self.head_dim // BLOCK_N)
-            prime += (torch.zeros(PRIME_ROWS, *sums, dtype=torch.float32), *self._norm)
-            views += [(-1, self.n // BLOCK_N), None, None]
+            prime += (torch.zeros(*sums, PRIME_ROWS, dtype=torch.float32), *self._norm)
+            views += [(self.n // BLOCK_N, -1), None, None]
         kernel = _block_kernel(qkv, o)
         return (qkv, o), kernel, prime, bound, views, (x3, stage, out)
 
@@ -1010,7 +1022,7 @@ class FusedAttention:
         args[5] = cos_sin.view(-1, 2, self.head_dim // BLOCK_N, _HALF // 2, 2)
         args[18] = args[18].view(m, *out)
         if self._norm is not None:
-            args[20] = args[20].view(m, self.n // self.head_dim, -1)
+            args[20] = args[20].view(self.n // self.head_dim, -1, m)
         return entry.kernel(*args, *entry.bound).view(m, self.n_out)
 
     def form(
