@@ -9,7 +9,8 @@ editing vLLM. ``HMD_VLLM_OPS``: comma list of families, or ``all``:
           out-of-tree CustomOps; others stay vLLM's
   linear  every 2-D bf16 LinearBase weight: ``layer.cpu_linear`` set to a
           PrepackedLinear in place of vLLM's CPU GEMM dispatch
-  lm_head ParallelLMHead's ``cpu_linear``, the same way
+  lm_head ParallelLMHead's ``cpu_linear``, the same way; a logits processor's
+          final logit softcap (Gemma's) goes into that call (see _softcap)
   embed   UnquantizedEmbeddingMethod.embedding (the token embedding gather)
   attn    vllm._cpu_ops' three CPU attention entry points (scheduler
           metadata, KV-cache write, paged attention) set to ours
@@ -239,6 +240,62 @@ def _linear(fams: set[str]) -> None:
             )
 
     utils.dispatch_cpu_unquantized_gemm = dispatch_cpu_unquantized_gemm
+    if "lm_head" in fams:
+        _softcap()
+
+
+def _softcap() -> None:
+    """vLLM's logits processor applies a final logit softcap as three torch ops
+    after the LM head. At its first call with an LM head of ours the cap goes
+    into that head's handle (the GEMM caps its f32 result before the one
+    rounding) and the processor's own is cleared. A processor whose logits
+    don't come from our handle alone (logits as input, another head dtype, an
+    LM head of vLLM's, a processor that isn't vLLM's own, e.g. LoRA's, which
+    adds its delta after the head) keeps its softcap. A second processor on a
+    capped head with the same cap has its own cleared; with another cap it is
+    refused, as its logits would be capped twice or by the wrong cap."""
+    import weakref
+
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from . import ops
+    from . import stats
+
+    original = LogitsProcessor.forward
+
+    def forward(self, lm_head, hidden_states, *args, **kwargs):
+        # (cap, the processors whose cap the head applies), once taken
+        taken = lm_head.__dict__.get("_hmd_softcap")
+        if taken is not None and self not in taken[1]:
+            if self.soft_cap != taken[0]:
+                raise RuntimeError(
+                    f"hmd lm_head: softcap {taken[0]} was taken into this LM head, "
+                    f"this logits processor caps by {self.soft_cap}"
+                )
+            self.soft_cap = None  # (the head caps already)
+            taken[1].add(self)
+        handle = getattr(lm_head, "_hmd_linear", None)
+        if (
+            taken is None
+            and self.soft_cap is not None
+            and type(self)._get_logits is LogitsProcessor._get_logits
+            and handle is not None
+            and ops.LINEARS[handle] is not None
+            and ops.LINEAR_KIND[handle] == "lm_head"
+            and not self.logits_as_input
+            and self.head_dtype in (None, hidden_states.dtype)
+        ):
+            cap = self.soft_cap
+            # Cleared first: where that fails, nothing is half done.
+            self.soft_cap = None
+            ops.LINEARS[handle] = ops.LINEARS[handle].with_softcap(cap)
+            # (Set past Module's __setattr__: the processor isn't the head's
+            # submodule, and the set holds it weakly.)
+            object.__setattr__(lm_head, "_hmd_softcap", (cap, weakref.WeakSet({self})))
+            stats.event(f"lm_head_softcap_hmd:{cap}")
+        return original(self, lm_head, hidden_states, *args, **kwargs)
+
+    LogitsProcessor.forward = forward
 
 
 def _embed() -> None:
