@@ -53,6 +53,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import threading
 from typing import TYPE_CHECKING
+from typing import Callable
 
 import helion
 import helion.language as hl
@@ -927,6 +928,75 @@ class PrepackedMoE:
             out.copy_(dst)
         return out
 
+    def forms(self, tokens: int, topk: int) -> list | None:
+        """The :class:`~.vllm_prepared.Form` of each kernel call of a call of
+        ``tokens`` tokens and ``topk`` experts each, in order, for a caller
+        that runs them with arguments it binds once (a decoder layer's calls
+        per step); None before such a call recorded them. Their args name
+        ``"ids"`` (the flat ``[T * k]`` view of ``"topk_ids"``), ``"x pairs"``
+        (x's ``[T, H / 2, 2]`` view), ``"topk_ids"``, ``"topk_weights"`` and
+        ``"out"`` (written by the last one); the rest are this handle's
+        weights and the form's buffers, bound in the calls. The routing
+        reaches the later calls through those buffers: which kernels run
+        depends only on ``(tokens, topk)``. Run them under :attr:`lock` and
+        one form's calls at a time; the keys hold the storage generation of
+        the handle's forms (:func:`generation`, as :meth:`_form` tracks it):
+        forms of an older one bind freed storage. The lock isn't reentrant
+        and a caller holds it around all of its calls, so the fallbacks don't
+        take it: each runs its kernel on its bound arguments."""
+        from .vllm_prepared import Form
+
+        with self._lock:
+            if self._generation != _SCRATCH[2]:
+                return None
+            form = self._forms.get((tokens, topk))
+            if form is None:
+                return None
+            names = (
+                (
+                    ("ids",),
+                    ("x pairs", "ids"),
+                    ("ids",),
+                    ("topk_ids", "topk_weights", "out"),
+                )
+                if form.slots
+                else (("ids",), ("x pairs",), (), ("topk_ids", "topk_weights", "out"))
+            )
+            if form.tasks is not None:
+                names = (names[0], (), (), *names[1:])
+            entries = [form.calls.get(n) for n in range(len(names))]
+            if any(e is None or not e.native for e in entries):
+                return None
+            out = []
+            for n, (entry, varying) in enumerate(zip(entries, names)):
+                out.append(
+                    Form(
+                        ("moe", tokens, topk, n, id(entry), self._generation),
+                        entry.call,
+                        varying,
+                        ("out",) if "out" in varying else (),
+                        _bound_kernel(entry),
+                    )
+                )
+            return out
+
+    @property
+    def lock(self) -> threading.Lock:
+        """The lock every handle's calls take (they share the expert storage);
+        not reentrant."""
+        return self._lock
+
+
+def _bound_kernel(entry) -> Callable:
+    """The kernel of ``entry`` with its bound arguments: a refused call's path."""
+    return lambda *args: entry.kernel(*args, *entry.bound)
+
+
+def generation() -> int:
+    """How often the expert storage that every handle shares was made: part of
+    the keys of :meth:`PrepackedMoE.forms`."""
+    return _SCRATCH[2]
+
 
 ROUTINGS = ("renormalize", "logsumexp", "softmax")
 
@@ -1084,6 +1154,31 @@ class MoERouter:
             )
         entry.run(logits, tw, tid)
         return tw, tid
+
+    def form(self, rows: int, dtype: torch.dtype = torch.bfloat16):
+        """The :class:`~.vllm_prepared.Form` of :meth:`topk` of ``rows`` rows
+        of ``dtype`` logits: args ``("logits", "topk_weights", "topk_ids")``,
+        written into the last two (``[rows, k]`` f32 and int32). None before
+        such a call compiled it."""
+        from .vllm_prepared import Form
+
+        one = rows == 1
+        entry = _ROUTER.get((self.experts, self.top_k, dtype, self.routing, one))
+        if entry is None or not entry.native:
+            return None
+
+        def fallback(logits, tw, tid, *_):
+            made = self.topk(logits)
+            tw.copy_(made[0])
+            tid.copy_(made[1])
+
+        return Form(
+            ("router", rows, id(entry)),
+            entry.call,
+            ("logits", "topk_weights", "topk_ids"),
+            ("topk_weights", "topk_ids"),
+            fallback,
+        )
 
     def __call__(self, x: Tensor) -> tuple[Tensor, Tensor]:
         require(self.gate is not None, "MoERouter", "a router without a gate")

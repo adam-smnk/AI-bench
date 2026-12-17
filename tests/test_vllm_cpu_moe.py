@@ -733,3 +733,99 @@ def test_expert_groups_follow_the_thread_count(monkeypatch, threads):
     g = form._groups(32, 512)  # 16 panels
     cells = [16 * c for c in (1, 2, 4, 8, 16, 32, 64)]
     assert abs(16 * g - 3 * threads) == min(abs(c - 3 * threads) for c in cells)
+
+
+def _run_forms(forms, values: dict, fallback: bool = False) -> None:
+    """The forms' calls in order, their str args from ``values``: what a
+    caller's sequence does with them (``fallback``: each form's fallback, the
+    path of a refused call)."""
+    from helion_mlir_cpu_utils.vllm_prepared import REFUSED
+
+    for form in forms:
+        args = [values[a] if isinstance(a, str) else a for a in form.args]
+        if fallback or form.call(*args) is REFUSED:
+            form.fallback(*args)
+
+
+@kernel_test
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("t", [1, 2, 10, 37])
+def test_forms_give_the_calls_bits(t, fallback, monkeypatch):
+    """The experts' forms (the entry grids at 1-2 tokens, the expert groups,
+    the task grids) and the router's, run with arguments bound once, give a
+    call's bits, with a new routing per run that only the buffers carry; so
+    do their fallbacks, called directly."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(
+        M,
+        "_SCRATCH",
+        [torch.empty(0, dtype=torch.bfloat16), torch.empty(0, dtype=torch.float32), 0],
+    )
+    e, h, i, k = 16, 64, 96, 2
+    w13, w2, _, _ = _weights(e, h, i, False)
+    moe = M.PrepackedMoE(w13, w2)
+    router = M.MoERouter.without_gate(e, k)
+    x = (torch.randn((t, h), generator=torch.Generator().manual_seed(2)) / 4).to(
+        torch.bfloat16
+    )
+    logits = torch.randn((t, e), generator=torch.Generator().manual_seed(3))
+    logits = logits.to(torch.bfloat16)
+    assert moe.forms(t, k) is None  # nothing ran yet
+    tw, tid = router.topk(logits)
+    moe(torch.empty_like(x), x, tw, tid)
+    forms, top = moe.forms(t, k), router.form(t)
+    assert forms is not None and top is not None
+    assert len(forms) == (6 if t * k > e else 4)
+    kept_tw, kept_tid, out = (
+        torch.empty_like(tw),
+        torch.empty_like(tid),
+        torch.empty_like(x),
+    )
+    values = {
+        "logits": None,
+        "topk_weights": kept_tw,
+        "topk_ids": kept_tid,
+        "ids": kept_tid.view(-1),
+        "x pairs": x.view(t, h // 2, 2),
+        "out": out,
+    }
+    for seed in range(3):
+        logits = torch.randn((t, e), generator=torch.Generator().manual_seed(seed))
+        values["logits"] = logits.to(torch.bfloat16)
+        _run_forms([top], values, fallback)
+        _run_forms(forms, values, fallback)
+        tw, tid = router.topk(values["logits"])
+        assert torch.equal(kept_tw, tw) and torch.equal(kept_tid, tid)
+        want = torch.empty_like(x)
+        moe(want, x, tw, tid)
+        assert torch.equal(out, want)
+
+
+@kernel_test
+def test_forms_of_an_older_storage_are_none(monkeypatch):
+    """Another handle grows the shared storage: the first handle's forms are
+    gone (their keys name the old generation) until a call makes them again,
+    on the new storage."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(
+        M,
+        "_SCRATCH",
+        [torch.empty(0, dtype=torch.bfloat16), torch.empty(0, dtype=torch.float32), 0],
+    )
+    e, k, t = 8, 2, 3
+    small, big = _weights(e, 64, 64, False), _weights(e, 64, 256, False, seed=5)
+    first, other = M.PrepackedMoE(*small[:2]), M.PrepackedMoE(*big[:2])
+    tw, tid = _routing(t, e, k)
+    x = (torch.randn((t, 64), generator=torch.Generator().manual_seed(1)) / 4).to(
+        torch.bfloat16
+    )
+    first(torch.empty_like(x), x, tw, tid)
+    before = first.forms(t, k)
+    assert before is not None and before[0].key[-1] == M.generation()
+    other(torch.empty_like(x), x, tw, tid)  # grows hs
+    assert first.forms(t, k) is None
+    first(torch.empty_like(x), x, tw, tid)
+    after = first.forms(t, k)
+    assert after is not None and after[0].key != before[0].key

@@ -26,6 +26,7 @@ from .vllm_gemma4_layer import _is_rows
 from .vllm_gemma4_layer import _normed
 from .vllm_moe import _kernel
 from .vllm_prepared import PRIME_ROWS
+from .vllm_prepared import Form
 from .vllm_prepared import Prepared
 from .vllm_prepared import as_dense
 from .vllm_prepared import constant
@@ -139,6 +140,35 @@ def norm_add_norms(
     return made
 
 
+def norm_add_norms_form(
+    width: int,
+    epsilon: float,
+    weight: Tensor,
+    next_weights: tuple[Tensor, Tensor, Tensor],
+) -> Form | None:
+    """The :class:`~.vllm_prepared.Form` of :func:`norm_add_norms` with these
+    weights, any rows: args ``("x", "residual", weight, *next_weights,
+    "total", "out1", "out2", "out3")``, written into the last four. None
+    before a first call."""
+    entry = _PREPARED.get(("norm_add_norms", width, epsilon))
+    if entry is None or not entry.native:
+        return None
+    nexts = tuple(as_dense(w) for w in next_weights)
+
+    def fallback(x, residual, weight, first, second, third, *outs):
+        made = norm_add_norms(x, residual, weight, (first, second, third), epsilon)
+        for out, new in zip(outs, made):
+            out.copy_(new)
+
+    return Form(
+        ("norm_add_norms", width, epsilon, id(entry)),
+        entry.call,
+        ("x", "residual", as_dense(weight), *nexts, "total", "out1", "out2", "out3"),
+        ("total", "out1", "out2", "out3"),
+        fallback,
+    )
+
+
 @per_config(backend="mlir", static_shapes=False)
 def _moe_tail_kernel(
     mlp: Tensor,
@@ -216,6 +246,36 @@ def moe_tail(
         )
     entry.run(*args, out)
     return out
+
+
+def moe_tail_form(
+    width: int,
+    epsilon: float,
+    weights: tuple[Tensor, Tensor, Tensor],
+    scalar: Tensor,
+) -> Form | None:
+    """The :class:`~.vllm_prepared.Form` of :func:`moe_tail` with these
+    weights, any rows: args ``("mlp", "experts", "residual", *weights,
+    scalar, "out")``, written into ``out``. None before a first call."""
+    entry = _PREPARED.get(("moe_tail", width, epsilon))
+    if entry is None or not entry.native:
+        return None
+
+    def fallback(mlp, experts, residual, w1, w2, w, scalar, out):
+        out.copy_(moe_tail(mlp, experts, residual, (w1, w2, w), scalar, epsilon))
+
+    return Form(
+        ("moe_tail", width, epsilon, id(entry)),
+        entry.call,
+        (
+            *("mlp", "experts", "residual"),
+            *(as_dense(w) for w in weights),
+            as_dense(scalar),
+            "out",
+        ),
+        ("out",),
+        fallback,
+    )
 
 
 def _scaled_topk(
@@ -329,6 +389,28 @@ class ScaledRouter:
             )
         entry.run(logits, self.scale, tw, tid)
         return tw, tid
+
+    def form(self, rows: int, dtype: torch.dtype = torch.bfloat16) -> Form | None:
+        """The :class:`~.vllm_prepared.Form` of :meth:`topk` of ``rows`` rows
+        of ``dtype`` logits: args ``("logits", scale, "topk_weights",
+        "topk_ids")``, written into the last two. None before such a call
+        compiled it."""
+        entry = _ROUTER.get((self.experts, self.top_k, dtype, rows == 1))
+        if entry is None or not entry.native:
+            return None
+
+        def fallback(logits, scale, tw, tid):
+            made = self.topk(logits)
+            tw.copy_(made[0])
+            tid.copy_(made[1])
+
+        return Form(
+            ("scaled router", rows, id(entry)),
+            entry.call,
+            ("logits", self.scale, "topk_weights", "topk_ids"),
+            ("topk_weights", "topk_ids"),
+            fallback,
+        )
 
     def __call__(self, x: Tensor) -> tuple[Tensor, Tensor]:
         return self.topk(self.gate(x))

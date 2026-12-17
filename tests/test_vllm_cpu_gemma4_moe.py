@@ -172,3 +172,60 @@ def test_router_refusals():
         ScaledRouter(gate, 9, torch.ones(8))
     with pytest.raises(ValueError):
         ScaledRouter(gate, 2, torch.ones(7))
+
+
+def _run_form(form, values: dict, fallback: bool = False) -> None:
+    """A form's call, its str args from ``values`` (its fallback on a
+    refusal, or with ``fallback``): what a caller's sequence does."""
+    from helion_mlir_cpu_utils.vllm_prepared import REFUSED
+
+    args = [values[a] if isinstance(a, str) else a for a in form.args]
+    if fallback or form.call(*args) is REFUSED:
+        form.fallback(*args)
+
+
+@kernel_test
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("rows", [1, 3, 16])
+def test_forms_give_the_calls_bits(rows, fallback):
+    """The norms', tail's and router's forms, run with arguments bound once
+    and in place, give the calls' bits; so do their fallbacks, called
+    directly."""
+    from helion_mlir_cpu_utils import vllm_gemma4_moe as G
+
+    n, e, k = 256, 16, 4
+    x, res = _bf16(rows, n, seed=1), _bf16(rows, n, seed=2)
+    w = _bf16(n, seed=3)
+    nexts = tuple(_bf16(n, seed=4 + i).float() for i in range(3))
+    tails = tuple(_bf16(n, seed=8 + i) for i in range(3))
+    scalar = torch.tensor([0.5], dtype=torch.bfloat16)
+    router = G.ScaledRouter(_bf16(e, n, seed=11), k, torch.rand(e) + 0.5)
+    made = G.norm_add_norms(x, res, w, nexts, EPS)
+    tail = G.moe_tail(made[1], made[2], made[0], tails, scalar, EPS)
+    tw, tid = router.topk(_bf16(rows, e, seed=12))
+    norms = G.norm_add_norms_form(n, EPS, w, nexts)
+    tailf = G.moe_tail_form(n, EPS, tails, scalar)
+    top = router.form(rows)
+    assert None not in (norms, tailf, top)
+    outs = [torch.empty_like(x) for _ in range(5)]
+    kw, kid = torch.empty_like(tw), torch.empty_like(tid)
+    values = {
+        "x": x,
+        "residual": res,
+        "total": outs[0],
+        "out1": outs[1],
+        "out2": outs[2],
+        "out3": outs[3],
+    }
+    _run_form(norms, values, fallback)
+    for got, want in zip(outs[:4], made):
+        assert torch.equal(got, want)
+    _run_form(
+        tailf,
+        {"mlp": made[1], "experts": made[2], "residual": made[0], "out": outs[4]},
+        fallback,
+    )
+    assert torch.equal(outs[4], tail)
+    logits = _bf16(rows, e, seed=12)
+    _run_form(top, {"logits": logits, "topk_weights": kw, "topk_ids": kid}, fallback)
+    assert torch.equal(kw, tw) and torch.equal(kid, tid)

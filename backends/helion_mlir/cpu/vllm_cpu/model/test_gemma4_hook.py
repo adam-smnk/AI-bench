@@ -255,6 +255,10 @@ def test_a_moe_layers_forward_runs_our_op_before_the_dense_checks(monkeypatch):
     dense._hmd_layer = 0
     h, residual = Decoder.forward(moe, positions, x, None)
     assert torch.equal(h, x + 1) and residual is None
+    passed = Decoder()
+    passed._hmd_moe_layer = -1  # a later layer of a stack: its input passes on
+    h, residual = Decoder.forward(passed, positions, x, None)
+    assert h is x and residual is None
     with pytest.raises(hook.UnsupportedError, match="no per-layer input"):
         Decoder.forward(dense, positions, x, None)
     assert Decoder.forward(other, positions, x, None) == "vLLM's forward"
@@ -403,3 +407,32 @@ def test_the_moe_layer_takes_the_experts_activation():
     moe = gemma4.gemma4_moe
     assert moe.activation_of(_experts_module()) == "gelu_tanh"
     assert moe.activation_of(_experts_module(activation="silu")) == "silu"
+
+
+def test_moe_layers_as_one_op(monkeypatch):
+    """With the stack, the MoE layers become one op: the first layer's
+    forward runs it, the others pass their input on; a layer not taken keeps
+    every layer's own op, counted."""
+    from collections import Counter
+
+    from hmd_vllm import gemma4_moe
+
+    config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+    )
+    monkeypatch.setattr(gemma4_moe, "LAYERS", ["a", "b"])
+    monkeypatch.setattr(gemma4_moe, "NOT_TAKEN", Counter())
+    monkeypatch.setattr(gemma4_moe, "Stack", lambda layers: ("stack", layers))
+    monkeypatch.setattr(gemma4_moe, "_KEPT_ROWS", [0])
+    found = [SimpleNamespace(_hmd_moe_layer=0), SimpleNamespace(_hmd_moe_layer=1)]
+    gemma4_moe._stack(found, config)
+    assert gemma4_moe.LAYERS[-1] == ("stack", ["a", "b"])
+    assert [m._hmd_moe_layer for m in found] == [2, -1]
+    assert gemma4_moe._KEPT_ROWS == [64]
+    found = [SimpleNamespace(_hmd_moe_layer=0), SimpleNamespace()]
+    gemma4_moe._stack(found, config)
+    assert gemma4_moe.NOT_TAKEN == {"stack: a layer not taken": 1}
+    assert found[0]._hmd_moe_layer == 0

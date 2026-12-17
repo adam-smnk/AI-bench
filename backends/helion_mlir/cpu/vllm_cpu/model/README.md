@@ -63,7 +63,7 @@ The family `layer` runs each decoder layer of Llama and Qwen3 (`hmd_vllm/layer.p
 layer: vLLM's own forward), counted with its reason.
 
 Gemma 4's layers with a mixture of experts next to the MLP (e.g. gemma-4-26B-A4B) run as one op each
-(`hmd_vllm/gemma4_moe.py`), without the stack and sequence. Their experts are the MoE family's (below)
+(`hmd_vllm/gemma4_moe.py`). Their experts are the MoE family's (below)
 where it packed them. Without the MoE family, the layer op packs copies of vLLM's weights taken at load
 and frees vLLM's own packed ones then (`HMD_VLLM_KEEP_VLLM_EXPERTS=1` keeps them; only on this path). A
 layer whose experts the MoE family refused (e.g. expert parallelism) has no copy and keeps vLLM's
@@ -74,11 +74,16 @@ AMX CPU experts class: they run on our kernels, packed at load in place of vLLM'
 weights are dropped then (reloading weights afterwards isn't supported). In a layer op of Qwen3's MoE
 models (e.g. Qwen3-30B-A3B), the MLP block is the gate, the router's top-k and the experts.
 
+With the stack, Gemma 4's layers (dense or MoE) and Qwen3's MoE layers run on the stack that every
+layer kind can join (`hmd_vllm/stack.py`; the MoE wiring in `hmd_vllm/moe_calls.py`): with the sequence,
+the router writes the routing into kept buffers and the experts' kernels read it from there. Llama's
+and Qwen3's dense layers keep their bound calls unless `HMD_VLLM_LAYER_GENERIC=1`.
+
 | variable | |
 |---|---|
 | `HMD_VLLM_LAYER_ATTN`, `HMD_VLLM_LAYER_MLP` | Llama, Qwen3: the blocks, `separate` (default), `prepared` or `fused` |
 | `HMD_VLLM_LAYER_STACK=1` | all layers of the model as one op |
-| `HMD_VLLM_LAYER_SEQUENCE=1` | with the stack (and, for Llama and Qwen3, both fused blocks): a step's kernel calls as one native sequence |
+| `HMD_VLLM_LAYER_SEQUENCE=1` | with the stack (and, for Llama and Qwen3, the fused attention block and a fused MLP or MoE block): a step's kernel calls as one native sequence |
 | `HMD_VLLM_LAYER_GENERIC=1` | opt-in, off by default: Llama's and Qwen3's dense layers on the stack that every layer kind can join (`hmd_vllm/stack.py`) instead of their bound calls |
 | `HMD_VLLM_LAYER_KEPT_ROWS` | token counts up to which the tensors between the blocks are kept (Llama, Qwen3: default 256, 0 keeps none; Gemma 4: default the scheduler's limit); the shared stack's sequence takes at most the rows its layers' kernels have forms for |
 | `HMD_VLLM_LAYER_KEPT_SETS` | the shared stack's sequence: sets of the kept tensors between calls that the layers take in turn (default 3) |

@@ -145,13 +145,33 @@ class MoEMLP:
     and the experts, a kernel each."""
 
     def __init__(self, spec: MoESpec) -> None:
+        from .moe_calls import MoECalls
+
         self.spec = spec
+        self._moe_calls = MoECalls(spec.gate, spec.topk, spec.experts)
 
     def __call__(self, x: Tensor) -> Tensor:
         s = self.spec
         tw, tid = s.topk.topk(_dense(s.gate(x, None)))
         out = torch.empty_like(x)
         return s.experts(out, x, tw, tid)
+
+    def calls(self, rows: int, x: str, out: str, width: int):
+        """The slot's calls on the shared stack (:mod:`.moe_calls`): input the
+        kept buffer ``x``, written into ``out``."""
+        return self._moe_calls.calls(rows, x, x, out, width)
+
+    def buffers(self, rows: int) -> dict:
+        return self._moe_calls.buffers()
+
+    def stamps(self) -> tuple:
+        return self._moe_calls.stamps()
+
+    def locks(self) -> tuple:
+        return self._moe_calls.locks()
+
+    def rows_limit(self) -> int | None:
+        return self._moe_calls.rows_limit()
 
 
 # -- the separate kernels ------------------------------------------------------
@@ -1488,10 +1508,12 @@ def _stack(model: torch.nn.Module, found: int, vllm_config) -> None:
 
 
 def stack_of(layers: list[Layer]) -> type:
-    """The stack of ``layers``: the shared one (:mod:`.stack`) with
-    ``HMD_VLLM_LAYER_GENERIC=1`` where every layer can give its calls, else
-    the bound calls' (:class:`Stack`)."""
-    if switches.GENERIC and all(layer.stackable for layer in layers):
+    """The stack of ``layers``: the shared one (:mod:`.stack`) where every
+    layer can give its calls and one has a MoE block (the bound calls take
+    none) or with ``HMD_VLLM_LAYER_GENERIC=1``, else the bound calls'
+    (:class:`Stack`)."""
+    moe = any(type(layer._mlp) is MoEMLP for layer in layers)
+    if (moe or switches.GENERIC) and all(layer.stackable for layer in layers):
         return stack.PairStack
     return Stack
 

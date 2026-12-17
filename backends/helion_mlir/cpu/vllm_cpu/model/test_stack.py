@@ -666,18 +666,77 @@ def test_why_not_a_stack():
     assert stack.why_not(3, 3, config) == "pipeline stages"
 
 
-def test_the_stack_of_dense_layers(monkeypatch):
-    """Dense layers keep their bound calls' stack unless the shared one is
-    asked for (``HMD_VLLM_LAYER_GENERIC=1``) and every layer can give its calls."""
+def test_the_stack_of_llama_cut_layers(monkeypatch):
+    """Layers with a MoE block take the shared stack (the bound calls take
+    none); dense layers keep their bound calls' stack unless the shared one is
+    asked for (``HMD_VLLM_LAYER_GENERIC=1``), whatever ``HMD_VLLM_LAYER_BIND``
+    says; a layer that can't give its calls keeps the bound calls' stack."""
     from hmd_vllm import switches
 
-    able = [SimpleNamespace(stackable=True)] * 2
-    mixed = [SimpleNamespace(stackable=True), SimpleNamespace(stackable=False)]
-    monkeypatch.setattr(switches, "GENERIC", False)
-    assert hook.stack_of(able) is hook.Stack
-    monkeypatch.setattr(switches, "GENERIC", True)
-    assert hook.stack_of(able) is stack.PairStack
-    assert hook.stack_of(mixed) is hook.Stack
+    moe = hook.MoEMLP.__new__(hook.MoEMLP)
+
+    def layers(*kinds):
+        return [SimpleNamespace(stackable=able, _mlp=mlp) for able, mlp in kinds]
+
+    dense = layers((True, None), (True, None))
+    mixed = layers((True, moe), (True, None))
+    unable = layers((True, moe), (False, None))
+    for bind in (True, False):
+        monkeypatch.setattr(hook, "_BIND", bind)
+        monkeypatch.setattr(switches, "GENERIC", False)
+        assert hook.stack_of(dense) is hook.Stack
+        assert hook.stack_of(mixed) is stack.PairStack
+        assert hook.stack_of(unable) is hook.Stack
+        monkeypatch.setattr(switches, "GENERIC", True)
+        assert hook.stack_of(dense) is stack.PairStack
+        assert hook.stack_of(unable) is hook.Stack
+
+
+def test_the_moe_calls():
+    """One wiring of a MoE block's calls: the gate's result feeds the top-k,
+    which writes the kept routing that every experts' call reads; the
+    experts' input is the [rows, H / 2, 2] view of a kept buffer. A gate that
+    never has a form for these rows says so with its reason."""
+    from hmd_vllm.moe_calls import MoECalls
+
+    from helion_mlir_cpu_utils.vllm_prepared import Never
+
+    lock = object()
+    gate = SimpleNamespace(
+        form=lambda rows: "gate" if rows < 8 else Never("held inputs")
+    )
+    router = SimpleNamespace(form=lambda rows: "top-k", top_k=TOP_K)
+    experts = SimpleNamespace(forms=lambda rows, k: ["sort", "up"], lock=lock)
+    moe = MoECalls(gate, router, experts)
+    made = moe.calls(3, "buf:xr", "buf:x2", "out:x", WIDTH)
+    assert [c.form for c in made] == ["gate", "top-k", "sort", "up"]
+    assert made[0].names == {"x": "buf:xr"} and made[0].result == "logits"
+    assert made[1].names["logits"] == "logits"
+    assert made[1].names["topk_ids"] == made[2].names["topk_ids"] == "buf:tid"
+    assert made[2].names["x pairs"] == ("view", "buf:x2", (3, WIDTH // 2, 2))
+    assert made[3].names["ids"] == ("view", "buf:tid", (-1,))
+    assert made[3].names["out"] == "out:x"
+    assert moe.calls(8, "x", "x", "o", WIDTH) == Never("MoE gate: held inputs")
+    experts.forms = lambda rows, k: None
+    assert moe.calls(3, "x", "x", "o", WIDTH) is None
+    assert moe.locks() == (lock,)
+    assert set(moe.buffers()) == {"tw", "tid"}
+
+
+def test_a_moe_slot_gives_the_moe_calls():
+    """Qwen3's MoE slot: its calls, buffers, stamps, locks and row limit are
+    the routed experts', on the layer's kept norm output."""
+    lock = object()
+    gate = SimpleNamespace(form=lambda rows: "gate", form_rows=lambda: 99)
+    topk = SimpleNamespace(form=lambda rows: "top-k", top_k=TOP_K)
+    experts = SimpleNamespace(forms=lambda rows, k: ["e"], lock=lock)
+    slot = hook.MoEMLP(hook.MoESpec(gate, topk, experts))
+    made = slot.calls(5, "buf:normed", "out:x", WIDTH)
+    assert [c.form for c in made] == ["gate", "top-k", "e"]
+    assert made[0].names == {"x": "buf:normed"}
+    assert made[2].names["x pairs"][1] == "buf:normed"
+    assert slot.locks() == (lock,) and slot.rows_limit() == 99
+    assert "tid" in slot.buffers(5) and len(slot.stamps()) == 1
 
 
 def test_a_staged_mlp_runs_its_own_call():
@@ -689,3 +748,59 @@ def test_a_staged_mlp_runs_its_own_call():
     form = stack.mlp_form(mlp, staged)
     assert form.call is mlp and form.args == ("x",)
     assert stack.mlp_form(mlp, 1) is None
+
+
+def test_the_gemma4_moe_layers_calls(monkeypatch):
+    """Gemma 4's MoE layer: input norm, attention, the norms after it, the
+    MLP, the MoE calls (gate on the router's norm, experts on theirs), and the
+    tail that joins the MLP and the experts and writes the layer's h."""
+    from hmd_vllm import gemma4_moe
+    from hmd_vllm.moe_calls import MoECalls
+
+    from helion_mlir_cpu_utils import vllm_norm
+
+    monkeypatch.setattr(vllm_norm, "rms_norm_form", lambda *a: "rms norm")
+    layer = gemma4_moe.Gemma4MoELayer.__new__(gemma4_moe.Gemma4MoELayer)
+    layer._kernels = SimpleNamespace(
+        norm_add_norms_form=lambda *a: "norms", moe_tail_form=lambda *a: "tail"
+    )
+    layer._input_weight = torch.ones(WIDTH)
+    layer._eps, layer._post_attention, layer._next = 1e-6, None, None
+    layer._tail_weights, layer._scalar = None, None
+    layer._attention = SimpleNamespace(
+        spec=SimpleNamespace(cos_sin=lambda dtype: "table", scale=1.0),
+        rows_of=lambda kv: ("cache", "k rows", "v rows"),
+        _call=SimpleNamespace(form=lambda *a: "attention"),
+    )
+    layer._mlp = SimpleNamespace(form=lambda rows: "mlp")
+    layer._moe_calls = MoECalls(
+        SimpleNamespace(form=lambda rows: "gate"),
+        SimpleNamespace(form=lambda rows: "top-k", top_k=TOP_K),
+        SimpleNamespace(forms=lambda rows, k: ["sort", "up"], lock=object()),
+    )
+    step = SimpleNamespace(plan=SimpleNamespace(q_tile=1))
+    made = layer.calls(3, step, SimpleNamespace(block_size=16), (), {})
+    assert [c.form for c in made] == [
+        "rms norm",
+        "attention",
+        "norms",
+        "mlp",
+        "gate",
+        "top-k",
+        "sort",
+        "up",
+        "tail",
+    ]
+    assert made[0].names == {"x": "in:h"}
+    assert made[2].names["residual"] == "in:h"
+    assert made[3].names == {"x": "buf:x1"}
+    assert made[4].names == {"x": "buf:xr"}
+    assert made[6].names["x pairs"] == ("view", "buf:x2", (3, WIDTH // 2, 2))
+    assert made[7].names["out"] == "buf:e"
+    assert made[8].names == {
+        "mlp": "m",
+        "experts": "buf:e",
+        "residual": "buf:total",
+        "out": "out:h",
+    }
+    assert {"total", "x1", "x2", "xr", "e", "tw", "tid"} <= set(layer.buffers(3))

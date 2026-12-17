@@ -1345,3 +1345,49 @@ def test_softcap_contract(cap):
     linear_mod = importlib.import_module("helion_mlir_cpu_utils.linear")
     with pytest.raises(ValueError, match="softcap"):
         linear_mod._checked_softcap(cap)
+
+
+@kernel_test
+@pytest.mark.parametrize("padded", [False, True])
+def test_the_form_and_padded_columns(padded):
+    """The form of a call of few rows gives the call's bits, and so does its
+    fallback; where the panels pad N (a multiple of 32 that the panel doesn't
+    divide), the native call's result has the padded columns: no form, for
+    good."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+    from helion_mlir_cpu_utils.vllm_prepared import Never
+
+    L = importlib.import_module("helion_mlir_cpu_utils.linear")  # (not the op)
+    k, rows = 128, 3
+
+    def pads(n):
+        return n % L._panel_of(n, k, L.row_bucket(rows)) != 0
+
+    n = next(n for n in range(32, 16384, 32) if pads(n) == padded)
+    torch.manual_seed(n)
+    handle = PrepackedLinear(torch.randn(n, k, dtype=torch.bfloat16))
+    x = torch.randn(rows, k, dtype=torch.bfloat16)
+    want = handle(x)
+    assert want.shape == (rows, n)
+    form = handle.form(rows)
+    if padded:
+        assert form == Never("padded columns")
+        return
+    assert form is not None and form.args == ("x",)
+    assert torch.equal(form.call(x), want)
+    assert torch.equal(form.fallback(x), want)
+
+
+@kernel_test
+def test_forms_never_for_held_inputs_or_an_odd_k():
+    """Rows past the form's limit hold their inputs, and an odd K stages
+    them: no form, for good."""
+    from helion_mlir_cpu_utils import PrepackedLinear
+    from helion_mlir_cpu_utils.vllm_prepared import Never
+
+    handle = PrepackedLinear(torch.randn(256, 128, dtype=torch.bfloat16))
+    most = handle.form_rows()
+    assert isinstance(handle.form(most + 1), Never)
+    assert not isinstance(handle.form(most), Never)
+    odd = PrepackedLinear(torch.randn(256, 15, dtype=torch.bfloat16))
+    assert odd.form(1) == Never("a staged odd K")

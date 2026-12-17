@@ -767,6 +767,40 @@ class PrepackedLinear:
             out = out.view(rows, -1)
         return out[:m] if staged > m else out
 
+    def form(self, rows: int):
+        """The :class:`~.vllm_prepared.Form` of bf16 calls of ``rows`` rows
+        without a bias: args ``("x",)``, a new ``[rows, N]`` result. None
+        before a call of these rows compiled it; a
+        :class:`~.vllm_prepared.Never` where such a call takes another path
+        (staged or held inputs, rows that two threads share, padded columns:
+        the native call's result has the panels' columns)."""
+        from .vllm_prepared import Form
+        from .vllm_prepared import Never
+
+        if self.k % 2:
+            return Never("a staged odd K")
+        if rows >= self._shared_from:
+            return Never("rows that two threads share")
+        if rows * self.k * 2 >= _HELD_INPUTS.min_bytes:
+            return Never("held inputs")
+        if rows <= 0:
+            return None
+        entry = self._plain.get(tile_rows(rows))
+        if entry is None or not entry.native:
+            return None
+        tiles = self._tiles.get(tile_rows(rows))
+        if tiles is None:
+            return None
+        if tiles.panels * tiles.panel != self.n:
+            return Never("padded columns")
+        return Form(("linear", rows, id(entry)), entry.call, ("x",), (), self)
+
+    def form_rows(self) -> int:
+        """The most rows :meth:`form` may give a form for: below the rows that
+        two threads share and the inputs that are held."""
+        held = -(-_HELD_INPUTS.min_bytes // (2 * self.k)) - 1
+        return min(self._shared_from - 1, held)
+
     def __call__(self, x: Tensor, bias: Tensor | None = None) -> Tensor:
         # The messages only on a refusal: formatting them costs per call.
         if x.dim() != 2 or x.shape[1] != self.k:

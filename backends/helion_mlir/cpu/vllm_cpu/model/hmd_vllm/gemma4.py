@@ -568,6 +568,8 @@ def install(lib: torch.library.Library) -> None:
     ):
         moe = getattr(self, "_hmd_moe_layer", None)
         if moe is not None:
+            if moe < 0:  # its stack has run
+                return hidden_states, None
             h = torch.ops.hmd.gemma4_moe_layer(positions, hidden_states, moe)
             return h, None
         layer = getattr(self, "_hmd_layer", None)

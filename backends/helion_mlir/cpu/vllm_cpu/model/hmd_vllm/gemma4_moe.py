@@ -1,6 +1,7 @@
 """Family ``layer`` for Gemma 4's decoder layers with a mixture of experts next
-to the MLP (gemma-4-26B-A4B): one op of ours per layer, ``hmd::gemma4_moe_layer``,
-whose body, :class:`Gemma4MoELayer`, is::
+to the MLP (gemma-4-26B-A4B): one op of ours per layer, ``hmd::gemma4_moe_layer``
+(with ``HMD_VLLM_LAYER_STACK=1``, all layers as one op on the shared layer stack,
+:mod:`.stack`), whose body, :class:`Gemma4MoELayer`, is::
 
     x = norm(h)
     a = attention(x, step, kv)  # CellGemma's fused block
@@ -23,7 +24,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from . import ops
+from . import stack
 from . import stats
+from . import switches
 from .layer import NOT_TAKEN
 from .layer import AttentionSpec
 from .layer import FusedAttention
@@ -142,6 +145,9 @@ class Gemma4MoELayer:
                 raise UnsupportedError(f"experts packed for {self._experts.act}")
         except ValueError as e:
             raise UnsupportedError(str(e)) from e
+        from .moe_calls import MoECalls
+
+        self._moe_calls = MoECalls(self._router.gate, self._router, self._experts)
 
     def context(self) -> tuple:
         metadata, attn, whole, slots = self._context(self._name)
@@ -163,6 +169,118 @@ class Gemma4MoELayer:
         tw, tid = self._router(xr)
         e = self._experts(torch.empty_like(x2), x2, tw, tid)
         return k.moe_tail(m, e, r, self._tail_weights, self._scalar, self._eps)
+
+    def calls(self, rows: int, step, kv, absent: tuple, model: dict):
+        """The :class:`~.stack.Call` of each of the layer's calls for ``rows``
+        rows and ``step``'s plan, or None while one has no form (not compiled
+        yet), a ``Never`` where one never has. The gate, the router and the
+        experts are :mod:`.moe_calls`'s: the experts' calls read the routing from
+        kept buffers."""
+        from helion_mlir_cpu_utils.vllm_norm import rms_norm_form
+
+        from .stack import STEP_NAMES
+        from .stack import Call
+
+        k, width = self._kernels, int(self._input_weight.shape[0])
+        spec = self._attention.spec
+        cache, k_row, v_row = self._attention.rows_of(kv)
+        made = (
+            rms_norm_form(torch.bfloat16, width, self._input_weight, self._eps),
+            self._attention._call.form(
+                rows,
+                spec.cos_sin(torch.bfloat16),
+                cache,
+                kv.block_size,
+                k_row,
+                v_row,
+                step.plan.q_tile,
+                spec.scale,
+            ),
+            k.norm_add_norms_form(width, self._eps, self._post_attention, self._next),
+            stack.mlp_form(self._mlp, rows),
+            k.moe_tail_form(width, self._eps, self._tail_weights, self._scalar),
+        )
+        moe = self._moe_calls.calls(rows, "buf:xr", "buf:x2", "buf:e", width)
+        if not isinstance(moe, list):  # None, or a Never
+            return moe
+        if any(f is None for f in made):
+            return None
+        norm, attention, norms, mlp, tail = made
+        steps = {name: f"step:{name}" for name in STEP_NAMES}
+        return [
+            Call(norm, {"x": "in:h"}, "x", "input norm"),
+            Call(
+                attention, {"x": "x", **steps, "cache": cache}, "a", "attention block"
+            ),
+            Call(
+                norms,
+                {
+                    "x": "a",
+                    "residual": "in:h",
+                    "total": "buf:total",
+                    "out1": "buf:x1",
+                    "out2": "buf:x2",
+                    "out3": "buf:xr",
+                },
+                None,
+                "norm, add, norms",
+            ),
+            Call(mlp, {"x": "buf:x1"}, "m", "MLP"),
+            *moe,
+            Call(
+                tail,
+                {
+                    "mlp": "m",
+                    "experts": "buf:e",
+                    "residual": "buf:total",
+                    "out": "out:h",
+                },
+                None,
+                "MoE tail",
+            ),
+        ]
+
+    def buffers(self, rows: int) -> dict:
+        width, bf16 = int(self._input_weight.shape[0]), torch.bfloat16
+        names = ("total", "x1", "x2", "xr", "e")
+        return {name: (width, bf16) for name in names} | self._moe_calls.buffers()
+
+    def stamps(self) -> tuple:
+        from helion_mlir_cpu_utils.vllm_paged_attention import clears
+
+        return (clears, *self._moe_calls.stamps())
+
+    def locks(self) -> tuple:
+        return self._moe_calls.locks()
+
+    def rows_limit(self) -> int | None:
+        return self._moe_calls.rows_limit()
+
+
+class Stack(stack.Stack):
+    """All Gemma 4 MoE layers of a model as one op (``HMD_VLLM_LAYER_STACK=1``):
+    the first layer's op runs them all, the others' forwards pass their input
+    on; with ``HMD_VLLM_LAYER_SEQUENCE=1`` as one native sequence (:mod:`.stack`)."""
+
+    carries = ("h",)
+
+    def __init__(self, layers: list[Gemma4MoELayer]) -> None:
+        super().__init__(layers, _KEPT_ROWS)
+
+    def __call__(self, positions: Tensor, h: Tensor) -> Tensor:
+        if switches.SEQUENCE:
+            done = self.run_sequence(positions, (h,), {})
+            if done is not None:
+                return done[0]
+        for layer in self.layers:
+            h = layer(positions, h)
+        return h
+
+
+_STACK = switches.STACK
+# Token counts up to which a step's layers run as one sequence (default: the
+# scheduler's limit, set by :func:`build`).
+_KEPT_ROWS = [switches.KEPT_ROWS or 0]
 
 
 # HMD_VLLM_KEEP_VLLM_EXPERTS=1 keeps vLLM's packed expert weights after ours are
@@ -386,6 +504,22 @@ def build(found: list, vllm_config) -> None:
         ):
             ops.LINEARS[linear._hmd_linear] = None
         stats.event("layer_hmd")
+    if found and _STACK:
+        _stack(found, vllm_config)
+
+
+def _stack(found: list, vllm_config) -> None:
+    """One op for all layers, if every layer is ours and the layers run one
+    after another on the same tokens (:func:`.stack.why_not`)."""
+    taken = [m for m in found if getattr(m, "_hmd_moe_layer", None) is not None]
+    why = stack.why_not(len(taken), len(found), vllm_config)
+    if why is not None:
+        NOT_TAKEN[f"stack: {why}"] += 1
+        return
+    if not _KEPT_ROWS[0]:
+        _KEPT_ROWS[0] = vllm_config.scheduler_config.max_num_batched_tokens
+    made = Stack([LAYERS[m._hmd_moe_layer] for m in taken])
+    stack.take(taken, "_hmd_moe_layer", made, LAYERS)
 
 
 def install(lib: torch.library.Library) -> None:
