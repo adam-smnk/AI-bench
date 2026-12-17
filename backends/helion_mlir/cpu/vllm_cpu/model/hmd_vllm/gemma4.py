@@ -82,12 +82,15 @@ class Inputs:
         return self.last
 
 
-def every_layers_inputs(one: Tensor, layer: int, layers: int) -> Tensor:
+def every_layers_inputs(
+    one: Tensor, layer: int, layers: int, alone: bool = False
+) -> Tensor:
     """The ``[T, layers, P]`` that has layer ``layer``'s inputs ``one`` ``[T, P]`` at its
     place (``layers``: the model's layer count). The compiled graph passes a slice by
     its address only: if that's the one in the last result of :class:`Inputs` (kept,
-    so nothing else can be there), that result; else a new tensor with the other
-    layers' inputs zero, for a layer that reads only its own."""
+    so nothing else can be there), that result. Else, for a layer that runs ``alone``
+    and reads only its own, a new tensor with the other layers' inputs zero; for
+    several layers (the stack) an error, as the later ones would read zeros."""
     tokens, width = one.shape
     for made in INPUTS:
         whole = made.last
@@ -100,6 +103,11 @@ def every_layers_inputs(one: Tensor, layer: int, layers: int) -> Tensor:
             and one.stride(1) == 1
         ):
             return whole
+    if not alone:
+        raise RuntimeError(
+            "gemma4: the per-layer inputs are not the last result of ours, and the "
+            "layers after the first one would read zeros"
+        )
     stats.event("gemma4_inputs_copied")
     whole = one.new_zeros((tokens, layers, width))
     whole[:, layer] = one
@@ -172,7 +180,9 @@ class Gemma4Layer:
 
     def __call__(self, positions: Tensor, h: Tensor, inputs: Tensor) -> Tensor:
         return self.run(
-            positions, h, every_layers_inputs(inputs, self.index, self.layers)
+            positions,
+            h,
+            every_layers_inputs(inputs, self.index, self.layers, alone=True),
         )
 
     def context(self) -> tuple:
@@ -558,7 +568,7 @@ def build(model: torch.nn.Module, vllm_config) -> int:
             NOT_TAKEN[f"layer: {why}"] += 1
             stats.event(f"layer_fallback:{why}")
             continue
-        LAYERS[-1].layers = len(found)
+        LAYERS[-1].layers = vllm_config.model_config.hf_text_config.num_hidden_layers
         module._hmd_layer = len(LAYERS) - 1
         # The kernels hold the packs they use; the modules' own linears are gone.
         attn, mlp = module.self_attn, module.mlp

@@ -39,10 +39,11 @@ def _serial_table(module, positions: int) -> torch.Tensor:
     return torch.cat(pieces)
 
 
-def check(llm) -> dict[str, int]:
-    """Entries that differ from a one-thread table, by RoPE table (0: good). Only
-    tables of vLLM's base computation are checked (:func:`_serial_table` repeats
-    it); others are reported as not checked."""
+def check(llm) -> tuple[dict[str, int], list[str]]:
+    """Entries that differ from a one-thread table, by RoPE table (0: good), and the
+    tables not checked: only tables of vLLM's base computation are checked
+    (:func:`_serial_table` repeats it). Callers record both, so that a run whose
+    tables were all unchecked doesn't read as a pass."""
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 
     base = RotaryEmbeddingBase._compute_cos_sin_cache
@@ -64,4 +65,4 @@ def check(llm) -> dict[str, int]:
     )
     more = f" not checked: {unchecked}" if unchecked else ""
     print(f"RoPE table against one thread: {verdict} {bad}{more}", flush=True)
-    return bad
+    return bad, unchecked

@@ -101,7 +101,7 @@ def main() -> None:
             else {},
         },
     )
-    rope_tables = ropetable.check(llm)
+    rope_tables, rope_unchecked = ropetable.check(llm)
     engine = llm.llm_engine
     tok = llm.get_tokenizer()
     attention = engine.vllm_config.compilation_config.static_forward_context
@@ -172,6 +172,7 @@ def main() -> None:
     layer = sys.modules.get("hmd_vllm.layer")
     info = {
         "rope_table_bad_entries": rope_tables,
+        "rope_tables_not_checked": rope_unchecked,
         "layers": len(layer.LAYERS) if layer else 0,
         "refused": dict(layer.NOT_TAKEN) if layer else {},
         "blocks": {

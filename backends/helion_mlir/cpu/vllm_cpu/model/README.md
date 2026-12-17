@@ -45,8 +45,8 @@ values, and vLLM builds its RoPE table with such a call. So our runs give vLLM a
 vLLM process started without this harness may not have. `HMD_ROPE_WARMUP=0` turns the call off.
 
 The cause inside torch is only inferred. So every run also checks its table (`ropetable.check`) and writes
-the number of wrong entries to its JSON file. A run with wrong entries doesn't count when tokens, logprobs
-or bits are compared; its timings do.
+the number of wrong entries to its JSON file, with the tables it could not check. A run with wrong entries,
+or with no table checked, doesn't count when tokens, logprobs or bits are compared; its timings do.
 
 ## Decoder layers as one op (`HMD_VLLM_OPS=all,layer`)
 

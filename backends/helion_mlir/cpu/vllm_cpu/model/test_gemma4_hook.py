@@ -42,18 +42,29 @@ def test_a_layers_slice_of_the_last_inputs_gives_all(monkeypatch, tokens):
     for layer in range(layers):
         one = whole[:, layer]
         assert gemma4.every_layers_inputs(one, layer, layers) is whole
+        assert gemma4.every_layers_inputs(one, layer, layers, alone=True) is whole
         for other, at in (
             (one.clone(), layer),
             (one, (layer + 1) % layers),
             (whole[:, layer].flip(0), layer),
         ):
-            got = gemma4.every_layers_inputs(other, at, layers)
+            got = gemma4.every_layers_inputs(other, at, layers, alone=True)
             assert got is not whole
             assert got.shape == whole.shape
             assert torch.equal(got[:, at], other)
 
 
-def _build(monkeypatch, refused=(), inputs=True):
+def test_several_layers_never_read_a_copy(monkeypatch):
+    """The stack's layers read every layer's place: a slice that isn't the last
+    result's is refused rather than copied with the other places zero."""
+    whole = torch.randn(3, 4, 16)
+    monkeypatch.setattr(gemma4, "INPUTS", [SimpleNamespace(layers=4, last=whole)])
+    assert gemma4.every_layers_inputs(whole[:, 0], 0, 4) is whole
+    with pytest.raises(RuntimeError, match="zeros"):
+        gemma4.every_layers_inputs(whole[:, 0].clone(), 0, 4)
+
+
+def _build(monkeypatch, refused=(), inputs=True, hidden_layers=3):
     """:func:`gemma4.build` on 3 fake layers (those in ``refused`` refused), with the
     stack on and the per-layer inputs taken or not; the layers made. No kernel."""
     from vllm.model_executor.models import gemma4 as vllm_gemma4
@@ -75,6 +86,9 @@ def _build(monkeypatch, refused=(), inputs=True):
     found = [Decoder(i) for i in range(3)]
     model = SimpleNamespace(modules=lambda: iter(found))
     config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=hidden_layers)
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
         speculative_config=None,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
@@ -112,9 +126,18 @@ def test_a_layers_copied_inputs_have_the_models_layer_count(monkeypatch):
     assert [x.index for x in layers] == [1, 2]
     assert gemma4.NOT_TAKEN == {"layer: refused": 1, "stack: a layer not taken": 1}
     one = torch.randn(4, 8)
-    got = gemma4.every_layers_inputs(one, layers[-1].index, layers[-1].layers)
+    got = gemma4.every_layers_inputs(
+        one, layers[-1].index, layers[-1].layers, alone=True
+    )
     assert got.shape == (4, 3, 8)
     assert torch.equal(got[:, 2], one)
+
+
+def test_a_layers_count_is_the_models(monkeypatch):
+    """The layers' count is the model's, not how many decoder layers this process
+    holds (fewer with pipeline stages): a copy has every layer's place."""
+    layers = _build(monkeypatch, hidden_layers=5)
+    assert all(x.layers == 5 for x in layers if type(x) is not gemma4.Stack)
 
 
 def test_a_stacks_steps_have_their_plans_items(monkeypatch):

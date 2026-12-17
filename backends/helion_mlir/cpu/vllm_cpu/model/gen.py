@@ -159,7 +159,7 @@ def main():
             else {}
         ),
     )
-    rope_tables = ropetable.check(llm)
+    rope_tables, rope_unchecked = ropetable.check(llm)
     t_load = time.time() - t0
     params = SamplingParams(
         temperature=0.0, max_tokens=a.max_tokens, logprobs=a.logprobs
@@ -191,6 +191,7 @@ def main():
         pickle.dump(results, f)
     info = {
         "rope_table_bad_entries": rope_tables,
+        "rope_tables_not_checked": rope_unchecked,
         "model": a.model,
         "ops": ops,
         "eager": a.eager,

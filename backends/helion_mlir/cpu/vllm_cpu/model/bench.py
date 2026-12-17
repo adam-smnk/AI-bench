@@ -231,7 +231,7 @@ def main():
         kernel_config=kernel_config,
         **extra,
     )
-    rope_tables = ropetable.check(llm)
+    rope_tables, rope_unchecked = ropetable.check(llm)
     load = time.time() - t0
     tok = llm.get_tokenizer()
 
@@ -362,6 +362,7 @@ def main():
 
     info = {
         "rope_table_bad_entries": rope_tables,
+        "rope_tables_not_checked": rope_unchecked,
         "model": a.model,
         "ops": ops,
         "mode": a.mode,

@@ -10,7 +10,8 @@ The script's ``evaluate_gsm8k_offline`` runs as it is; only the requests' output
 are kept on the way. ``--data`` holds its ``train.jsonl`` and ``test.jsonl``.
 
 The model's RoPE table is checked (``ropetable.py``): with a wrong one the run stops
-before the evaluation and has to be repeated (``rope_wrong`` in DIR/result.json)."""
+before the evaluation and has to be repeated (``rope_wrong`` in DIR/result.json); with
+none checked it stops too (``rope_not_checked``)."""
 
 from __future__ import annotations
 
@@ -23,6 +24,18 @@ import tempfile
 import time
 
 import ropetable
+
+
+def rope_refusal(tables: dict[str, int], unchecked: list[str]) -> str | None:
+    """Why the evaluation doesn't run after the RoPE check (``ropetable.check``'s
+    results), or None: a wrong table, or none checked at all."""
+    if not tables:
+        return (
+            f"no RoPE table checked (not checked: {unchecked}): nothing shows it right"
+        )
+    if sum(tables.values()):
+        return "the RoPE table is wrong: repeat the run"
+    return None
 
 
 def compare(a: str, b: str) -> None:
@@ -103,21 +116,23 @@ def main() -> None:
         },
     )
     core = llm.llm_engine.engine_core.engine_core
-    tables = ropetable.check(llm)
+    tables, unchecked = ropetable.check(llm)
     result = {
         "ops": os.environ.get("HMD_VLLM_OPS", ""),
         "eval_dir": a.eval_dir,
         "max_num_seqs": a.max_num_seqs,
         "load_seconds": round(time.time() - t0, 1),
-        "rope_wrong": sum(tables.values()) if tables else -1,
+        "rope_wrong": sum(tables.values()) if tables else None,
+        "rope_not_checked": unchecked,
         "labels": labels,
     }
     print(
         "RoPE entries that differ from one thread's:", result["rope_wrong"], flush=True
     )
-    if result["rope_wrong"]:
+    why = rope_refusal(tables, unchecked)
+    if why is not None:
         (out / "result.json").write_text(json.dumps(result))
-        sys.exit("the RoPE table is wrong: repeat the run")
+        sys.exit(why)
 
     generate, kept = llm.generate, []
 

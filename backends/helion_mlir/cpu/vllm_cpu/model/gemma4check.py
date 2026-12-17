@@ -144,7 +144,7 @@ def main() -> None:
             "ir_op_priority": norms if {"all", "norm"} & fams else {},
         },
     )
-    rope_tables = ropetable.check(llm)
+    rope_tables, rope_unchecked = ropetable.check(llm)
     engine = llm.llm_engine
     core = engine.engine_core.engine_core
     tok = llm.get_tokenizer()
@@ -236,6 +236,7 @@ def main() -> None:
     (out / "outputs.pkl").write_bytes(pickle.dumps(res))
     info = {
         "rope_table_bad_entries": rope_tables,
+        "rope_tables_not_checked": rope_unchecked,
         "layers taken": [getattr(x, "index", type(x).__name__) for x in g4.LAYERS]
         if g4
         else [],
