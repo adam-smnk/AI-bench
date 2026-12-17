@@ -20,7 +20,9 @@ native call (:mod:`.vllm_prepared`) over buffers of the token count:
 
 The GEMMs' grids depend on the entries (T * k) per expert:
 
-- up to one per expert: a cell per (panel, expert group),
+- very few (at most one per ``_SLOT_SHARE`` experts): a cell per (panel,
+  entry), :func:`_moe_up_slots`;
+- at most one per expert: a cell per (panel, expert group),
   :func:`_moe_up_grouped`;
 - more: vLLM's tasks (an expert and a group of panels), only those with
   work, heaviest first, in a table that :func:`_moe_task_table` (a
@@ -37,7 +39,9 @@ The grids run in parallel without atomics because no two iterations write
 the same element: the sort's and the weighted sum's buffers and the expert
 groups' outputs have a dim indexed by each grid index (the expert, the
 token, the panel and group); the task table holds each (expert, task) at
-most once, and a task writes only its expert's rows of its own panels. The
+most once, and a task writes only its expert's rows of its own panels; in
+the entry grids only the expert's first entry (``rank`` 0, one per expert)
+writes its rows of the cell's panel, the other entries' cells do nothing. The
 down GEMM reads ``hs`` in a call of its own, after the up GEMM's call has
 written it. The loops over an expert's row tiles have the bounds the sort
 wrote: experts without tokens do nothing and only the last tile of an
@@ -117,6 +121,22 @@ def _moe_sort_one(
 # tokens times H up to which the weighted sum takes whole rows.
 _SMALL_SORT = 1 << 12
 _SMALL_PREP = 1 << 15
+# The (panel, entry) grids (_moe_up_slots) where _slot_grid takes them.
+_SLOT_GRID = True
+# Entries per expert, as a fraction 1/_SLOT_SHARE, up to which the (panel,
+# entry) grids are taken.
+_SLOT_SHARE = 8
+
+
+def _slot_grid(entries: int, experts: int) -> bool:
+    """Whether a call of ``entries`` (T * k) over ``experts`` takes the
+    (panel, entry) grids: a cell per entry and panel has work only for the
+    entry that comes first to its expert, so the grids pay off while
+    entries rarely share an expert. With at most one entry per
+    ``_SLOT_SHARE`` experts, uniform routing repeats an expert for about one
+    entry in ``2 * _SLOT_SHARE``; beyond that, skewed routing leaves too
+    many cells idle and the expert groups' grids are better."""
+    return entries * _SLOT_SHARE <= experts
 
 
 def _act(g: Tensor, u: Tensor, act: str) -> Tensor:
@@ -208,6 +228,75 @@ def _moe_down_grouped(
                 if b2 is not None:
                     acc = acc + b2[e, tp, :][None, :, :]
                 ys6[j, g, i, :, tp, :] = acc
+
+
+def _moe_up_slots(
+    x3: Tensor,
+    tid: Tensor,
+    lst3: Tensor,
+    wg: Tensor,
+    wu: Tensor,
+    bg: Tensor | None,
+    bu: Tensor | None,
+    rank: Tensor,
+    ntile: Tensor,
+    hs: Tensor,
+    k: hl.constexpr,
+    act: hl.constexpr,
+) -> None:
+    """:func:`_moe_up_grouped` with a grid over (panel, entry) for few
+    entries: entry ``f`` (of the flat ids ``tid`` ``[T * k]``) does its
+    expert's rows if it is the expert's first entry (``rank`` 0), else
+    nothing. Every cell of one token's k entries has work, and the cells
+    without work are spread over the grid as the routing spreads them, where
+    the expert groups' cells carry as uneven work as the routing."""
+    _, _, tm = lst3.shape
+    _, pairs, _ = x3.shape
+    _, panels, _, panel, _ = wg.shape
+    n_ent = tid.size(0)
+    for tp, tf in hl.tile([panels, n_ent], block_size=[1, 1]):
+        f = tf.begin
+        for e in hl.grid(tid[f], tid[f] + 1):
+            for i in hl.grid(torch.where(rank[e, f] == 0, ntile[e], 0)):
+                rows = lst3[e, i, :] // k
+                ag = hl.zeros([tm, tp, panel], dtype=torch.float32)
+                au = hl.zeros([tm, tp, panel], dtype=torch.float32)
+                for tk in hl.tile(pairs):
+                    a = x3[rows, tk, :]
+                    ag = ag + torch.einsum("mcv,bcnv->mbn", a, wg[e, tp, tk, :, :])
+                    au = au + torch.einsum("mcv,bcnv->mbn", a, wu[e, tp, tk, :, :])
+                if bg is not None:
+                    ag = ag + bg[e, tp, :][None, :, :]
+                if bu is not None:
+                    au = au + bu[e, tp, :][None, :, :]
+                hs[e, i, :, tp, :] = _act(ag, au, act).to(hs.dtype)
+
+
+def _moe_down_slots(
+    tid: Tensor,
+    hs5: Tensor,
+    w2: Tensor,
+    b2: Tensor | None,
+    rank: Tensor,
+    ntile: Tensor,
+    ys: Tensor,
+) -> None:
+    """:func:`_moe_down_grouped` with the grid of :func:`_moe_up_slots`."""
+    _, _, tm, pairs, _ = hs5.shape
+    _, panels, _, panel, _ = w2.shape
+    n_ent = tid.size(0)
+    for tp, tf in hl.tile([panels, n_ent], block_size=[1, 1]):
+        f = tf.begin
+        for e in hl.grid(tid[f], tid[f] + 1):
+            for i in hl.grid(torch.where(rank[e, f] == 0, ntile[e], 0)):
+                acc = hl.zeros([tm, tp, panel], dtype=torch.float32)
+                for tk in hl.tile(pairs):
+                    acc = acc + torch.einsum(
+                        "mcv,bcnv->mbn", hs5[e, i, :, tk, :], w2[e, tp, tk, :, :]
+                    )
+                if b2 is not None:
+                    acc = acc + b2[e, tp, :][None, :, :]
+                ys[e, i, :, tp, :] = acc
 
 
 def _moe_task_table(ntile: Tensor, tasks: Tensor, per: hl.constexpr) -> None:
@@ -489,6 +578,8 @@ class _Form:
         self.bh_out = h if tokens * h <= _SMALL_PREP else self.bh
         # Few entries: one thread scans E * T * k entries, no parallel region.
         self.sort_one = e * tokens * topk <= _SMALL_SORT
+        # Few entries: the (panel, entry) grids (_moe_up_slots).
+        self.slots = _SLOT_GRID and _slot_grid(self.entries, e)
         # More entries than experts: the task grids (vLLM's form), per GEMM
         # (panels per task, tasks per expert, the busy tasks' table).
         self.tasks = None
@@ -502,6 +593,8 @@ class _Form:
                 table = z(e * (n // g), 3, dtype=torch.int32)
                 self.tasks.append((g, n // g, table))
                 self.bytes += 4 * table.numel()
+        # (The entry grids and the task grids take other call arguments.)
+        assert not (self.slots and self.tasks is not None)
         self.calls = Prepared()
 
     def _groups(self, panel: int, n: int) -> int:
@@ -521,13 +614,48 @@ class _Form:
     def kernels(self, moe: PrepackedMoE) -> tuple[tuple, ...]:
         """``(kernel, bound arguments)`` of the kernels, in call order; their
         varying arguments come first: the flat ids, (the task tables: none,)
-        x's pairs, none, and (ids, weights, out)."""
+        x's pairs (and the flat ids for the entry grids), none (the flat ids),
+        and (ids, weights, out)."""
         e, h, i = self.experts, moe.hidden, moe.inter
         sort = _kernel(_moe_sort_one if self.sort_one else _moe_sort)
         out = []
         out.append(
             (sort, (self.lst, self.rank, self.cnt, self.ntile, self.tm, self.nt))
         )
+        if self.slots:
+            for fn, panel, pairs, weights, args in (
+                (
+                    _moe_up_slots,
+                    _PANEL_UP,
+                    h // 2,
+                    2,
+                    (
+                        self.lst3,
+                        moe.wg,
+                        moe.wu,
+                        moe.bg,
+                        moe.bu,
+                        self.rank,
+                        self.ntile,
+                        self.hs_up,
+                        self.k,
+                        moe.act,
+                    ),
+                ),
+                (
+                    _moe_down_slots,
+                    moe.p_down,
+                    i // 2,
+                    1,
+                    (self.hs5, moe.w2, moe.b2, self.rank, self.ntile, self.ys_down),
+                ),
+            ):
+                chunk = _pairs_chunk(pairs, panel, weights, self.tm, False)
+                out.append((_kernel(fn, chunk), args))
+            out.append(
+                (_kernel(_moe_combine), (self.ys2, self.rank, self.cap, self.bh_out))
+            )
+            return tuple(out)
         for _, per, table in self.tasks or ():
             out.append((_kernel(_moe_task_table), (self.ntile, table, per)))
         for up, busy, grouped, panel, n, pairs, weights, args, at in (
@@ -781,7 +909,11 @@ class PrepackedMoE:
         flat = tid.view(-1)
         with self._lock:
             form = self._form(t, k)
-            varying = ((flat,), (x.view(t, h // 2, 2),), (), (tid, tw, dst))
+            varying = (
+                ((flat,), (x.view(t, h // 2, 2), flat), (flat,), (tid, tw, dst))
+                if form.slots
+                else ((flat,), (x.view(t, h // 2, 2),), (), (tid, tw, dst))
+            )
             if form.tasks is not None:
                 varying = (varying[0], (), (), *varying[1:])  # (the task tables)
             entries = [form.calls.get(n) for n in range(len(varying))]

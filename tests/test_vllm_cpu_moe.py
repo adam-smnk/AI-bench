@@ -159,6 +159,7 @@ def test_expert_groups_for_fewer_entries_than_experts(t, monkeypatch):
     from helion_mlir_cpu_utils import vllm_moe as M
 
     monkeypatch.setattr(M, "omp_threads", lambda: 64)
+    monkeypatch.setattr(M, "_SLOT_GRID", False)
     moe, x, tw, tid, out = _run(t, 64, 1024, 512, 4)
     assert moe._forms[(t, 4)]._groups(M._PANEL_UP, moe.inter) > 1
     monkeypatch.setattr(M._Form, "_groups", lambda self, panel, n: 1)
@@ -182,6 +183,51 @@ def _skewed(t, e, k, kind, seed=3, s=1.5):
         tid = torch.cat([torch.zeros((t, 1), dtype=torch.long), rest], 1)
     tw = torch.softmax(torch.randn((t, k), generator=g), -1)
     return tw.contiguous(), tid.to(torch.int32).contiguous()
+
+
+def test_entry_grids_rule():
+    """The (panel, entry) grids up to one entry per eight experts."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    assert M._slot_grid(16, 128) and M._slot_grid(8, 64)
+    assert not M._slot_grid(32, 128) and not M._slot_grid(12, 64)
+
+
+@kernel_test
+@pytest.mark.parametrize(
+    ("t", "kind", "act", "bias", "forced"),
+    [
+        (1, "uniform", "gelu_tanh", False, False),
+        (2, "zipf", "silu", True, False),
+        (2, "hot", "gelu_tanh", False, False),
+        (16, "zipf", "silu", False, True),
+        (16, "hot", "gelu_tanh", True, True),
+    ],
+)
+def test_entry_grids_equal_the_expert_groups(t, kind, act, bias, forced, monkeypatch):
+    """Few entries (4 or 8 of 64 experts, top-4) take the (panel, entry)
+    grids; right against f64 and equal to the (panel, group) grids of 64
+    threads bit for bit, for uniform, skewed and one-hot-expert routings.
+    At 16 tokens (taken by force) experts have several entries."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    e, h, i, k = 64, 1024, 512, 4
+    monkeypatch.setattr(M, "omp_threads", lambda: 64)
+    if forced:
+        monkeypatch.setattr(M, "_slot_grid", lambda entries, experts: True)
+    if kind == "uniform":
+        tw, tid = _routing(t, e, k)
+    else:
+        tw, tid = _skewed(t, e, k, kind)
+    moe, x, tw, tid, out = _run(t, e, h, i, k, act=act, bias=bias, tw=tw, tid=tid)
+    assert moe._forms[(t, k)].slots
+    monkeypatch.setattr(M, "_SLOT_GRID", False)
+    groups = M.PrepackedMoE(*_weights(e, h, i, bias), act=act)
+    out2 = torch.empty_like(out)
+    groups(out2, x, tw, tid)
+    form = groups._forms[(t, k)]
+    assert not form.slots and form._groups(M._PANEL_UP, groups.inter) > 0
+    assert torch.equal(out, out2)
 
 
 def _task_grids_against_groups(moe, groups, x, tw, tid, monkeypatch):
@@ -457,17 +503,20 @@ def test_experts_refuse_ids_outside_and_no_tokens():
 
 
 @kernel_test
-def test_repeated_ids_in_a_row_stay_inside_the_buffers():
+@pytest.mark.parametrize(("e", "t"), [(8, 3), (64, 1)])
+def test_repeated_ids_in_a_row_stay_inside_the_buffers(e, t):
     """Repeated ids aren't allowed (vLLM's op doesn't check them either); a
-    call with them runs without writing or reading outside the buffers."""
+    call with them runs without writing or reading outside the buffers, on
+    the expert groups' grids (8 experts) and on the entry grids (64)."""
     from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
 
-    moe = PrepackedMoE(*_weights(8, 64, 32, False))
-    x = torch.randn((3, 64)).to(torch.bfloat16)
+    moe = PrepackedMoE(*_weights(e, 64, 32, False))
+    x = torch.randn((t, 64)).to(torch.bfloat16)
     out = torch.empty_like(x)
-    tid = torch.full((3, 4), 7, dtype=torch.int32)
-    moe(out, x, torch.ones((3, 4)), tid)
+    tid = torch.full((t, 4), 7, dtype=torch.int32)
+    moe(out, x, torch.ones((t, 4)), tid)
     assert out.isfinite().all()
+    assert moe._forms[(t, 4)].slots is (e == 64)
 
 
 @kernel_test
