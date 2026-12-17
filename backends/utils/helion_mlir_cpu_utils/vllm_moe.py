@@ -1,34 +1,47 @@
 """Fused MoE experts in bf16 (vLLM's ``cpu_fused_moe``) and the MoE router.
 
-The experts run as four kernels, each a prepared native call
-(:mod:`.vllm_prepared`) over buffers of the token count:
+The experts run as four kernels (six above E entries), each a prepared
+native call (:mod:`.vllm_prepared`) over buffers of the token count:
 
 1. :func:`_moe_sort`, a counting sort of the flat top-k ids, one expert per
    grid iteration and no atomics: ``lst[e, :cnt[e]]`` holds the expert's
    entries (``t * k + j``) in order, ``rank[e, f]`` the place of entry ``f``
    in its expert's list, ``ntile[e]`` the expert's row tiles (few entries:
    :func:`_moe_sort_one`, all experts in one iteration);
-2. :func:`_moe_up`, per expert and gate/up panel, the expert's row tiles of
-   ``x``, gathered through ``lst``, times the gate and up weights (AMX, VNNI
-   panels packed at load), the activation, rounded to bf16 into ``hs``
-   (``[E, cap, I]``, ``cap`` = the token count rounded up to whole row tiles:
-   an expert has at most one entry per token; ``hs`` and ``ys`` are views of
-   storage the token counts share);
-   for fewer entries than experts, :func:`_moe_up_grouped`, a grid over
-   panels and expert groups;
-3. :func:`_moe_down`, the same with the down weight, f32 into ``ys``;
+2. the up GEMM: an expert's row tiles of ``x``, gathered through ``lst``,
+   times the gate and up weights (AMX, VNNI panels packed at load), the
+   activation, rounded to bf16 into ``hs`` (``[E, cap, I]``, ``cap`` = the
+   token count rounded up to whole row tiles: an expert has at most one
+   entry per token; ``hs`` and ``ys`` are views of storage that every
+   handle and token count shares);
+3. the down GEMM, the same with the down weight, f32 into ``ys``;
 4. :func:`_moe_combine`, per token: the top-k weighted sum of its rows of
    ``ys``, read at ``rank[tid[t, j], t * k + j]``.
+
+The GEMMs' grids depend on the entries (T * k) per expert:
+
+- up to one per expert: a cell per (panel, expert group),
+  :func:`_moe_up_grouped`;
+- more: vLLM's tasks (an expert and a group of panels), only those with
+  work, heaviest first, in a table that :func:`_moe_task_table` (a
+  one-thread kernel after the sort) fills, :func:`_moe_up_busy`; each
+  thread starts on its own share of them, and threads that run out take
+  tasks from the others, so that a router's uneven loads don't leave
+  threads idle.
 
 Grouping tokens per expert needs no atomics: each expert's iteration of the
 sort scans all T * k ids, a small part of a call even at 512 experts and
 2048 tokens.
 
-Every buffer a kernel writes has a dim indexed by each grid index (the
-expert, the panel, the token), so the grids run in parallel. The loops over
-an expert's row tiles have the bounds the sort wrote: experts without tokens
-do nothing and only the last tile of an expert has rows beyond its count,
-whose results nobody reads.
+The grids run in parallel without atomics because no two iterations write
+the same element: the sort's and the weighted sum's buffers and the expert
+groups' outputs have a dim indexed by each grid index (the expert, the
+token, the panel and group); the task table holds each (expert, task) at
+most once, and a task writes only its expert's rows of its own panels. The
+down GEMM reads ``hs`` in a call of its own, after the up GEMM's call has
+written it. The loops over an expert's row tiles have the bounds the sort
+wrote: experts without tokens do nothing and only the last tile of an
+expert has rows beyond its count, whose results nobody reads.
 """
 
 from __future__ import annotations
@@ -121,66 +134,6 @@ def _act(g: Tensor, u: Tensor, act: str) -> Tensor:
     return (u + 1.0) * (g * torch.sigmoid(g * 1.702))
 
 
-def _moe_up(
-    x3: Tensor,
-    lst3: Tensor,
-    wg: Tensor,
-    wu: Tensor,
-    bg: Tensor | None,
-    bu: Tensor | None,
-    ntile: Tensor,
-    hs: Tensor,
-    k: hl.constexpr,
-    act: hl.constexpr,
-) -> None:
-    """``x3`` ``[T, H/2, 2]``; ``lst3`` ``[E, NT', TM]`` (the sort's lists,
-    NT' >= NT; rows past an expert's count hold earlier entries, valid rows
-    whose results nobody reads); ``wg``/``wu`` ``[E, I/P, H/2, P, 2]``; ``bg``/``bu`` f32
-    ``[E, I/P, P]``; ``hs`` ``[E, NT, TM, I/P, P]``. The rows are read from
-    ``x`` in place: no gather kernel before this one writes rows that other
-    cores then read."""
-    n_exp, _, tm = lst3.shape
-    _, pairs, _ = x3.shape
-    _, panels, _, panel, _ = wg.shape
-    for te, tp in hl.tile([n_exp, panels], block_size=[1, 1]):
-        e = te.begin
-        for i in hl.grid(ntile[e]):
-            rows = lst3[e, i, :] // k
-            ag = hl.zeros([tm, tp, panel], dtype=torch.float32)
-            au = hl.zeros([tm, tp, panel], dtype=torch.float32)
-            for tk in hl.tile(pairs):
-                a = x3[rows, tk, :]
-                ag = ag + torch.einsum("mcv,bcnv->mbn", a, wg[e, tp, tk, :, :])
-                au = au + torch.einsum("mcv,bcnv->mbn", a, wu[e, tp, tk, :, :])
-            # The bias's broadcast dim is spelled out: with tm equal to the
-            # panel, Helion's Triton code otherwise adds it along the rows.
-            if bg is not None:
-                ag = ag + bg[e, tp, :][None, :, :]
-            if bu is not None:
-                au = au + bu[e, tp, :][None, :, :]
-            hs[e, i, :, tp, :] = _act(ag, au, act).to(hs.dtype)
-
-
-def _moe_down(
-    hs5: Tensor, w2: Tensor, b2: Tensor | None, ntile: Tensor, ys: Tensor
-) -> None:
-    """``hs5`` ``[E, NT, TM, I/2, 2]``; ``w2`` ``[E, H/P, I/2, P, 2]``; ``b2``
-    f32 ``[E, H/P, P]``; ``ys`` f32 ``[E, NT, TM, H/P, P]``."""
-    n_exp, _, tm, pairs, _ = hs5.shape
-    _, panels, _, panel, _ = w2.shape
-    for te, tp in hl.tile([n_exp, panels], block_size=[1, 1]):
-        e = te.begin
-        for i in hl.grid(ntile[e]):
-            acc = hl.zeros([tm, tp, panel], dtype=torch.float32)
-            for tk in hl.tile(pairs):
-                acc = acc + torch.einsum(
-                    "mcv,bcnv->mbn", hs5[e, i, :, tk, :], w2[e, tp, tk, :, :]
-                )
-            if b2 is not None:
-                acc = acc + b2[e, tp, :][None, :, :]
-            ys[e, i, :, tp, :] = acc
-
-
 def _moe_up_grouped(
     x3: Tensor,
     lst3: Tensor,
@@ -193,11 +146,20 @@ def _moe_up_grouped(
     k: hl.constexpr,
     act: hl.constexpr,
 ) -> None:
-    """:func:`_moe_up` with a grid over (panel, expert group ``g``), the
-    experts ``j * G + g`` in sequence in each iteration: for fewer entries
-    than experts, where most experts have none and the (expert, panel)
-    grid's blocks of cells leave threads idle. ``hs6`` is ``hs`` viewed as
-    ``[E/G, G, NT, TM, I/P, P]``, so the group indexes it."""
+    """Per gate/up panel and expert group ``g`` (of G), for the experts ``j *
+    G + g`` in sequence: the expert's row tiles of ``x``, gathered through
+    its list, times its gate and up panels, the activation, rounded to bf16
+    into ``hs6``. For fewer entries than experts, where most experts have
+    none and a grid of one cell per (expert, panel) would leave threads idle
+    in blocks of cells without work.
+
+    ``x3`` ``[T, H/2, 2]``; ``lst3`` ``[E, NT', TM]`` (the sort's lists,
+    NT' >= NT; rows past an expert's count hold earlier entries, valid rows
+    whose results nobody reads); ``wg``/``wu`` ``[E, I/P, H/2, P, 2]``;
+    ``bg``/``bu`` f32 ``[E, I/P, P]``; ``hs6`` is ``hs`` ``[E, NT, TM, I/P,
+    P]`` viewed as ``[E/G, G, NT, TM, I/P, P]``, so the group indexes it.
+    The rows are read from ``x`` in place: no gather kernel before this one
+    writes rows that other cores then read."""
     n_exp, _, tm = lst3.shape
     _, pairs, _ = x3.shape
     _, panels, _, panel, _ = wg.shape
@@ -214,6 +176,8 @@ def _moe_up_grouped(
                     a = x3[rows, tk, :]
                     ag = ag + torch.einsum("mcv,bcnv->mbn", a, wg[e, tp, tk, :, :])
                     au = au + torch.einsum("mcv,bcnv->mbn", a, wu[e, tp, tk, :, :])
+                # The bias's broadcast dim is spelled out: with tm equal to the
+                # panel, Helion's Triton code otherwise adds it along the rows.
                 if bg is not None:
                     ag = ag + bg[e, tp, :][None, :, :]
                 if bu is not None:
@@ -224,8 +188,10 @@ def _moe_up_grouped(
 def _moe_down_grouped(
     hs5: Tensor, w2: Tensor, b2: Tensor | None, ntile: Tensor, ys6: Tensor
 ) -> None:
-    """:func:`_moe_down` with the grid of :func:`_moe_up_grouped`; ``ys6``
-    is ``ys`` viewed as ``[E/G, G, NT, TM, H/P, P]``."""
+    """The down GEMM on the grid of :func:`_moe_up_grouped`: ``hs5`` ``[E,
+    NT, TM, I/2, 2]``; ``w2`` ``[E, H/P, I/2, P, 2]``; ``b2`` f32 ``[E, H/P,
+    P]``; ``ys6`` is ``ys`` (f32 ``[E, NT, TM, H/P, P]``) viewed as ``[E/G,
+    G, NT, TM, H/P, P]``."""
     n_exp, _, tm, pairs, _ = hs5.shape
     _, panels, _, panel, _ = w2.shape
     n_j, n_g = ys6.size(0), ys6.size(1)
@@ -242,6 +208,106 @@ def _moe_down_grouped(
                 if b2 is not None:
                     acc = acc + b2[e, tp, :][None, :, :]
                 ys6[j, g, i, :, tp, :] = acc
+
+
+def _moe_task_table(ntile: Tensor, tasks: Tensor, per: hl.constexpr) -> None:
+    """The table of the tasks with work for :func:`_moe_up_busy` and
+    :func:`_moe_down_busy`, in one iteration of one thread: ``tasks`` ``[E *
+    W, 3]``, slot ``s`` ``= (e, u, tiles)`` for the expert's ``per`` (W)
+    tasks, the experts by their row tiles, most first (a counting sort over
+    the tile counts), then empty slots (no tiles)."""
+    n_exp = ntile.size(0)
+    for _ in hl.grid(1):
+        for s0 in hl.grid(tasks.size(0)):
+            tasks[s0, 2] = 0
+        top = hl.zeros([], dtype=torch.int32)
+        for e0 in hl.grid(n_exp):
+            top = torch.where(ntile[e0] > top, ntile[e0], top)
+        n = hl.zeros([], dtype=torch.int32)
+        for r in hl.grid(top):
+            v = top - r
+            for e in hl.grid(n_exp):
+                if ntile[e] == v:
+                    for u in hl.grid(per):
+                        tasks[n, 0] = e
+                        tasks[n, 1] = u
+                        tasks[n, 2] = v
+                        n = n + 1
+
+
+def _moe_up_busy(
+    x3: Tensor,
+    lst3: Tensor,
+    wg: Tensor,
+    wu: Tensor,
+    bg: Tensor | None,
+    bu: Tensor | None,
+    tasks: Tensor,
+    hs: Tensor,
+    k: hl.constexpr,
+    act: hl.constexpr,
+    group: hl.constexpr,
+) -> None:
+    """:func:`_moe_up_grouped` over a 1-D grid of tasks, vLLM's form: task
+    ``(e, u, tiles)`` of the table of :func:`_moe_task_table` is expert
+    ``e``'s ``group`` neighbouring panels ``u`` over all of its row tiles,
+    each tile's rows shared by the group's panels. The table holds the tasks
+    with work, heaviest first; with the dynamic schedule each thread starts
+    on its own tasks and threads that run out take tasks from the others, so
+    that a router's uneven loads don't leave threads idle. Empty slots do
+    nothing."""
+    n_slots = tasks.size(0)
+    _, _, tm = lst3.shape
+    _, pairs, _ = x3.shape
+    _, _, _, panel, _ = wg.shape
+    for ts in hl.tile(n_slots, block_size=1):
+        s = ts.begin
+        for e in hl.grid(tasks[s, 0], tasks[s, 0] + 1):
+            for u in hl.grid(tasks[s, 1], tasks[s, 1] + 1):
+                for i in hl.grid(tasks[s, 2]):
+                    rows = lst3[e, i, :] // k
+                    for q in hl.grid(group):
+                        p = u * group + q
+                        ag = hl.zeros([tm, panel], dtype=torch.float32)
+                        au = hl.zeros([tm, panel], dtype=torch.float32)
+                        for tk in hl.tile(pairs):
+                            a = x3[rows, tk, :]
+                            ag = ag + torch.einsum("mcv,cnv->mn", a, wg[e, p, tk, :, :])
+                            au = au + torch.einsum("mcv,cnv->mn", a, wu[e, p, tk, :, :])
+                        if bg is not None:
+                            ag = ag + bg[e, p, :][None, :]
+                        if bu is not None:
+                            au = au + bu[e, p, :][None, :]
+                        hs[e, i, :, p, :] = _act(ag, au, act).to(hs.dtype)
+
+
+def _moe_down_busy(
+    hs5: Tensor,
+    w2: Tensor,
+    b2: Tensor | None,
+    tasks: Tensor,
+    ys: Tensor,
+    group: hl.constexpr,
+) -> None:
+    """The down GEMM over the tasks of :func:`_moe_up_busy`."""
+    n_slots = tasks.size(0)
+    _, _, tm, pairs, _ = hs5.shape
+    _, _, _, panel, _ = w2.shape
+    for ts in hl.tile(n_slots, block_size=1):
+        s = ts.begin
+        for e in hl.grid(tasks[s, 0], tasks[s, 0] + 1):
+            for u in hl.grid(tasks[s, 1], tasks[s, 1] + 1):
+                for i in hl.grid(tasks[s, 2]):
+                    for q in hl.grid(group):
+                        p = u * group + q
+                        acc = hl.zeros([tm, panel], dtype=torch.float32)
+                        for tk in hl.tile(pairs):
+                            acc = acc + torch.einsum(
+                                "mcv,cnv->mn", hs5[e, i, :, tk, :], w2[e, p, tk, :, :]
+                            )
+                        if b2 is not None:
+                            acc = acc + b2[e, p, :][None, :]
+                        ys[e, i, :, p, :] = acc
 
 
 def _moe_combine(
@@ -269,14 +335,23 @@ def _moe_combine(
         out[t, th] = acc.to(out.dtype)
 
 
-def _kernel(fn: object, *block_sizes: int, static_shapes: bool = True) -> helion.Kernel:
+def _kernel(
+    fn: object,
+    *block_sizes: int,
+    static_shapes: bool = True,
+    schedule: str = "static",
+) -> helion.Kernel:
+    """``schedule``: how the grid's iterations go to the threads (the
+    backend's CPU config key; ``static``, the default, gives each thread
+    one contiguous share)."""
+    extra = {} if schedule == "static" else {"cpu_grid_schedule": schedule}
     return constant(
-        ("vllm_moe", fn, block_sizes, static_shapes),
+        ("vllm_moe", fn, block_sizes, static_shapes, schedule),
         lambda: helion.kernel(
             fn,
             backend="mlir",
             static_shapes=static_shapes,
-            config=helion.Config(block_sizes=list(block_sizes)),
+            config=helion.Config(block_sizes=list(block_sizes), **extra),
         ),
     )
 
@@ -332,6 +407,24 @@ def _pairs_chunk(
     )
 
 
+# L2 per core of SPR/EMR.
+_L2_BYTES = 2 << 20
+
+
+def _task_group(
+    panels: int, panel: int, weights: int, k_dim: int, tm: int, topk: int
+) -> int:
+    """Panels per task of the task grids, as vLLM sizes its tasks: about
+    threads / top-k tasks per expert (a token's k experts then spread over
+    all threads), at most as many panels as fit the L2 next to one row tile
+    (``weights`` bf16 panels of ``panel`` columns and K ``k_dim``); the
+    largest divisor of the panels not above that, so every task is whole."""
+    want = panels // max(1, omp_threads() // topk)
+    fit = (_L2_BYTES - 2 * tm * k_dim) // (2 * weights * panel * k_dim)
+    most = max(1, min(want, fit))
+    return next(g for g in range(most, 0, -1) if panels % g == 0)
+
+
 # Cells per thread the grouped grid aims at: experts with entries are few and
 # their tiles uneven, so several cells per thread let the static schedule
 # even them out.
@@ -354,9 +447,10 @@ def _pad_rows(w: Tensor, rows: int) -> Tensor:
 
 
 class _Form:
-    """What the calls of one ``(T, k)`` share: the sort's buffers, views of the
-    handle's expert storage (``hs``, ``ys``) and the four kernels' prepared
-    calls, made by the first call (under the handle's lock, as every call)."""
+    """What a handle's calls of one ``(T, k)`` share: the sort's buffers (and
+    the task tables), views of the expert storage that every handle shares
+    (``hs``, ``ys``) and the kernels' prepared calls, made by the first call
+    (under the lock every handle shares, as every call)."""
 
     def __init__(self, moe: PrepackedMoE, tokens: int, topk: int) -> None:
         e, h, i = moe.experts, moe.hidden, moe.inter
@@ -382,6 +476,7 @@ class _Form:
         self.ntile = z(e, dtype=torch.int32)
         self.bytes = 4 * (self.lst.numel() + self.rank.numel())
         hs, ys = moe._storage(e * cap * i, e * cap * h)
+        self.generation = _SCRATCH[2]
         self.hs = hs.view(e, cap, i)
         self.ys = ys.view(e, cap, h)
         self.ys2 = self.ys.view(e * cap, h)
@@ -394,16 +489,26 @@ class _Form:
         self.bh_out = h if tokens * h <= _SMALL_PREP else self.bh
         # Few entries: one thread scans E * T * k entries, no parallel region.
         self.sort_one = e * tokens * topk <= _SMALL_SORT
+        # More entries than experts: the task grids (vLLM's form), per GEMM
+        # (panels per task, tasks per expert, the busy tasks' table).
+        self.tasks = None
+        if _TASK_GRID and self.entries > e:
+            self.tasks = []
+            for n, panel, weights, k_dim in (
+                (i // _PANEL_UP, _PANEL_UP, 2, h),
+                (h // moe.p_down, moe.p_down, 1, i),
+            ):
+                g = _task_group(n, panel, weights, k_dim, tm, topk)
+                table = z(e * (n // g), 3, dtype=torch.int32)
+                self.tasks.append((g, n // g, table))
+                self.bytes += 4 * table.numel()
         self.calls = Prepared()
 
     def _groups(self, panel: int, n: int) -> int:
-        """Expert groups of the (panel, group) grid for fewer entries than
-        experts, else 0 (the (expert, panel) grid): the power of two dividing E
-        that brings panels x groups nearest to ``_CELLS_PER_THREAD`` cells per
-        thread."""
+        """Expert groups of the (panel, group) grid: the power of two dividing
+        E that brings panels x groups nearest to ``_CELLS_PER_THREAD`` cells
+        per thread."""
         e = self.experts
-        if self.entries > e:
-            return 0
         panels, aim = n // panel, _CELLS_PER_THREAD * omp_threads()
         best = 0
         for g in (1, 2, 4, 8, 16, 32, 64):
@@ -414,18 +519,21 @@ class _Form:
         return best
 
     def kernels(self, moe: PrepackedMoE) -> tuple[tuple, ...]:
-        """``(kernel, bound arguments)`` of the four kernels, in call order;
-        their varying arguments come first: the flat ids, x's pairs, none, and
-        (ids, weights, out)."""
+        """``(kernel, bound arguments)`` of the kernels, in call order; their
+        varying arguments come first: the flat ids, (the task tables: none,)
+        x's pairs, none, and (ids, weights, out)."""
         e, h, i = self.experts, moe.hidden, moe.inter
         sort = _kernel(_moe_sort_one if self.sort_one else _moe_sort)
         out = []
         out.append(
             (sort, (self.lst, self.rank, self.cnt, self.ntile, self.tm, self.nt))
         )
-        for plain, grouped, panel, n, pairs, weights, args, at in (
+        for _, per, table in self.tasks or ():
+            out.append((_kernel(_moe_task_table), (self.ntile, table, per)))
+        for up, busy, grouped, panel, n, pairs, weights, args, at in (
             (
-                _moe_up,
+                True,
+                _moe_up_busy,
                 _moe_up_grouped,
                 _PANEL_UP,
                 i,
@@ -445,7 +553,8 @@ class _Form:
                 6,
             ),
             (
-                _moe_down,
+                False,
+                _moe_down_busy,
                 _moe_down_grouped,
                 moe.p_down,
                 h,
@@ -458,15 +567,37 @@ class _Form:
             chunk = _pairs_chunk(
                 pairs, panel, weights, self.tm, self.entries >= omp_threads()
             )
+            if self.tasks is not None:
+                g, _, table = self.tasks[0 if up else 1]
+                args[at - 1] = table
+                out.append((_kernel(busy, chunk, schedule=_TASK_SCHEDULE), (*args, g)))
+                continue
             g = self._groups(panel, n)
-            if g:
-                # The grouped kernel indexes the output by groups.
-                args[at] = args[at].view(e // g, g, *args[at].shape[1:])
-            out.append((_kernel(grouped if g else plain, chunk), tuple(args)))
+            # The grouped kernel indexes the output by groups.
+            args[at] = args[at].view(e // g, g, *args[at].shape[1:])
+            out.append((_kernel(grouped, chunk), tuple(args)))
         out.append(
             (_kernel(_moe_combine), (self.ys2, self.rank, self.cap, self.bh_out))
         )
         return tuple(out)
+
+
+# The task grids for more entries than experts (False: the expert groups'
+# grids there too), and their grids' schedule: each thread starts on its own
+# tasks, and threads that run out take tasks from the others.
+_TASK_GRID = True
+_TASK_SCHEDULE = "dynamic"
+
+
+# The expert buffers hs and ys shared by every handle, and the
+# storage's generation (see PrepackedMoE._storage); one lock serializes the
+# handles' calls, which share them.
+_SCRATCH: list = [
+    torch.empty(0, dtype=torch.bfloat16),
+    torch.empty(0, dtype=torch.float32),
+    0,
+]
+_SCRATCH_LOCK = threading.Lock()
 
 
 # Bytes of the sort buffers that forms of past token counts keep; beyond it
@@ -492,12 +623,13 @@ class PrepackedMoE:
     ``x`` ``[T, H]`` bf16, ``topk_weights`` ``[T, k]`` f32, ``topk_ids``
     ``[T, k]`` int32 with ids in ``[0, E)`` (checked), distinct per row (not
     checked: vLLM's op doesn't either; repeated ids stay inside the
-    buffers), ``out`` ``[T, H]`` bf16. Calls on one handle are serialized:
-    they share its buffers. Memory: the expert buffers ``hs`` ``[E, cap, I]``
-    bf16 and ``ys`` ``[E, cap, H]`` f32 (``cap`` about T) of the largest T
-    seen, shared by every T (not zeroed: only the tiles of experts with
-    entries are touched), plus per ``(T, k)`` the sort's buffers (about
-    ``8 E T k`` bytes), kept up to ``_FORM_BYTES`` for recent ``(T, k)``.
+    buffers), ``out`` ``[T, H]`` bf16. Calls are serialized across all
+    handles: they share the expert buffers. Memory: the expert buffers
+    ``hs`` ``[E, cap, I]`` bf16 and ``ys`` ``[E, cap, H]`` f32 (``cap`` about
+    T) of the largest call seen by any handle, shared by every handle and T
+    (not zeroed: only the tiles of experts with entries are touched), plus
+    per handle and ``(T, k)`` the sort's buffers (about ``8 E T k`` bytes),
+    kept up to ``_FORM_BYTES`` for recent ``(T, k)``.
     """
 
     def __init__(
@@ -566,31 +698,45 @@ class PrepackedMoE:
                     w2_bias.detach().float().reshape(e, -1, self.p_down).contiguous()
                 )
         self._forms: OrderedDict[tuple[int, int], _Form] = OrderedDict()
-        self._hs = torch.empty(0, dtype=torch.bfloat16)
-        self._ys = torch.empty(0, dtype=torch.float32)
-        self._lock = threading.Lock()
+        # The storage generation of the forms (see _form).
+        self._generation = _SCRATCH[2]
+        # The expert storage and the lock are the module's, shared by every
+        # handle: a model's MoE layers run one after another, so one set of
+        # expert buffers serves them all.
+        self._lock = _SCRATCH_LOCK
 
     def _storage(self, hs_elements: int, ys_elements: int) -> tuple[Tensor, Tensor]:
-        """The expert storage, grown to these sizes if needed (dropping the
-        forms, whose views keep the old storage)."""
-        if self._hs.numel() < hs_elements or self._ys.numel() < ys_elements:
+        """Views of these sizes of the shared expert storage, grown if needed
+        to the larger of each buffer's old and new size (a new generation:
+        forms of every handle made on the old one are made again at their
+        next call; their views keep the old storage until then)."""
+        if _SCRATCH[0].numel() < hs_elements or _SCRATCH[1].numel() < ys_elements:
+            hs_total = max(hs_elements, _SCRATCH[0].numel())
+            ys_total = max(ys_elements, _SCRATCH[1].numel())
             self._forms.clear()
-            self._hs = self._ys = None
+            _SCRATCH[0] = _SCRATCH[1] = None
             # Not zeroed: only the row tiles of experts with entries are
             # written and read, so pages of the others are never touched.
-            self._hs = torch.empty(hs_elements, dtype=torch.bfloat16)
-            self._ys = torch.empty(ys_elements, dtype=torch.float32)
-        return self._hs[:hs_elements], self._ys[:ys_elements]
+            _SCRATCH[0] = torch.empty(hs_total, dtype=torch.bfloat16)
+            _SCRATCH[1] = torch.empty(ys_total, dtype=torch.float32)
+            _SCRATCH[2] += 1
+        return _SCRATCH[0][:hs_elements], _SCRATCH[1][:ys_elements]
 
     def _form(self, tokens: int, topk: int) -> _Form:
         """The form of ``(tokens, topk)`` (call under ``_lock``)."""
         key = (tokens, topk)
+        if self._generation != _SCRATCH[2]:
+            # Another handle grew the storage: every form holds views of the
+            # old one, so all of them go (and the old storage with them).
+            self._forms.clear()
+            self._generation = _SCRATCH[2]
         form = self._forms.get(key)
         if form is not None:
             self._forms.move_to_end(key)
             return form
         with torch.inference_mode(False):
             form = _Form(self, tokens, topk)
+        self._generation = form.generation  # (the form may have grown it)
         self._forms[key] = form
         kept = sum(f.bytes for f in self._forms.values())
         while kept > _FORM_BYTES and len(self._forms) > 1:
@@ -632,11 +778,14 @@ class PrepackedMoE:
         x = x if x.stride() == (h, 1) else as_dense(x)
         tw = topk_weights if topk_weights.stride() == dense else as_dense(topk_weights)
         dst = out if out.is_contiguous() else torch.empty_like(x)
-        varying = ((tid.view(-1),), (x.view(t, h // 2, 2),), (), (tid, tw, dst))
+        flat = tid.view(-1)
         with self._lock:
             form = self._form(t, k)
-            entries = [form.calls.get(n) for n in range(4)]
-            if entries[3] is None:  # the first call records the native calls
+            varying = ((flat,), (x.view(t, h // 2, 2),), (), (tid, tw, dst))
+            if form.tasks is not None:
+                varying = (varying[0], (), (), *varying[1:])  # (the task tables)
+            entries = [form.calls.get(n) for n in range(len(varying))]
+            if entries[-1] is None:  # the first call records the native calls
                 for n, (kernel, bound) in enumerate(form.kernels(self)):
                     form.calls.run(n, kernel, varying[n], bound)
             else:
@@ -726,23 +875,43 @@ class MoERouter:
     def __init__(self, gate: Tensor, top_k: int, routing: str = "renormalize") -> None:
         from .linear import PrepackedLinear
 
+        require(gate.dim() == 2, "MoERouter", "gate must be [E, H]")
+        experts, hidden = map(int, gate.shape)
+        self._init(experts, hidden, top_k, routing, None)
+        self.gate = PrepackedLinear(gate)
+
+    @classmethod
+    def without_gate(
+        cls, experts: int, top_k: int, routing: str = "renormalize"
+    ) -> MoERouter:
+        """The router's top-k alone, for logits the caller computes
+        (:meth:`topk`; calling the router needs a gate)."""
+        router = cls.__new__(cls)
+        router._init(experts, None, top_k, routing, None)
+        return router
+
+    def _init(
+        self,
+        experts: int,
+        hidden: int | None,
+        top_k: int,
+        routing: str,
+        gate: object | None,
+    ) -> None:
+        """What both constructors set, checked (``gate``: the packed gate or
+        None)."""
         op = "MoERouter"
         require(
             routing in ROUTINGS,
             op,
             f"routing must be one of {ROUTINGS}, got {routing!r}",
         )
-        require(
-            gate.dim() == 2 and 1 <= top_k <= int(gate.shape[0]),
-            op,
-            "gate must be [E, H] and 1 <= top_k <= E",
-        )
-        self.experts, self.hidden = map(int, gate.shape)
-        self.top_k, self.routing = top_k, routing
-        self.gate = PrepackedLinear(gate)
-        e = self.experts
+        require(1 <= top_k <= experts, op, "gate must be [E, H] and 1 <= top_k <= E")
+        self.experts, self.hidden = experts, hidden
+        self.top_k, self.routing, self.gate = top_k, routing, gate
         self.pos = constant(
-            ("vllm_moe-pos", e), lambda: torch.arange(e, dtype=torch.int32)
+            ("vllm_moe-pos", experts),
+            lambda: torch.arange(experts, dtype=torch.int32),
         )
 
     def topk(self, logits: Tensor) -> tuple[Tensor, Tensor]:
@@ -785,4 +954,5 @@ class MoERouter:
         return tw, tid
 
     def __call__(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        require(self.gate is not None, "MoERouter", "a router without a gate")
         return self.topk(self.gate(x))

@@ -153,18 +153,97 @@ def test_experts_without_tokens():
 @pytest.mark.parametrize("t", [1, 10])
 def test_expert_groups_for_fewer_entries_than_experts(t, monkeypatch):
     """Fewer entries than experts (4 or 40 of 64) take the (panel, group)
-    grid; it equals the (expert, panel) grid bit for bit. The grids are those
-    of 64 threads: with a few threads all experts are one group."""
+    grid; it equals the grid of one expert per group, the (panel, expert)
+    grid, bit for bit. The grids are those of 64 threads: with a few threads
+    all experts are one group."""
     from helion_mlir_cpu_utils import vllm_moe as M
 
     monkeypatch.setattr(M, "omp_threads", lambda: 64)
     moe, x, tw, tid, out = _run(t, 64, 1024, 512, 4)
     assert moe._forms[(t, 4)]._groups(M._PANEL_UP, moe.inter) > 1
-    monkeypatch.setattr(M._Form, "_groups", lambda self, panel, n: 0)
+    monkeypatch.setattr(M._Form, "_groups", lambda self, panel, n: 1)
     grid = M.PrepackedMoE(*_weights(64, 1024, 512, False))
     out2 = torch.empty_like(out)
     grid(out2, x, tw, tid)
     assert torch.equal(out, out2)
+
+
+def _skewed(t, e, k, kind, seed=3, s=1.5):
+    """Routing as a model's router gives it: ``zipf`` draws each token's k
+    experts with probabilities ~ 1 / rank^s over a shuffled order (s 0:
+    uniform); ``hot`` puts one expert in every token's first slot."""
+    g = torch.Generator().manual_seed(seed)
+    if kind == "zipf":
+        p = (torch.arange(e, dtype=torch.float64) + 1) ** -s
+        p = p[torch.randperm(e, generator=g)].float()
+        tid = torch.multinomial(p.expand(t, e), k, replacement=False, generator=g)
+    else:
+        rest = torch.rand((t, e - 1), generator=g).argsort(-1)[:, : k - 1] + 1
+        tid = torch.cat([torch.zeros((t, 1), dtype=torch.long), rest], 1)
+    tw = torch.softmax(torch.randn((t, k), generator=g), -1)
+    return tw.contiguous(), tid.to(torch.int32).contiguous()
+
+
+def _task_grids_against_groups(moe, groups, x, tw, tid, monkeypatch):
+    """``moe``'s output (task grids) and ``groups``' (the expert groups'
+    grids, ``_TASK_GRID`` off) for one routing."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    outs = []
+    for handle, on in ((moe, True), (groups, False)):
+        monkeypatch.setattr(M, "_TASK_GRID", on)
+        out = torch.empty_like(x)
+        handle(out, x, tw, tid)
+        outs.append(out)
+    t, k = tid.shape
+    assert moe._forms[(t, k)].tasks is not None
+    assert groups._forms[(t, k)].tasks is None
+    return outs
+
+
+@kernel_test
+@pytest.mark.parametrize("t", [100, 514, 1500, 2048])
+def test_uneven_routing_at_uneven_token_counts(t, monkeypatch):
+    """Skewed and one-hot-expert routings at uneven token counts (16
+    experts, top-4; the task grids for more entries than experts): right
+    against f64, and equal to the expert groups' grids bit for bit."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    e, h, i, k = 16, 128, 64, 4
+    w13, w2, _, _ = _weights(e, h, i, False)
+    x = (
+        torch.randn((t, h), generator=torch.Generator().manual_seed(2)) / (0.5 * h**0.5)
+    ).to(torch.bfloat16)
+    moe, groups = M.PrepackedMoE(w13, w2), M.PrepackedMoE(w13, w2)
+    for kind in ("zipf", "hot"):
+        tw, tid = _skewed(t, e, k, kind)
+        out, out2 = _task_grids_against_groups(moe, groups, x, tw, tid, monkeypatch)
+        _check(out, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
+        assert torch.equal(out, out2)
+
+
+@kernel_test
+@pytest.mark.parametrize("t", [16, 100, 514, 1500, 2048])
+def test_uneven_routing_and_task_grids(t, monkeypatch):
+    """The task grids (the table of the busy tasks, dynamic schedule) at
+    even, Zipf 1 and 1.5 and one-hot-expert routings and uneven token counts
+    (16 experts, top-8, tasks of several panels as with 16 threads): right
+    against f64, and equal to the expert groups' grids bit for bit."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(M, "omp_threads", lambda: 16)
+    e, h, i, k = 16, 256, 192, 8
+    w13, w2, _, _ = _weights(e, h, i, False)
+    x = (
+        torch.randn((t, h), generator=torch.Generator().manual_seed(2)) / (0.5 * h**0.5)
+    ).to(torch.bfloat16)
+    moe, groups = M.PrepackedMoE(w13, w2), M.PrepackedMoE(w13, w2)
+    for kind, s in (("zipf", 0.0), ("zipf", 1.0), ("zipf", 1.5), ("hot", 0.0)):
+        tw, tid = _skewed(t, e, k, kind, s=s)
+        out, out2 = _task_grids_against_groups(moe, groups, x, tw, tid, monkeypatch)
+        assert [g for g, _, _ in moe._forms[(t, k)].tasks] == [3, 2]
+        _check(out, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
+        assert torch.equal(out, out2)
 
 
 @kernel_test
@@ -430,26 +509,147 @@ def test_router_order_is_first_max_order(routing):
 
 @kernel_test
 def test_experts_buffers_shared_across_token_counts():
-    """Token counts share the expert storage (grown to the largest), and
-    calls after a growth or with a smaller count stay right."""
-    w13, w2, _, _ = _weights(8, 64, 64, False)
-    from helion_mlir_cpu_utils.vllm_moe import PrepackedMoE
+    """Token counts and handles share the expert storage (grown to the
+    largest call), and calls after a growth, with a smaller count or on
+    another handle stay right."""
+    from helion_mlir_cpu_utils import vllm_moe as M
 
-    moe = PrepackedMoE(w13, w2)
-    for t in (5, 40, 5, 3, 40):
+    w13, w2, _, _ = _weights(8, 64, 64, False)
+    w13b, w2b, _, _ = _weights(8, 64, 64, False, seed=5)
+    moe, other = M.PrepackedMoE(w13, w2), M.PrepackedMoE(w13b, w2b)
+    for t in (5, 40, 5, 3, 40, 300, 5):
         x = (torch.randn((t, 64), generator=torch.Generator().manual_seed(t)) / 4).to(
             torch.bfloat16
         )
         tw, tid = _routing(t, 8, 2, seed=t)
+        for h, a, b in ((moe, w13, w2), (other, w13b, w2b)):
+            out = torch.empty_like(x)
+            h(out, x, tw, tid)
+            _check(out, _ref64(x, a, b, None, None, tw, tid, "silu"))
+    storage = M._SCRATCH[0].untyped_storage().data_ptr()
+    assert all(
+        f.hs.untyped_storage().data_ptr() == storage
+        for h in (moe, other)
+        for f in h._forms.values()
+        if f.generation == M._SCRATCH[2]
+    )
+    # E x cap(300 tokens in 32-row tiles) x I at least
+    assert M._SCRATCH[0].numel() >= 8 * 320 * 64
+    assert moe._lock is other._lock
+
+
+@kernel_test
+def test_handles_of_other_sizes_grow_one_buffer(monkeypatch):
+    """Two handles of other I and H in one process (as Qwen3-30B's then
+    Gemma 4 26B's layers): the second call needs a larger ``hs`` but a
+    smaller ``ys`` than the first; each call gets views of its own sizes
+    and stays right."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(
+        M,
+        "_SCRATCH",
+        [torch.empty(0, dtype=torch.bfloat16), torch.empty(0, dtype=torch.float32), 0],
+    )
+    t, e, k = 5, 8, 2
+    tw, tid = _routing(t, e, k)
+    sizes = []
+    for h, i in ((128, 64), (64, 128)):  # (hs, ys): (E cap 64, E cap 128), then swapped
+        w13, w2, _, _ = _weights(e, h, i, False)
+        x = (torch.randn((t, h), generator=torch.Generator().manual_seed(2)) / 4).to(
+            torch.bfloat16
+        )
+        out = torch.empty_like(x)
+        M.PrepackedMoE(w13, w2)(out, x, tw, tid)
+        _check(out, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
+        sizes.append((M._SCRATCH[0].numel(), M._SCRATCH[1].numel()))
+    # The second call grew hs and kept the larger ys.
+    assert sizes == [(8 * 16 * 64, 8 * 16 * 128), (8 * 16 * 128, 8 * 16 * 128)]
+
+
+@kernel_test
+def test_a_growth_drops_every_form_of_the_old_storage(monkeypatch):
+    """Another handle grows the shared storage: the next call of the first
+    handle drops all its forms of the old storage, not only the called one's,
+    so the old storage isn't held by forms of other token counts."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    monkeypatch.setattr(
+        M,
+        "_SCRATCH",
+        [torch.empty(0, dtype=torch.bfloat16), torch.empty(0, dtype=torch.float32), 0],
+    )
+    e, k = 8, 2
+
+    def call(moe, t, h, w13, w2):
+        x = (torch.randn((t, h), generator=torch.Generator().manual_seed(t)) / 4).to(
+            torch.bfloat16
+        )
+        tw, tid = _routing(t, e, k, seed=t)
         out = torch.empty_like(x)
         moe(out, x, tw, tid)
         _check(out, _ref64(x, w13, w2, None, None, tw, tid, "silu"))
-    big = moe._hs.numel()
-    assert all(
-        f.hs.untyped_storage().data_ptr() == moe._hs.untyped_storage().data_ptr()
-        for f in moe._forms.values()
-    )
-    assert big == 8 * 48 * 64  # E x cap(40 tokens in 16-row tiles) x I
+
+    small, big = _weights(e, 64, 64, False), _weights(e, 64, 256, False, seed=5)
+    first, other = M.PrepackedMoE(*small[:2]), M.PrepackedMoE(*big[:2])
+    for t in (5, 40):
+        call(first, t, 64, *small[:2])
+    call(other, 40, 64, *big[:2])  # grows hs
+    call(first, 5, 64, *small[:2])
+    assert {f.generation for f in first._forms.values()} == {M._SCRATCH[2]}
+    assert list(first._forms) == [(5, k)]
+
+
+@kernel_test
+def test_two_handles_on_two_threads():
+    """Two handles (other weights and sizes) called from two threads at once
+    share the lock and the expert storage; each stays right."""
+    from helion_mlir_cpu_utils import vllm_moe as M
+
+    runs = []
+    for i, seed in ((64, 0), (128, 7)):
+        w13, w2, _, _ = _weights(8, 64, i, False, seed=seed)
+        x = (torch.randn((33, 64), generator=torch.Generator().manual_seed(i)) / 4).to(
+            torch.bfloat16
+        )
+        tw, tid = _routing(33, 8, 2, seed=seed)
+        want = _ref64(x, w13, w2, None, None, tw, tid, "silu")
+        runs.append((M.PrepackedMoE(w13, w2), x, tw, tid, want))
+    errors = []
+
+    def work(moe, x, tw, tid, want):
+        try:
+            for _ in range(5):
+                out = torch.empty_like(x)
+                moe(out, x, tw, tid)
+                _check(out, want)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=r) for r in runs]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors
+
+
+@kernel_test
+@pytest.mark.parametrize("routing", ["renormalize", "logsumexp", "softmax"])
+def test_router_without_a_gate(routing):
+    """The top-k alone gives the router's results on given logits; calling it
+    is refused."""
+    from helion_mlir_cpu_utils.vllm_moe import MoERouter
+    from helion_mlir_cpu_utils.vllm_prepared import ArgumentError
+
+    g = torch.Generator().manual_seed(4)
+    gate = (torch.randn((16, 64), generator=g) / 8).to(torch.bfloat16)
+    logits = torch.randn((7, 16), generator=g).to(torch.bfloat16)
+    alone = MoERouter.without_gate(16, 4, routing)
+    for a, b in zip(alone.topk(logits), MoERouter(gate, 4, routing).topk(logits)):
+        assert torch.equal(a, b)
+    with pytest.raises(ArgumentError, match="without a gate"):
+        alone(torch.zeros((1, 64), dtype=torch.bfloat16))
 
 
 def test_pairs_chunk_rule():
